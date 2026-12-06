@@ -47,13 +47,22 @@ const HTTP_ONLY_DEVICE_COOKIES: [&str; 5] = [
 ///
 /// 正确做法：这类票**只能由登录窗口当场采**（`login_probe.js` 的 syncLoop 每 1.5s
 /// 重取），采不到就宁可不带 —— 缺失只是没票，带旧票却会让会话立刻失效。
-const AUTH_TICKET_COOKIE_PREFIXES: [&str; 3] = [
+const AUTH_TICKET_COOKIE_PREFIXES: [&str; 4] = [
     "bd_ticket_guard_",
     "bd-ticket-guard-",
     "_bd_ticket_crypt_",
+    "bd-web-sign-",
 ];
 
 /// 这条 Cookie 是不是「本批会话的认证票」（不能跨批续传）。
+///
+/// ★ 2026-12-07：补 `bd-web-sign-` 前缀。实测登录后 Cookie 里有一条
+/// `bd-web-sign-page-guard`，它是 URL 编码的 base64 JSON，内容为
+/// `{ts_sign, web_version, ree_public_key, web_sign_type, req_content, req_sign, timestamp, t_trust}`，
+/// 也就是**一张完整的 web 签名票**（ts_sign + 对 `ticket,domain,timestamp` 的 ECDSA 签名）。
+/// 它和 `bd_ticket_guard_server_data` 一样是「这一批会话的产物」，旧值绝不能被续传给新会话。
+/// 之前前缀表没有覆盖它，于是这条旧票在重登时被原样带进新会话 —— 服务端拿到
+/// 「新 sessionid + 旧 web 签名票」组合，判重放并作废会话。
 pub fn is_auth_ticket_cookie(name: &str) -> bool {
     let name = name.trim();
     AUTH_TICKET_COOKIE_PREFIXES
@@ -804,6 +813,8 @@ mod tests {
             "bd_ticket_guard_core_version",
             "bd-ticket-guard-request-tlb-group",
             "_bd_ticket_crypt_cookie",
+            "bd-web-sign-page-guard",
+            "bd-web-sign-share",
         ] {
             assert!(is_auth_ticket_cookie(name), "应判为认证票：{name}");
         }
