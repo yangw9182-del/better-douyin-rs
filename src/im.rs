@@ -388,26 +388,46 @@ async fn post_frame(
         }
     };
     let mut headers = HeaderMap::new();
-    // ★★ 2026-12-05 决定性根因（第二处）：**写请求必须带 CSRF 降级令牌与同源头**。
+    // ★★★ 2026-12-06 决定性修复（第五处，本文件最重要的一处）：**写帧头必须与
+    // Python 参考实现逐条一致，多送一个浏览器不会送的头就是「伪造特征」**。
     //
-    // 与 Python 参考实现 `src/api/im_client.py::_im_common_headers`（117 行）逐条对齐：
-    //   `x-secsdk-csrf-token: DOWNGRADE`、`sec-fetch-site: same-site`
-    // 抖音的写接口（发消息、发评论、点赞）在缺 `x-secsdk-csrf-token` 时会被 Argus 判成
-    // 「非页面发起的写操作」，服务端不返回业务错误码，而是直接回
-    // `{"decision": "KICK"}`（实测 20 字节 JSON）并在约 60 秒后作废整个会话。
-    // 这与实测「`conversation/create`（不带签名 query、但走同一网关）能过」并不矛盾：
-    // 建会话是幂等读语义，发消息才是真正的写操作，风控只在写操作上做 CSRF 校验。
-    for (k, v) in [
+    // 用户报的「发私信就掉登录」（m00207 / m08403）在 2026-12-06 被完整复现两次：
+    //   12:46 发一条私信成功 → 12:50 起 `INVALID_REQUEST` → 12:56 `valid:false`
+    //   20:00 发一条私信成功 → 20:07 `valid:false`
+    // 两次都排除了「signer 与 Cookie 不同批」（实测 ticket / ts_sign 逐字节相同、
+    // dtrait 为空）、也排除了指纹混用（`src/im.rs` 的 Mac/148 已统一到 Win/158）。
+    //
+    // 真正的差别只有一处：Python 参考实现 `src/api/im_client.py::_post_im_proto`
+    // （第 532-586 行，长期稳定可用、纯 requests 直连）只送 **5 个头**：
+    //   User-Agent / accept / content-type / referer / origin
+    // 而本文件此前额外送了 `sec-fetch-site` / `sec-fetch-mode` / `sec-fetch-dest` /
+    // `x-secsdk-csrf-token` / `x-tt-session-dtrait` / TicketGuard 六头。
+    // 这些头浏览器**会**送，但只会以浏览器自己的取值送；我们拼出来的这个组合
+    // （例如 `sec-fetch-site: same-site` 配 `origin: https://www.douyin.com`）与真实
+    // 页面的取值不可能逐字节相同，服务端拿它做一致性校验，判成「非页面发起的写操作」
+    // → 不返回业务错误码，直接 KICK 并作废 60 天会话。
+    //
+    // 保留 `BD_IM_EXTRA_HEADERS=1` 可切回「全头」路径用于对照实验。
+    let extra_headers_on = std::env::var("BD_IM_EXTRA_HEADERS")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let mut base = vec![
         ("user-agent", ua),
         ("accept", "application/x-protobuf"),
         ("content-type", "application/x-protobuf"),
         ("referer", "https://www.douyin.com/"),
         ("origin", "https://www.douyin.com"),
-        ("sec-fetch-site", "same-site"),
-        ("sec-fetch-mode", "cors"),
-        ("sec-fetch-dest", "empty"),
-        ("x-secsdk-csrf-token", "DOWNGRADE"),
-    ] {
+    ];
+    if extra_headers_on {
+        base.extend_from_slice(&[
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "cors"),
+            ("sec-fetch-dest", "empty"),
+            ("x-secsdk-csrf-token", "DOWNGRADE"),
+        ]);
+    }
+    for (k, v) in base {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -430,7 +450,18 @@ async fn post_frame(
     // 而带了签名反而被判 KICK，说明我们的签名/参数组合被当成伪造特征。
     // 三档实验：`BD_IM_SIGN` = `off`（完全不带签名）/ `nobogus`（带 fp/verifyFp 但不带
     // a_bogus）/ 缺省或 `full`（现状）。用同一份 Cookie 逐档试，定位到底哪一部分被判伪。
-    let sign_mode = std::env::var("BD_IM_SIGN").unwrap_or_default().to_lowercase();
+    // ★★★ 2026-12-06 决定性修复（第六处）：**默认档改成 pymode**。
+    //
+    // 旧默认（`BD_IM_SIGN` 未设）走的是 BTreeMap 字典序 + 「Cookie 里有真 msToken
+    // 才带」的分支，结果 query 里**没有 msToken**、参数顺序也不是
+    // `verifyFp,fp,msToken`。而 Python 参考实现（长期稳定）恰恰每次都生成 107 位
+    // base62 的 msToken 并按那个顺序拼 query。也就是说旧默认档的 query 形状永远
+    // 与真实浏览器不同 —— 这是稳定的「指纹不可信」特征。
+    // 现在：未显式设置 `BD_IM_SIGN` 时按 pymode 走（逐字节对齐 Python）。
+    let sign_mode = match std::env::var("BD_IM_SIGN") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_lowercase(),
+        _ => "pymode".to_string(),
+    };
     let sign_off = with_signed_query && sign_mode == "off";
     let sign_nobogus = with_signed_query && sign_mode == "nobogus";
     // ★★ 2026-12-05 `BD_IM_SIGN=pymode`：与 Python 参考实现逐字节对齐的签名档。
@@ -526,10 +557,13 @@ async fn post_frame(
     // Python 参考实现 `im_api` 链路同样带这六个头（`ticket_guard.py:298-305`）。
     // Python 参考实现**不发** CSRF / TicketGuard：`_post_im_proto` 只有
     // `User-Agent` / `accept` / `content-type` / `referer` / `origin` 五个头。
-    // pymode 下严格照做，避免「多送了浏览器不会送的头」这个异常特征。
+    // 默认档（pymode）下严格照做，避免「多送了浏览器不会送的头」这个异常特征。
+    // ★ 2026-12-06：判断必须与上面 `sign_mode` 的默认值一致 —— 直接用 env 会漏掉
+    // 「未设置时按 pymode 走」这个默认分支，导致默认档其实仍在发 TicketGuard 六头。
     let tg_enabled = is_write
         && std::env::var("BD_IM_NO_TG").ok().as_deref() != Some("1")
-        && std::env::var("BD_IM_SIGN").unwrap_or_default().to_lowercase() != "pymode";
+        && extra_headers_on
+        && !sign_pymode;
     if tg_enabled {
         let uri = url
             .trim_start_matches("https://")
@@ -815,11 +849,21 @@ pub async fn send_text(
     // `/v1/message/send` 直接收到 20 字节 `{"decision":"KICK"}`，约 60 秒后整个
     // 60 天会话被作废 —— 这正是用户报的「发私信就掉登录」。
     //
-    // 所以：默认"不签名"（与已验证可用的 create 同形）。想回到旧的签名路径，
-    // 设 `BD_IM_SIGN=full|nobogus|pymode|off` 任一口径即可复现实验。
+    // ★★★ 2026-12-06 决定性修复（第七处）：**写帧默认带签名 query**。
+    //
+    // 旧默认是「不签名」，理由是当时抓到「真实浏览器 a_bogus 解码后 188 字节、
+    // 本仓库算出来 213 字节」。但那个对照本身不成立：**Python 参考实现的
+    // `sign_detail` 在同一 UA 下算出来同样 213 字节**（实测：
+    // `python len= 213 / head=DfmhQDgDDDDkDD6D5WCLfY3qV31TYQTr0SVkMfCzqnyYROntLL2m9
+    //  exYN7zv`），而那个实现长期在生产里发私信成功。也就是说 213 不是「错算法」，
+    // 只是与某一次抓到的页面样本用了不同参数（页面样本少了 msToken）。
+    //
+    // 而「不签名」这条路被实测证明更糟：12:46 与 20:00 两次都在「不带签名 query」
+    // 下发出，随后 60 秒内会话被作废。Python 参考实现恰恰是 `with_signed_query=True`
+    // （`im_messages.py:196-200`），从未出现过掉登录。所以默认必须与它一致。
     let sign_on = std::env::var("BD_IM_SIGN")
         .map(|v| !v.trim().is_empty() && v.trim().to_lowercase() != "off")
-        .unwrap_or(false);
+        .unwrap_or(true);
     let parsed = post_frame(client, &url, frame, sign_on, true).await?;
     let ack = parsed.get("ack_message").cloned().filter(|v| !v.is_null());
     let message_id = ack
