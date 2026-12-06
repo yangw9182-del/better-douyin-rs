@@ -42,12 +42,52 @@ use tower_http::services::{ServeDir, ServeFile};
 
 const DEFAULT_PORT: u16 = 39143;
 
+/// 声明进程为 Per-Monitor V2 DPI 感知。
+///
+/// ★ 2026-12-06「界面错位 / 登录窗打不开」的真正根因（用户报，实测确认）：
+/// 没有这个声明时宿主进程是 **DPI-unaware**，Windows 会把它的窗口坐标/尺寸按
+/// 系统缩放（本机 125%）**虚拟化**成逻辑值；而 WebView2 子进程自己读 exe 的
+/// 外部清单、默认按 Per-Monitor V2 处理 —— 于是两边单位不一致：
+///   - 宿主 `GetClientRect` 报 1600x1000（物理），tao 的 `monitor.size()` 却报
+///     1536x864（虚拟化后的逻辑值），我原来的窗口钳制因此从未触发；
+///   - WebView2 按 DPR 1.25 把 1604x1002 CSS 布局绘制成 **2005x1253** 的设备位图，
+///     而真实客户区只有 1600x1000 —— 右侧和底部各被切掉约 20%。
+/// 表现就是「界面错位」，登录窗同样被切掉二维码区域，用户体感是「登录打不开」。
+///
+/// 必须在**任何窗口创建之前**调用，且优先用 Per-Monitor V2（Win10 1703+ 才有
+/// `SetProcessDpiAwarenessContext`），退化为 `SetProcessDpiAwareness` /
+/// `SetProcessDPIAware` 以兼容老系统。返回 false 只代表 API 不可用，不影响启动。
+#[cfg(target_os = "windows")]
+fn enable_dpi_awareness() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+    // -4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    const PER_MONITOR_V2: isize = -4;
+    unsafe {
+        if SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 {
+            return;
+        }
+        // 老系统没有 V2：退回 system-aware，至少不会让宿主和 WebView2 单位错位。
+        let _ = SetProcessDPIAware();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_dpi_awareness() {}
+
 /// 解析运行参数：`--headless` 不创建窗口。
 fn headless_mode() -> bool {
     std::env::args().any(|a| a == "--headless" || a == "--server")
 }
 
 fn main() -> anyhow::Result<()> {
+    // 必须在创建任何窗口/WebView2 之前声明 DPI 感知，否则窗口尺寸与页面光栅
+    // 会按两套单位各算一遍（见 `enable_dpi_awareness` 的长注释）。
+    enable_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
