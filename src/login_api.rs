@@ -27,14 +27,41 @@ const PROFILE_COOKIE: &str = "dy_current_user_profile";
 ///
 /// 登录窗口回传的 Cookie 会缺这些项，导致 `query/user` 返回 `DeviceId 异常`，
 /// 进而拿不到私信长连接用的 device_id。这里从上一份配置里续传。
-const HTTP_ONLY_DEVICE_COOKIES: [&str; 6] = [
+const HTTP_ONLY_DEVICE_COOKIES: [&str; 5] = [
     "ttwid",
     "odin_tt",
-    "bd_ticket_guard_server_data",
     "UIFID",
     "webid",
     "msToken",
 ];
+
+/// 认证票类 Cookie：**绝不能**从上一份配置续传（2026-12-06 实测）。
+///
+/// 旧实现把 `bd_ticket_guard_server_data` 也列进续传白名单，于是「这次登录窗口没采到
+/// ticket-guard」时，补进来的是**上一批会话的票**：实测补进的 `bd_ticket_guard_server_data`
+/// create_time = 2026-11-29 00:27:24（票 `hash.HeANUL…`），而新会话是 2026-12-06 22:14
+/// 签发的（页面内 `cryptoSDK.getKeysInfoWithOrigin` 给的是 `hash.zoaRt6aj…`）。
+/// 新会话配旧票发出去，服务端判成重放，直接把 60 天会话作废：
+/// 登录后 2 分钟 `profile/self` 就回 `status_code=8 用户未登录`，之后所有写接口
+/// （私信 cmd 609 / 100、点赞、收藏）全部 `INVALID_REQUEST` 或 `KICK`。
+///
+/// 正确做法：这类票**只能由登录窗口当场采**（`login_probe.js` 的 syncLoop 每 1.5s
+/// 重取），采不到就宁可不带 —— 缺失只是没票，带旧票却会让会话立刻失效。
+const AUTH_TICKET_COOKIE_PREFIXES: [&str; 3] = [
+    "bd_ticket_guard_",
+    "bd-ticket-guard-",
+    "_bd_ticket_crypt_",
+];
+
+/// 这条 Cookie 是不是「本批会话的认证票」（不能跨批续传）。
+pub fn is_auth_ticket_cookie(name: &str) -> bool {
+    let name = name.trim();
+    AUTH_TICKET_COOKIE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name == "bd_ticket_guide_tool"
+        || name == "d_ticket"
+}
 
 /// 当前登录子进程（用于 cancel）。
 static LOGIN_CHILD: Mutex<Option<Child>> = Mutex::new(None);
@@ -116,11 +143,36 @@ fn has_login_cookie(entries: &[CookieEntry]) -> bool {
         .any(|e| LOGIN_MARKER_KEYS.contains(&e.name.as_str()) && !e.value.is_empty())
 }
 
+/// 拼 Cookie 头，但**保留**认证票类 Cookie。
+///
+/// 只用于「比对 signer 与 Cookie 是否同批」：过滤后的头里没有票，
+/// 拿它去取 `cookie_ticket` 会恒为空。真正发出去的 Cookie 必须用
+/// `serialize_cookie_header`（丢旧票）。两个函数都剔除自定义 Cookie。
+fn serialize_cookie_header_unfiltered(entries: &[CookieEntry]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        if entry.name == SIGNER_COOKIE || entry.name == PROFILE_COOKIE {
+            continue;
+        }
+        pairs.push((entry.name.clone(), entry.value.clone()));
+    }
+    pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// 拼 Cookie 头：只保留对 www.douyin.com 生效的项，并剔除两个自定义 Cookie。
 fn serialize_cookie_header(entries: &[CookieEntry]) -> String {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for entry in entries {
         if entry.name == SIGNER_COOKIE || entry.name == PROFILE_COOKIE {
+            continue;
+        }
+        // ★ 2026-12-06：认证票必须来自本批登录窗口。旧票（上一批会话签发）混进新
+        // 会话会被服务端判成重放，直接作废 60 天会话。宁可少一项，不可带旧票。
+        if is_auth_ticket_cookie(&entry.name) {
             continue;
         }
         let domain = entry.domain.trim_start_matches('.').to_lowercase();
@@ -155,6 +207,10 @@ fn merge_device_cookies(cookie: &str, previous: &str) -> String {
     let mut extra: Vec<String> = Vec::new();
     for name in HTTP_ONLY_DEVICE_COOKIES {
         if present.contains(&name) {
+            continue;
+        }
+        // 认证票永不续传：白名单已剔除，这里再挡一次（防止以后误加回白名单）。
+        if is_auth_ticket_cookie(name) {
             continue;
         }
         for part in previous.split(';') {
@@ -254,6 +310,12 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
 
     emit(&state, "pending", "已检测到登录 Cookie，正在校验登录状态", false);
 
+    // ★ 2026-12-06：票必须从**登录窗口原始 entries** 里取，不能从过滤后的 Cookie 头取。
+    // `serialize_cookie_header` 现在会丢掉认证票类 Cookie（旧票会作废会话），若这里
+    // 还从过滤后的头里取票，`cookie_ticket` 恒为 None → `signer_ready` 永假 →
+    // 登录窗口永远收不到 accepted，用户卡在「已登录，正在获取私信签名…」。
+    // entries 是本批登录窗口当场采到的票，正是我们想要的「本批」参照物。
+    let raw_cookie_for_ticket = serialize_cookie_header_unfiltered(&entries);
     let mut cookie = serialize_cookie_header(&entries);
     if cookie.is_empty() {
         return ok(json!({ "success": true, "accepted": false }));
@@ -314,7 +376,7 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
         .unwrap_or("")
         .trim()
         .to_string();
-    let cookie_ticket = cookie_ticket_of(&cookie);
+    let cookie_ticket = cookie_ticket_of(&raw_cookie_for_ticket);
     let signer_ready = !signer_ticket.is_empty()
         && cookie_ticket.as_deref().is_some_and(|t| t == signer_ticket);
     if !signer_ready {
@@ -721,3 +783,79 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/verify_browser/status_sync", post(verify_status_sync))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归锁（2026-12-06）：认证票绝不能跨批续传。
+    ///
+    /// 事故：`bd_ticket_guard_server_data` 曾列在 `HTTP_ONLY_DEVICE_COOKIES` 里，
+    /// 于是新会话登录时补进来的是 2026-11-29 的旧票（`hash.HeANUL…`），而新会话
+    /// 由 2026-12-06 22:14 签发、页面 cryptoSDK 给的是 `hash.zoaRt6aj…`。旧票配新
+    /// 会话被判重放，60 天会话两分钟内作废（`profile/self` → `status_code=8`）。
+    #[test]
+    fn auth_ticket_cookies_are_never_carried_over() {
+        for name in [
+            "bd_ticket_guard_server_data",
+            "bd_ticket_guard_ticket",
+            "bd_ticket_guard_tssign",
+            "bd_ticket_guard_pubKey",
+            "bd_ticket_guard_core_version",
+            "bd-ticket-guard-request-tlb-group",
+            "_bd_ticket_crypt_cookie",
+        ] {
+            assert!(is_auth_ticket_cookie(name), "应判为认证票：{name}");
+        }
+        for name in ["ttwid", "odin_tt", "UIFID", "webid", "msToken", "sid_guard", "sessionid"] {
+            assert!(!is_auth_ticket_cookie(name), "不应判为认证票：{name}");
+        }
+    }
+
+    /// 续传时认证票必须被丢掉，设备类 Cookie 仍要补上。
+    #[test]
+    fn merge_skips_auth_tickets_but_keeps_device_cookies() {
+        let previous = "ttwid=NEW_TTWID; odin_tt=NEW_ODIN; UIFID=NEW_UIFID; \
+                        bd_ticket_guard_server_data=STALE_B64; bd_ticket_guard_ticket=STALE_TICKET";
+        let fresh = "sessionid=NEW_SESSION; sid_guard=NEW_GUARD";
+        let merged = merge_device_cookies(fresh, previous);
+        assert!(merged.contains("sessionid=NEW_SESSION"), "{merged}");
+        assert!(merged.contains("ttwid=NEW_TTWID"), "{merged}");
+        assert!(merged.contains("odin_tt=NEW_ODIN"), "{merged}");
+        assert!(merged.contains("UIFID=NEW_UIFID"), "{merged}");
+        assert!(!merged.contains("STALE_B64"), "旧认证票不得续传：{merged}");
+        assert!(!merged.contains("STALE_TICKET"), "旧认证票不得续传：{merged}");
+    }
+
+    /// 已经在本批 Cookie 里的认证票也要丢（它可能来自旧配置）。
+    #[test]
+    fn serialize_drops_auth_tickets() {
+        let entries = vec![
+            CookieEntry {
+                name: "sessionid".into(),
+                value: "S".into(),
+                domain: ".douyin.com".into(),
+            },
+            CookieEntry {
+                name: "bd_ticket_guard_server_data".into(),
+                value: "STALE".into(),
+                domain: ".douyin.com".into(),
+            },
+            CookieEntry {
+                name: "ttwid".into(),
+                value: "T".into(),
+                domain: ".douyin.com".into(),
+            },
+            CookieEntry {
+                name: "dy_relation_signer".into(),
+                value: "{}".into(),
+                domain: ".douyin.com".into(),
+            },
+        ];
+        let header = serialize_cookie_header(&entries);
+        assert!(header.contains("sessionid=S"), "{header}");
+        assert!(header.contains("ttwid=T"), "{header}");
+        assert!(!header.contains("STALE"), "认证票必须丢弃：{header}");
+        assert!(!header.contains("dy_relation_signer"), "自定义 Cookie 必须丢弃：{header}");
+    }
+}

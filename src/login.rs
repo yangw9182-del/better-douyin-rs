@@ -370,6 +370,12 @@ fn inject_cookies_via_manager(webview: &wry::WebView, cookie: &str) -> u32 {
             if name.is_empty() {
                 continue;
             }
+            // ★ 2026-12-06：认证票类 Cookie 不能从旧配置灌进登录窗。
+            // 灌进去的就是上一批会话的票（实测 create_time 2026-11-29），新会话一
+            // 配旧票发出去，服务端判重放并作废会话 —— 表现为「登录后两分钟就未登录」。
+            if crate::login_api::is_auth_ticket_cookie(name) {
+                continue;
+            }
             let name_w = windows::core::HSTRING::from(name);
             let value_w = windows::core::HSTRING::from(value);
             let Ok(c) = manager.CreateCookie(

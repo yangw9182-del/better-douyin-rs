@@ -114,10 +114,60 @@ impl Config {
 
     pub fn load() -> Self {
         let path = Self::path();
-        match std::fs::read_to_string(&path) {
+        let mut cfg = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_default(),
             Err(_) => Config::default(),
+        };
+        if cfg.sanitize_auth_tickets() {
+            let _ = cfg.save();
         }
+        cfg
+    }
+
+    /// 启动自愈（2026-12-06）：把混在 Cookie 里的**旧批认证票**清掉。
+    ///
+    /// 事故现场：`cookie` 里同时有 2026-12-06 22:14 签发的 `sessionid`（60 天）和
+    /// 2026-11-29 的 `bd_ticket_guard_server_data`（旧票 `hash.HeANUL…`）。旧票是
+    /// 上一版 `merge_device_cookies` 把认证票当「设备 Cookie」从旧配置续传进来的。
+    /// 新会话每次带旧票发请求，服务端判重放 → 两分钟内 `profile/self` 变
+    /// `status_code=8 用户未登录`，所有写接口（私信 cmd 609/100、点赞、收藏）
+    /// 全部 `INVALID_REQUEST` / `KICK`，而用户看到的现象是「登录了还是发不出去」。
+    ///
+    /// 清掉之后只是「这一批没票」，页面里的 `cryptoSDK` 会重新给一份，`login_probe.js`
+    /// 把它写回 `dy_relation_signer`；比带着旧票把会话烧掉安全得多。
+    ///
+    /// 返回是否发生了改动（改动就该落盘）。
+    pub fn sanitize_auth_tickets(&mut self) -> bool {
+        if self.cookie.trim().is_empty() {
+            return false;
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
+        for item in self.cookie.split(';') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            match item.split_once('=') {
+                Some((name, _)) if crate::login_api::is_auth_ticket_cookie(name) => {
+                    dropped.push(name.trim().to_string());
+                }
+                Some(_) => kept.push(item),
+                None => {}
+            }
+        }
+        if dropped.is_empty() {
+            return false;
+        }
+        dropped.sort();
+        dropped.dedup();
+        eprintln!(
+            "[config] 已清除 {} 项旧批认证票（{}）：旧票配新会话会被服务端判重放并作废登录态",
+            dropped.len(),
+            dropped.join(",")
+        );
+        self.cookie = kept.join("; ");
+        true
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
