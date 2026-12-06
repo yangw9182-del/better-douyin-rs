@@ -6,8 +6,8 @@
 !/Cargo.toml
 !/Cargo.lock
 !/README.md
-!/config.example.json
 !/build.rs
+!/icon.ico
 !/tauri.conf.json
 !/icons/
 !/.gitignore
