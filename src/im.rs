@@ -322,6 +322,94 @@ pub(crate) fn im_common_headers(cookie: &str, fp: Option<&crate::page_proxy::Pag
     headers
 }
 
+/// 取 `cmd=100`（发消息）专用的 `identity_security_*` 三个帧内头。
+///
+/// ★★★ 2026-12-07。真实页面发私信前必先拿「私信身份安全令牌」，把它塞进
+/// protobuf 帧的 headers（字段 15）。缺这三个头服务端回 `{"decision":"KICK"}`。
+///
+/// 端点：`GET https://www.douyin.com/passport/safe/get_identity_security_token/`
+///　参数：`aid=6383&scene=web_im&auto_retry_req=0&skip_verify=false
+///　　　　　&identity_token_force_get_tag=0`
+/// 成功响应：`{"identity_security_token":"...","device_id":"..."}` →
+///　　`identity_security_param = JSON.stringify({"token": token})`
+///
+/// 失败语义（`3191.7c5ff2c3.js` `getIdentitySecurityTokenRequest` 的 catch）：
+///　- 响应头有 `x-tt-verify-passport-decision` ⇒ `need_verify=1`，页面会弹滑块；
+///　- 响应头有 `x-tt-identity-zt-err` ⇒ 系统繁忙；
+///　- 都没有 ⇒ 普通失败。
+/// 这些分支我们不自动破解，只把**可读的原因**回传出去，让用户知道该做什么。
+async fn identity_security_headers() -> Vec<(String, String)> {
+    const PATH: &str = "/passport/safe/get_identity_security_token/";
+    let url = format!(
+        "https://www.douyin.com{PATH}?aid=6383&scene=web_im&auto_retry_req=0\
+         &skip_verify=false&identity_token_force_get_tag=0"
+    );
+    // 必须先走页面上下文：该端点是 secureSdk 的 provider 路径，只有页面里
+    // 被劫持的 fetch 才会带上 `bd-ticket-guard-*` 那套签名头。
+    let resp = match crate::page_proxy::page_fetch_get_with_headers(&url).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[im] identity token 页面请求失败：{e}");
+            return Vec::new();
+        }
+    };
+    let http_status = resp.get("http_status").and_then(|v| v.as_u64()).unwrap_or(0);
+    let body_text = resp.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    let parsed: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
+    let token = parsed
+        .get("identity_security_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let device_id = parsed
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !token.is_empty() {
+        let param = serde_json::to_string(&json!({ "token": token })).unwrap_or_default();
+        return vec![
+            (
+                "identity_security_token".to_string(),
+                param,
+            ),
+            (
+                "identity_security_device_id".to_string(),
+                device_id,
+            ),
+            (
+                "identity_security_aid".to_string(),
+                "6383".to_string(),
+            ),
+        ];
+    }
+    // 没拿到 token：把服务端给的原因打出来，不再盲目继续发（发了必 KICK 且
+    // 会作废整个会话 —— 这是 m08963「发了登录立马就掉」的直接原因）。
+    let err_code = parsed
+        .get("data")
+        .and_then(|d| d.get("error_code"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let err_desc = parsed
+        .get("data")
+        .and_then(|d| d.get("description"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let need_verify = resp
+        .get("headers")
+        .and_then(|h| h.get("x-tt-verify-passport-decision"))
+        .is_some();
+    let zt_err = resp
+        .get("headers")
+        .and_then(|h| h.get("x-tt-identity-zt-err"))
+        .is_some();
+    eprintln!(
+        "[im] 取私信身份令牌失败：http={http_status} code={err_code} \
+         need_verify={need_verify} zt_err={zt_err} desc={err_desc}"
+    );
+    Vec::new()
+}
+
 fn build_frame(
     signer: &RelationSigner,
     cmd: u32,
@@ -886,6 +974,37 @@ pub async fn send_text(
         7,
     );
     let page_fp = crate::page_proxy::page_fingerprint().await;
+    // ★★★ 2026-12-07 决定性修复（第十三处）：`cmd=100` 必须带
+    // `identity_security_*` 三个头，否则服务端直接回 20 字节 `{"decision":"KICK"}`
+    // 并把会话作废。
+    //
+    // 取证（逆向真实抖音前端 chunk，`_dy_js/` 98 个文件 18.8MB）：
+    //   `_dy_js/42531.e950266a.js` 模块 150531 `h.prototype.prepareRequest`：
+    //     `let t = 100===this.cmd
+    //              ? Object.assign({}, this.ctx.option.headers, this.ctx.option.sendMessageHeader)
+    //              : this.ctx.option.headers;`
+    //   ⇒ **只有 cmd===100 才合并 `sendMessageHeader`**，create(609)/get(301) 都没有。
+    //   `_dy_js/client-entry~399aacbc.33d618f0.js` @501346 发消息主流程：
+    //     `idToken.getIdentitySecurityToken({scene:"web_im"})`
+    //       → `{identity_security_param, real_device_id}`
+    //       → `updateSendMessageHeaders({identity_security_token: param,
+    //                                   identity_security_device_id: device_id,
+    //                                   identity_security_aid: "6383"})`
+    // 本仓库此前 `grep -rn "identity_security" src/` **零命中**，即该机制完全缺失。
+    let identity_headers = identity_security_headers().await;
+    // ★★★ 拿不到令牌时必须**直接失败**，绝不能「照发」。
+    //
+    // 实测（`_imtrace2/3/6/7.log` 与 2026-12-07 复测）：不带这三个头的
+    // `/v1/message/send` 一律收到 20 字节 `{"decision":"KICK"}`，且约 60 秒后
+    // **整个 60 天会话被服务端作废** —— 用户看到的「提示成功 + 登录掉了」
+    // （m00207 / m08963）就是这么来的。所以这里宁可报错也不能发。
+    if identity_headers.is_empty() {
+        anyhow::bail!(
+            "无法获取私信身份令牌：抖音要求先完成一次安全验证（账号风险校验）。\
+             请点「重新登录」在登录窗口里完成验证后再发送 —— \
+             直接发送会被服务端判为风险请求并作废登录态。"
+        );
+    }
     let frame = build_frame(
         signer,
         100,
@@ -893,7 +1012,7 @@ pub async fn send_text(
         &request_sign,
         PC_SDK_VERSION,
         PC_BUILD_NUMBER,
-        &[],
+        &identity_headers,
         &client.cookie,
         page_fp.as_ref(),
     )?;

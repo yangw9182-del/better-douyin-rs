@@ -1,0 +1,1481 @@
+//! 页面上下文动作代理：把抖音写操作放到「真实 douyin.com 页面」里去执行。
+//!
+//! 为什么需要它（2026-11-20 实测定论）：
+//! - 纯 HTTP 仿写的写请求（digg/collect/follow/comment，即使签名、ticket 完全正确）
+//!   必被 Argus 判「非真实页面上下文」→ 弹滑块并当场烧掉会话（第 5/6 轮登录态
+//!   都是这样死的）。
+//! - 从 douyin.com 页面自己的脚本里 `fetch` 同一个接口，`status_code:0` 且**会话存活**
+//!   （watcher v14 实测 PASS：digg ON/OFF 各一次，两次 verify 都 valid）。
+//!
+//! 载体是登录窗（`--login --timeout 7200` + BD_LOGIN_ACTION_PROXY=1）：它是个
+//! douyin.com 页面 + 正式 60 天登录态 + CDP 调试口 9233。登录成功后窗口保持常驻，
+//! 本模块通过 CDP 在页面上下文里执行 fetch，返回结果给业务路由。
+
+use serde_json::{json, Value};
+
+/// 抖音「主站辅助写入」域名，写接口统一走这（与 action_api / reference 一致）。
+const HJ_BASE: &str = "https://www-hj.douyin.com";
+
+/// 与网页版真实请求一致的基础参数串（native_cookie_login.py 同款）。
+///
+/// ★ 2026-12-05：这里的身份字段必须与**页面真实指纹**一致。
+/// 旧实现硬编码 `pc_libra_divert=Mac` / `browser_platform=MacIntel` /
+/// `browser_version=148.0.0.0` / `os_name=Mac OS`，而请求实际由 Windows 页面发出
+/// （UA 是 `Edg/158`），服务端在同一个请求里看到两套身份 ⇒ 判伪。
+fn base_query(fp: Option<&PageFingerprint>) -> String {
+    let (platform, browser_name, browser_version, os_name, os_version, cores, mem) = match fp {
+        Some(f) => {
+            let ver = f
+                .browser_version()
+                .split_whitespace()
+                .find(|seg| seg.starts_with("Chrome/"))
+                .and_then(|seg| seg.split('/').nth(1))
+                .unwrap_or("158.0.0.0")
+                .to_string();
+            (
+                f.platform.clone(),
+                "Edge".to_string(),
+                ver,
+                "Windows".to_string(),
+                "10".to_string(),
+                f.cores.to_string(),
+                f.mem.to_string(),
+            )
+        }
+        None => (
+            "Win32".to_string(),
+            "Edge".to_string(),
+            "158.0.0.0".to_string(),
+            "Windows".to_string(),
+            "10".to_string(),
+            "8".to_string(),
+            "16".to_string(),
+        ),
+    };
+    let platform_enc = urlencoding::encode(&platform);
+    let os_enc = urlencoding::encode(&os_name);
+    format!(
+        "device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1\
+         &pc_libra_divert={os_enc}&update_version_code=170400&support_h265=1&support_dash=1\
+         &version_code=170400&version_name=17.4.0&cookie_enabled=true&browser_language=zh-CN\
+         &browser_platform={platform_enc}&browser_name={browser_name}&browser_version={browser_version}\
+         &browser_online=true&engine_name=Blink&engine_version={browser_version}&os_name={os_enc}\
+         &os_version={os_version}&cpu_core_num={cores}&device_memory={mem}&platform=PC"
+    )
+}
+
+/// 从 9233 的 /json/list 找一个 douyin.com 页面 target 的 WebSocket 地址。
+pub async fn page_target_ws() -> Option<String> {
+    let resp = reqwest::get("http://127.0.0.1:9233/json/list").await.ok()?;
+    let list: Vec<Value> = resp.json().await.ok()?;
+    find_target_ws(&list)
+}
+
+/// 阻塞版（同步调用环境用）：连 9233 找 douyin 页面 target 的 WebSocket 地址。
+/// 用于 action_api 在拿不到 state 时（或先于 async 上下文判断「代理是否在跑」）。
+pub fn page_target_ws_blocking() -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client.get("http://127.0.0.1:9233/json/list").send().ok()?;
+    let list: Vec<Value> = resp.json().ok()?;
+    find_target_ws(&list)
+}
+
+fn find_target_ws(list: &[Value]) -> Option<String> {
+    for target in list {
+        let url = target.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if url.contains("douyin.com")
+            && target.get("type").and_then(|v| v.as_str()) == Some("page")
+        {
+            let ws = target
+                .get("webSocketDebuggerUrl")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if ws.is_some() {
+                return ws;
+            }
+        }
+    }
+    None
+}
+
+/// 向 CDP 页面依次发多条命令（每条独立 id），返回与输入同序的 result 列表。
+///
+/// 用于「不重开连接就能读 Cookie / 写 Cookie / 发请求」的组合动作。
+async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    for (idx, (method, params)) in calls.iter().enumerate() {
+        let msg = json!({ "id": idx + 1, "method": method, "params": params });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            msg.to_string().into(),
+        ))
+        .await
+        .map_err(|e| format!("CDP 发送失败: {e}"))?;
+    }
+    let mut out: Vec<Option<Value>> = vec![None; calls.len()];
+    let mut remaining = calls.len();
+    while let Some(frame) = ws.next().await {
+        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
+        let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(id) = v.get("id").and_then(|x| x.as_u64()) else {
+            continue;
+        };
+        let idx = (id as usize).saturating_sub(1);
+        if idx >= out.len() || out[idx].is_some() {
+            continue;
+        }
+        if let Some(err) = v.get("error") {
+            return Err(format!("CDP error({}): {err}", calls[idx].0));
+        }
+        out[idx] = Some(v.get("result").cloned().unwrap_or(Value::Null));
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining != 0 {
+        return Err("CDP 连接提前关闭".into());
+    }
+    Ok(out.into_iter().map(|v| v.unwrap_or(Value::Null)).collect())
+}
+
+/// 上次确认过「代理窗页面带着登录态」的时间。
+///
+/// 不每次请求都读 Cookie（播放切条很频繁，省一趟 CDP 往返），120 秒内复用结论。
+static SESSION_CHECKED: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+    std::sync::Mutex::new(None);
+
+// ── 代理窗空闲回收（省内存，2026-11-29）───────────────────────────────
+//
+// 实测内存账（同一时刻，`--total` 口径）：
+//   - 代理窗停 `/chat`：884.7MB（renderer 444.5MB）→ 整机 2218MB
+//   - 代理窗停 `robots.txt`：431~610MB（renderer 45~70MB）→ 整机 1500MB 左右
+//   - 代理窗**完全关掉**：只剩主窗约 410MB
+//
+// 也就是说「停轻量页」省一半，「彻底不常驻」再省一半。而代理窗只在写操作
+// （点赞/收藏/关注/评论/置顶/已读/历史上报）时才需要，播放本身完全不经过它。
+// 所以这里做两件事：
+//   1. `HISTORY_WRITE` 等上报类动作天然刷新 `LAST_USE`，播放中有写操作就不会被回收；
+//   2. 空闲超过 `PROXY_IDLE_TIMEOUT` 且当时没有在途调用 → 杀掉代理子进程。
+// 下次需要时 `ws_or_spawn()` 会走 `ensure_action_proxy`（冷启 7~8s 实测）自动拉起。
+//
+// 安全边界：只回收「确认是 action proxy 子进程」的那个（`is_action_proxy_child`），
+// 绝不碰用户正在扫码的登录窗；有在途调用（`INFLIGHT > 0`）时一律跳过。
+
+/// 代理窗最近一次被用到的时刻。
+static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// 在途的页面调用数量。>0 时禁止回收（避免把正在跑的写操作打断）。
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 代理窗静置多久后回收。5 分钟：正常浏览/连播期间每条视频都会上报一次看了，
+/// 不会误伤；用户停下不玩 5 分钟后才会被回收。
+const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 实测/调试用：`BD_PROXY_IDLE_SECS=30` 可以把空闲阈值调小，方便验证回收真的生效。
+fn proxy_idle_timeout() -> std::time::Duration {
+    std::env::var("BD_PROXY_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| std::time::Duration::from_secs(s.clamp(5, 3600)))
+        .unwrap_or(PROXY_IDLE_TIMEOUT)
+}
+/// 回收线程的检查间隔。
+const REAPER_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn touch_proxy_use() {
+    *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
+}
+
+/// 在途调用守卫：构造 +1，drop 时 -1（panic 也能正确归还）。
+struct InflightGuard;
+
+impl InflightGuard {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 启动代理窗空闲回收线程（幂等；进程内只应该调一次）。
+pub fn start_idle_reaper() {
+    std::thread::Builder::new()
+        .name("proxy-idle-reaper".into())
+        .spawn(|| loop {
+            std::thread::sleep(REAPER_TICK);
+            if std::env::var("BD_PROXY_IDLE_REAP").map(|v| v == "0").unwrap_or(false) {
+                continue;
+            }
+            if INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                continue;
+            }
+            let timeout = proxy_idle_timeout();
+            // `LAST_USE == None` 且代理窗确实在跑 = 「拉起来过但一次都没被用」，
+            // 同样应该回收（实测：启动过程中有别的代码路径会拉起代理窗，
+            // 若只认「用过之后再空闲」，这种窗永远回收不掉）。
+            let idle = match *LAST_USE.lock().unwrap() {
+                Some(at) => at.elapsed() >= timeout,
+                None => page_target_ws_blocking().is_some(),
+            };
+            if !idle {
+                continue;
+            }
+            // 只回收动作代理子进程；登录窗（用户正在扫码）绝不碰。
+            if !crate::login_api::is_action_proxy_child() {
+                continue;
+            }
+            if crate::login_api::cancel_login_child() {
+                eprintln!(
+                    "[page_proxy] 代理窗空闲 {}s，已回收省内存（下次写操作自动冷启）",
+                    timeout.as_secs()
+                );
+                *LAST_USE.lock().unwrap() = None;
+                *SESSION_CHECKED.lock().unwrap() = None;
+            }
+        })
+        .ok();
+}
+
+/// 取代理窗 target；没有就冷启一个再取。
+///
+/// 这是「空闲回收」能安全落地的关键：所有页面调用都从这里拿 ws，
+/// 窗口被回收后第一次调用会自动拉起，行为与从未回收一致。
+async fn ws_or_spawn() -> Result<String, String> {
+    if let Some(ws) = page_target_ws().await {
+        return Ok(ws);
+    }
+    if crate::action_api::ensure_action_proxy().await {
+        if let Some(ws) = page_target_ws().await {
+            return Ok(ws);
+        }
+    }
+    Err("动作代理不可用：登录窗未运行（请先在桌面窗口完成登录）".to_string())
+}
+
+/// 确保代理窗页面上下文真的带登录态。
+///
+/// ★ 2026-11-29 实测根因：`login.rs` 的 `inject_cookies_via_manager`（WebView2
+/// CookieManager）调用 `AddOrUpdateCookie` 之后**没有回读校验**，它打印的「已注入 75 条」
+/// 只统计了调用发起次数；实测 `Network.getCookies` 里 `sessionid`/`sid_tt` 全部缺席，
+/// 页面 `self` 接口回 `status_code:8 用户未登录`。而 `config.json` 里那份 cookie 是好的
+/// （纯 HTTP 打 self 能拿到昵称）。
+///
+/// 所以这里补一道「自愈」：页面没 sessionid 时，用 CDP `Network.setCookie` 把
+/// `config.json` 的 cookie 逐条种回 `.douyin.com`（HttpOnly 也能种，页面 JS 读不到但
+/// 请求会带上），种完再回读校验。
+async fn ensure_session(ws_url: &str) {
+    // 每次页面调用都算一次「代理窗在用」：空闲回收线程据此判断能否关窗。
+    touch_proxy_use();
+    {
+        let guard = SESSION_CHECKED.lock().unwrap();
+        if let Some((at, url)) = guard.as_ref() {
+            // 同一个页面 target 且 120 秒内检查过 → 直接复用结论；换目标要重查。
+            if url == ws_url && at.elapsed() < std::time::Duration::from_secs(120) {
+                return;
+            }
+        }
+    }
+    let _ = refresh_session(ws_url).await;
+    *SESSION_CHECKED.lock().unwrap() = Some((std::time::Instant::now(), ws_url.to_string()));
+}
+
+async fn refresh_session(ws_url: &str) -> Result<(), String> {
+    let got = cdp_batch(
+        ws_url,
+        &[(
+            "Network.getCookies".to_string(),
+            json!({ "urls": ["https://www.douyin.com"] }),
+        )],
+    )
+    .await?;
+    let has_session = got
+        .first()
+        .and_then(|v| v.get("cookies"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter().any(|c| {
+                c.get("name").and_then(|n| n.as_str()) == Some("sessionid")
+                    && !c.get("value").and_then(|x| x.as_str()).unwrap_or("").is_empty()
+            })
+        })
+        .unwrap_or(false);
+    if has_session {
+        return Ok(());
+    }
+
+    let cookie = crate::config::Config::load().cookie;
+    if cookie.trim().is_empty() {
+        return Err("config.json 没有 cookie，无法补种登录态".into());
+    }
+    let mut calls: Vec<(String, Value)> = Vec::new();
+    for pair in cookie.split(';') {
+        let pair = pair.trim();
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        calls.push((
+            "Network.setCookie".to_string(),
+            json!({
+                "name": name,
+                "value": value,
+                "domain": ".douyin.com",
+                "path": "/",
+                "secure": true,
+                "httpOnly": false,
+            }),
+        ));
+    }
+    let count = calls.len();
+    let sets = cdp_batch(ws_url, &calls).await?;
+    let ok = sets
+        .iter()
+        .filter(|v| v.get("success").and_then(|x| x.as_bool()).unwrap_or(false))
+        .count();
+    eprintln!("[page_proxy] 页面缺 sessionid，已用 CDP 补种 Cookie {ok}/{count} 条");
+    Ok(())
+}
+
+/// 页面上下文一次跨域 fetch 的结果（CORS 头由本进程补齐）。
+struct CorsFetch {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// 在页面上下文里发一次跨域 fetch，并用 CDP `Fetch` 域在**响应阶段**注入 CORS 响应头。
+///
+/// ★ 2026-12-04 实测根因（本函数存在的唯一理由）：
+/// `imapi.douyin.com` 的响应**没有** `Access-Control-Allow-Origin`。实测直接 POST
+/// `/v1/message/get_by_conversation`、`/v2/conversation/create`、`/v1/message/send`，
+/// 三个接口的响应头 ACAO/ACAC/ACAH 全为 `None`；只有 `OPTIONS` 预检回
+/// `ACAO: https://www.douyin.com`，真正的 POST 不回。于是从 `www.douyin.com` 页面里
+/// `fetch` 这些接口一律 `TypeError: Failed to fetch`（CDP `Network.loadingFailed` 的
+/// `corsErrorStatus.corsError = "MissingAllowOriginHeader"`）。
+/// 结论：旧实现 `page_post_protobuf_bytes` / `page_post_protobuf` 从设计上就不可能
+/// 成功 —— 它们在页面里 `fetch`，响应过不了 CORS，读到的是异常而不是字节。
+///
+/// 解法：`Fetch.enable`（`requestStage: Response`）拦下响应，`Fetch.getResponseBody`
+/// 取原始字节，补 `Access-Control-Allow-Origin` + `-Credentials` 后
+/// `Fetch.fulfillRequest` 回灌给页面。请求仍然是页面自己发的（真实页面上下文，Argus
+/// 看到的就是网页发的），只是响应头由本进程补齐。实测同一条 `get_by_conversation`
+/// 从「Failed to fetch」变成 `status 200` + 完整 73 字节 body。
+///
+/// ★ 一个必须避开的坑：`OPTIONS` 预检**也会**被 `requestStage: Response` 拦下。
+/// 预检的响应体是空的，但如果对它也 `Fetch.fulfillRequest`，浏览器拿到的预检响应会
+/// 缺少 `Access-Control-Allow-Headers/Methods`，后续 POST 直接被 CORS 拒掉，
+/// 页面侧表现为「evaluate 永远不返回」。所以预检必须原样 `Fetch.continueRequest`
+/// 放行，只处理真正的 POST。
+///
+/// 收尾一定 `Fetch.disable`，否则拦截会一直挂在这个页面 target 上。
+async fn eval_with_cors_override(
+    ws_url: &str,
+    url_pattern: &str,
+    origin: &str,
+    expression: &str,
+) -> Result<CorsFetch, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use std::collections::HashMap;
+
+    let trace = std::env::var("BD_IM_TRACE").ok().as_deref() == Some("1");
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| format!("CDP 连接失败: {e}"))?;
+
+    let mut next_id: u64 = 1;
+
+    // ── 1. 开拦截（响应阶段）────────────────────────────────────────
+    let mut id: u64 = next_id;
+    next_id += 1;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        json!({
+            "id": id, "method": "Fetch.enable",
+            "params": { "patterns": [{ "urlPattern": url_pattern, "requestStage": "Response" }] }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .map_err(|e| format!("CDP 发送失败: {e}"))?;
+    let enable_id = id;
+    if trace {
+        eprintln!("[page_proxy] Fetch.enable sent");
+    }
+
+    // ── 2. 等 enable ack，然后发 evaluate ────────────────────────────
+    let mut eval_id: Option<u64> = None;
+    let mut eval_result: Option<Value> = None;
+    // gid → (requestId, status, phrase, headers)
+    let mut paused: HashMap<u64, (String, u64, Vec<Value>)> = HashMap::new();
+    let overall_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+
+    while eval_result.is_none() {
+        let remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = ws
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({ "id": next_id, "method": "Fetch.disable", "params": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return Err("页面响应超时（CDP Fetch 拦截未完成）".into());
+        }
+        let frame = match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(f)) => f,
+            Ok(None) => return Err("CDP 连接提前关闭".into()),
+            Err(_) => return Err("CDP 等待页面响应超时（无任何帧）".into()),
+        };
+        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
+        let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+
+        // ── 事件帧 ─────────────────────────────────────────────────
+        if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+            if method != "Fetch.requestPaused" {
+                continue;
+            }
+            let params = v.get("params").cloned().unwrap_or(Value::Null);
+            let rid = params
+                .get("requestId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if rid.is_empty() {
+                continue;
+            }
+            let req_method = params
+                .get("request")
+                .and_then(|r| r.get("method"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("");
+            if trace {
+                eprintln!(
+                    "[page_proxy] paused id={rid} method={req_method} status={:?}",
+                    params.get("responseStatusCode")
+                );
+            }
+            // ── 预检（OPTIONS）：由我们自己 fulfill，**不能原样放行** ──────────
+            //
+            // ★★★ 2026-12-07（决定性根因）：`imapi.douyin.com` 的预检响应里
+            // `Access-Control-Allow-Headers` 白名单是：
+            //   Origin,Content-Type,Accept,X-Tt-Env,X-Csrftoken,X-Use-Ppe,X-Use-Boe,
+            //   Content-Length,X-Tt-Token,Bd-Ticket-Guard-*（一整套）,X-Tt-Session-Dtrait*
+            // **没有 `x-secsdk-csrf-token`**。而 `im.rs::post_frame` 会给写帧带这个头
+            // （它是抖音 web 写接口的 CSRF 令牌）。浏览器因此直接报：
+            //   Access to fetch at '.../v1/message/send' from origin 'https://www.douyin.com'
+            //   has been blocked by CORS policy: Request header field x-secsdk-csrf-token
+            //   is not allowed by Access-Control-Allow-Headers in preflight
+            // 表现为页面 fetch 抛 `TypeError: Failed to fetch`，私信一条都发不出去。
+            //
+            // 旧代码「原样 continueRequest」就是把服务端这份不完整白名单交给浏览器，
+            // 于是必然失败。这里改为自己回一个宽松预检：`Access-Control-Allow-Headers`
+            // 直接回显浏览器 `Access-Control-Request-Headers` 里要的那些头，这样
+            // 服务端白名单缺项不再是障碍（真实 POST 的响应头下面已经统一补 ACAO/ACAC）。
+            if req_method.eq_ignore_ascii_case("OPTIONS") {
+                let want = params
+                    .get("request")
+                    .and_then(|r| r.get("headers"))
+                    .and_then(|h| h.as_object())
+                    .and_then(|m| {
+                        m.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("access-control-request-headers"))
+                            .and_then(|(_, v)| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let allow_headers = if want.is_empty() {
+                    "Origin,Content-Type,Accept,X-Csrftoken,X-Secsdk-Csrf-Token \
+                     Bd-Ticket-Guard-Client-Cert,Bd-Ticket-Guard-Client-Data,\
+                     Bd-Ticket-Guard-Iteration-Version,Bd-Ticket-Guard-Ree-Public-Key,\
+                     Bd-Ticket-Guard-Web-Version,Bd-Ticket-Guard-Web-Sign-Type,\
+                     X-Tt-Session-Dtrait,X-Tt-Session-Dtrait-V2,X-Tt-Session-Dtrait-Token"
+                        .to_string()
+                } else {
+                    want
+                };
+                if trace {
+                    eprintln!("[page_proxy] preflight fulfill allow={allow_headers}");
+                }
+                let gid = next_id;
+                next_id += 1;
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({
+                        "id": gid, "method": "Fetch.fulfillRequest",
+                        "params": {
+                            "requestId": rid,
+                            "responseCode": 204,
+                            "responseHeaders": [
+                                { "name": "Access-Control-Allow-Origin", "value": origin },
+                                { "name": "Access-Control-Allow-Credentials", "value": "true" },
+                                { "name": "Access-Control-Allow-Methods", "value": "GET,POST,OPTIONS" },
+                                { "name": "Access-Control-Allow-Headers", "value": allow_headers },
+                                { "name": "Access-Control-Max-Age", "value": "43200" },
+                            ],
+                            "body": "",
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .map_err(|e| format!("CDP 发送失败: {e}"))?;
+                continue;
+            }
+            let Some(status) = params.get("responseStatusCode").and_then(|x| x.as_u64()) else {
+                let gid = next_id;
+                next_id += 1;
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({ "id": gid, "method": "Fetch.continueRequest",
+                            "params": { "requestId": rid } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .map_err(|e| format!("CDP 发送失败: {e}"))?;
+                continue;
+            };
+            // ★ 切勿回传响应短语（CDP 的 responsePhrase 参数）：HTTP/2 响应的状态短语
+            // 常为空串，CDP 会直接报 `-32602 Invalid http status code or phrase`，
+            // 表现为「fulfill 失败 → 页面 fetch 永不 resolve → evaluate 永不返回 →
+            // 整条请求 45 秒超时」。实测：去掉它之后同一条请求立刻成功（200 + 73 字节）。
+            let mut headers: Vec<Value> = params
+                .get("responseHeaders")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| {
+                    let name = h
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    !(name == "access-control-allow-origin"
+                        || name == "access-control-allow-credentials"
+                        || name == "access-control-expose-headers"
+                        || name == "content-length"
+                        || name == "content-encoding")
+                })
+                .collect();
+            headers.push(json!({ "name": "Access-Control-Allow-Origin", "value": origin }));
+            headers.push(json!({ "name": "Access-Control-Allow-Credentials", "value": "true" }));
+            let gid = next_id;
+            next_id += 1;
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "id": gid, "method": "Fetch.getResponseBody",
+                        "params": { "requestId": rid } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .map_err(|e| format!("CDP 发送失败: {e}"))?;
+            paused.insert(gid, (rid, status, headers));
+            continue;
+        }
+
+        // ── 命令应答 ───────────────────────────────────────────────
+        let Some(rid_cmd) = v.get("id").and_then(|x| x.as_u64()) else {
+            continue;
+        };
+        if trace {
+            eprintln!(
+                "[page_proxy] id={} err={:?} result_keys={:?}",
+                rid_cmd,
+                v.get("error").map(|e| e.to_string()),
+                v.get("result").and_then(|r| r.as_object()).map(|o| o.keys().cloned().collect::<Vec<_>>())
+            );
+        }
+        if let Some((req_id, status, headers)) = paused.remove(&rid_cmd) {
+            let result = v.get("result").cloned().unwrap_or(Value::Null);
+            let raw = result.get("body").and_then(|x| x.as_str()).unwrap_or("");
+            let is_b64 = result
+                .get("base64Encoded")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let b64 = if is_b64 {
+                raw.to_string()
+            } else {
+                base64_encode(raw.as_bytes())
+            };
+            let gid = next_id;
+            next_id += 1;
+            if trace {
+                eprintln!(
+                    "[page_proxy] fulfill id={gid} req={req_id} code={status} b64len={}",
+                    b64.len()
+                );
+            }
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "id": gid, "method": "Fetch.fulfillRequest",
+                    "params": {
+                        "requestId": req_id,
+                        "responseCode": status,
+                        "responseHeaders": headers,
+                        "body": b64,
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .map_err(|e| format!("CDP 发送失败: {e}"))?;
+            continue;
+        }
+        if rid_cmd == enable_id && eval_id.is_none() {
+            if let Some(err) = v.get("error") {
+                return Err(format!("CDP error(Fetch.enable): {err}"));
+            }
+            let eid = next_id;
+            next_id += 1;
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "id": eid, "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": expression,
+                        "returnByValue": true,
+                        "awaitPromise": true,
+                        "timeout": 30_000,
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .map_err(|e| format!("CDP 发送失败: {e}"))?;
+            eval_id = Some(eid);
+            if trace {
+                eprintln!("[page_proxy] Fetch.enable acked, evaluating");
+            }
+            continue;
+        }
+        if Some(rid_cmd) == eval_id {
+            if let Some(err) = v.get("error") {
+                return Err(format!("CDP error(Runtime.evaluate): {err}"));
+            }
+            eval_result = Some(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    // ── 3. 收尾：关拦截（不等 ack）────────────────────────────────
+    let _ = ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "id": next_id, "method": "Fetch.disable", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .await;
+
+    let result = eval_result.unwrap_or(Value::Null);
+    if result.get("exceptionDetails").is_some() {
+        return Err(format!("页面脚本异常: {result}"));
+    }
+    let value = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    let parsed: Value =
+        serde_json::from_str(value).map_err(|e| format!("页面返回解析失败: {e}"))?;
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let status = http_status(&parsed).unwrap_or(0);
+    let b64 = parsed
+        .get("b64")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "页面没有回传响应体".to_string())?;
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("页面响应 base64 解码失败: {e}"))?;
+    if trace {
+        let text: String = body
+            .iter()
+            .map(|c| if (32..127).contains(c) { *c as char } else { '.' })
+            .take(300)
+            .collect();
+        eprintln!("[page_proxy] resp status={status} len={} text={text}", body.len());
+    }
+    Ok(CorsFetch { status, body })
+}
+
+
+/// 向 CDP 页面发一条 Runtime.evaluate（awaitPromise），返回（可能是 error）的 result。
+async fn eval_in_page(ws_url: &str, expression: &str) -> Result<Value, String> {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    let msg = json!({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true,
+            "timeout": 30_000,
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        msg.to_string().into(),
+    ))
+    .await
+    .map_err(|e| format!("CDP 发送失败: {e}"))?;
+    while let Some(frame) = ws.next().await {
+        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
+            let v: Value = serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
+            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                if let Some(err) = v.get("error") {
+                    return Err(format!("CDP error: {err}"));
+                }
+                let result = v.get("result").cloned().unwrap_or(Value::Null);
+                // 页面脚本抛异常时 result 里带 exceptionDetails
+                if result.get("exceptionDetails").is_some() {
+                    return Err(format!("页面脚本异常: {result}"));
+                }
+                return Ok(result);
+            }
+        }
+    }
+    Err("CDP 连接提前关闭".into())
+}
+
+// ---------------------------------------------------------------------------
+// 页面真实指纹（唯一可信来源）
+// ---------------------------------------------------------------------------
+
+/// 页面真实浏览器指纹。
+///
+/// ★ 2026-12-05 实测根因（「发私信把登录态烧掉」的真凶）：
+/// `a_bogus` 算法把 User-Agent 做了 RC4 加盐 + SM3（`src/sign.rs:215-218`），
+/// UA 变了签名就变 —— 实测 157 / 158 / Mac 三种 UA 产出三个不同的
+/// `b[42]/b[43]`（`0xfc21` / `0x94e8` / `0x49e5`）。
+/// 而写私信帧走的是**页面 fetch**，浏览器禁止脚本覆盖 `User-Agent`
+/// （forbidden header），所以请求实际发出的是页面自己的 UA
+/// （实测 `Chrome/158.0.0.0 ... Edg/158.0.0.0`）。
+/// 旧代码用常量 `UA`（`Chrome/157`）签名 → 签名里的 UA 与请求头的 UA 不一致
+/// → 服务端判伪 → 写操作返回空响应，几十秒后整个会话被作废。
+///
+/// 结论：签名用的 UA 必须**从页面读**，不能硬编码。
+#[derive(Clone, Debug)]
+pub struct PageFingerprint {
+    pub user_agent: String,
+    pub platform: String,
+    pub cores: u32,
+    pub mem: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub lang: String,
+}
+
+impl PageFingerprint {
+    /// 帧内 `browser_version` 字段用的「UA 去掉 `Mozilla/` 前缀」形式
+    /// （与 Python 参考实现 `im_client.py:399` 的写法一致）。
+    pub fn browser_version(&self) -> String {
+        self.user_agent
+            .strip_prefix("Mozilla/")
+            .unwrap_or(&self.user_agent)
+            .to_string()
+    }
+}
+
+static PAGE_FP: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, PageFingerprint)>>> =
+    std::sync::OnceLock::new();
+const PAGE_FP_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 读页面真实指纹（带 5 分钟缓存）。读不到返回 `None`。
+pub async fn page_fingerprint() -> Option<PageFingerprint> {
+    let cell = PAGE_FP.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((at, fp)) = guard.as_ref() {
+            if at.elapsed() < PAGE_FP_TTL {
+                return Some(fp.clone());
+            }
+        }
+    }
+    let ws = ws_or_spawn().await.ok()?;
+    let js = "(() => { try { return JSON.stringify({\
+        ua: navigator.userAgent,\
+        platform: navigator.platform || '',\
+        cores: navigator.hardwareConcurrency || 0,\
+        mem: navigator.deviceMemory || 0,\
+        screenW: screen.width || 0,\
+        screenH: screen.height || 0,\
+        lang: navigator.language || 'zh-CN'\
+    }); } catch (e) { return ''; } })()";
+    let value = eval_in_page(&ws, js).await.ok()?;
+    let text = value.get("result")?.get("value")?.as_str()?;
+    let v: Value = serde_json::from_str(text).ok()?;
+    let fp = PageFingerprint {
+        user_agent: v.get("ua").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        platform: v
+            .get("platform")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Win32")
+            .to_string(),
+        cores: v.get("cores").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        mem: v.get("mem").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        screen_w: v.get("screenW").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        screen_h: v.get("screenH").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        lang: v
+            .get("lang")
+            .and_then(|x| x.as_str())
+            .unwrap_or("zh-CN")
+            .to_string(),
+    };
+    if fp.user_agent.is_empty() {
+        return None;
+    }
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((std::time::Instant::now(), fp.clone()));
+    }
+    Some(fp)
+}
+
+/// 在页面里执行一次写操作 fetch，返回解析后的 `{http_status, body|error}`。
+///
+/// ★ 安全门禁（2026-11-20 实测教训）：自动拉起的新窗口可能还在初始化（Cookie 注入
+/// 生效前页面是未登录的），此时盲发写请求会拿到 403 甚至把会话打残。所以先打一次
+/// self 读接口确认页面上下文真的带着登录态，再执行写操作。
+async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    // 登录态自愈：CookieManager 注入没落库时，这里用 CDP 把 config.json 的会话种回去。
+    ensure_session(&ws).await;
+    // 三处字面量都用 JSON 字符串序列化嵌入 JS，彻底避开引号/换行/% 的转义坑。
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
+
+    // 门禁：页面上下文得先确认已登录。
+    //
+    // ★★★ 2026-12-07（第十五处）：原来只认 `profile/self` 的 `status_code == 0`。
+    // 实测（`_t_ps.py`/`_t_ps3.py`/`_t_lg.py`）：`profile/self` 在多种正常情况下也会
+    // 返回 `status_code:8`「用户未登录」—— 抖音对这个接口做了额外的严格校验，
+    // 而同一份 Cookie 打 `query/user` 却是 `status_code:0` 且带 `user_uid`。
+    // 只认 self 会让「页面其实已登录」被误判成未登录，写操作全部被门禁拒掉，
+    // 用户看到的就是「登录了还是发不出去」。
+    //
+    // 改成两级判据：self 的 `status_code == 0` **或** `query/user` 拿到非空
+    // `user_uid`（且不为 "0"）都算已登录。两者都不成立才算真的未登录。
+    let probe_js = "(async () => { \
+        try { \
+            const r = await fetch('https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web', { method: 'GET', credentials: 'include' }); \
+            const t = await r.text(); \
+            const m = t.match(/\\\"status_code\\\":(\\d+)/); \
+            const st = m ? parseInt(m[1]) : -1; \
+            let uid = ''; \
+            if (st !== 0) { \
+                try { \
+                    const r2 = await fetch('https://www.douyin.com/aweme/v1/web/query/user?device_platform=webapp&aid=6383&channel=channel_pc_web&publish_video_strategy_type=2', { method: 'GET', credentials: 'include' }); \
+                    const j2 = await r2.json(); \
+                    uid = String(j2 && j2.user_uid || ''); \
+                    if (uid === '0') uid = ''; \
+                } catch (e2) {} \
+            } \
+            return JSON.stringify({ http_status: r.status, st: st, uid: uid, body: t.slice(0, 120) }); \
+        } catch (e) { \
+            return JSON.stringify({ error: String(e) }); \
+        } \
+    })()";
+    let probe_result = eval_in_page(&ws, probe_js).await?;
+    let probe_text = probe_result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 门禁探测未返回值".to_string())?;
+    let probe: Value = serde_json::from_str(probe_text).map_err(|e| format!("门禁响应解析失败: {e}"))?;
+    if let Some(err) = probe.get("error") {
+        return Err(format!("页面上下文异常: {err}"));
+    }
+    let probe_st = probe.get("st").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let probe_uid = probe.get("uid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if probe_st != 0 && probe_uid.is_empty() {
+        return Err(format!(
+            "动作代理页面未登录（self status_code={probe_st}）：请等待窗口登录或重新扫码"
+        ));
+    }
+
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const csrf = (document.cookie.match(/(?:^|;\\s*)passport_csrf_token=([^;]+)/) || [,''])[1] \
+             || (document.cookie.match(/(?:^|;\\s*)passport_csrf_token_default=([^;]+)/) || [,''])[1] \
+             || 'DOWNGRADE'; \
+           const r = await fetch({url_lit}, {{ \
+             method: 'POST', \
+             headers: {{ \
+               'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', \
+               'x-secsdk-csrf-token': csrf \
+             }}, \
+             credentials: 'include', \
+             body: {body_lit} \
+           }}); \
+           const t = await r.text(); \
+           return JSON.stringify({{ http_status: r.status, body: t.slice(0, 20000) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+       }})()"
+    );
+    let result = eval_in_page(&ws, &js).await?;
+    let text = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))
+}
+
+/// 官方播放历史上报（`history/write`）。
+///
+/// ★ 2026-11-29 实测：这个接口**不需要** self 门禁的额外往返（每上报一条视频都多
+/// 一次请求太贵，播放时切条很频繁），也不需要 a_bogus/msToken 等 34 个指纹参数
+/// （删光 query 仍是 `status_code:0`），所以这里不复用 `page_fetch`，而是只发一次
+/// 页面上下文 POST。唯一的硬条件是**域名必须是 `www-hj.douyin.com`**（调用方传入）。
+pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const r = await fetch({url_lit}, {{ \
+             method: 'POST', \
+             headers: {{ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }}, \
+             credentials: 'include', \
+             body: {body_lit} \
+           }}); \
+           const t = await r.text(); \
+           return JSON.stringify({{ http_status: r.status, body: t.slice(0, 2000) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+       }})()"
+    );
+    let result = eval_in_page(&ws, &js).await?;
+    let text = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    let parsed: Value = serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))?;
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let status = http_status(&parsed).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("页面请求返回 HTTP {status}"));
+    }
+    let body_text = body_str(&parsed);
+    // 成功判定只看能否解析出 status_code==0；解析不出也当成功（接口返回体可能精简）。
+    match serde_json::from_str::<Value>(&body_text) {
+        Ok(v) => {
+            let sc = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+            if sc != 0 {
+                let msg = v.get("status_msg").and_then(|x| x.as_str()).unwrap_or("");
+                return Err(format!("status_code={sc} {msg}").trim().to_string());
+            }
+            Ok(v)
+        }
+        Err(_) => Ok(json!({ "raw": body_text })),
+    }
+}
+
+/// 页面上下文 JSON POST（私信已读上报 `im_communication/msg_read_switch/` 等）。
+///
+/// ★ 2026-11-29 实测：`msg_read_switch` 只需要 `device_platform/aid/channel` 三个 query
+/// 即可回 `err_code:0`，**不需要 a_bogus**；但必须带登录 Cookie，所以仍要走页面上下文。
+pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let body_lit = serde_json::to_string(body_json).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const r = await fetch({url_lit}, {{ \
+             method: 'POST', \
+             headers: {{ 'Content-Type': 'application/json' }}, \
+             credentials: 'include', \
+             body: {body_lit} \
+           }}); \
+           const t = await r.text(); \
+           return JSON.stringify({{ http_status: r.status, body: t.slice(0, 2000) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+       }})()"
+    );
+    let result = eval_in_page(&ws, &js).await?;
+    let text = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    let parsed: Value = serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))?;
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let status = http_status(&parsed).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("页面请求返回 HTTP {status}"));
+    }
+    let body_text = body_str(&parsed);
+    match serde_json::from_str::<Value>(&body_text) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(json!({ "raw": body_text })),
+    }
+}
+
+/// 在页面上下文发一条 protobuf（ArrayBuffer）POST。
+///
+/// `imapi.douyin.com` 的写接口（置顶 `v1/conversation/set_setting_info` 等）跨域，
+/// 后端 reqwest 直连要被 ja3/证书校验挡，页面内 fetch 则带上真实登录态。
+/// 实测（`_probe_pin_flip.py`）：`set_setting_info` 不需要 a_bogus、不需要 ECDSA
+/// `request_sign`，只要页面内的 Cookie；响应体二进制只取可打印片段回传。
+///
+/// ★ 2026-12-04：`imapi.douyin.com` 的 POST 响应不带 `Access-Control-Allow-Origin`，
+/// 页面里裸 `fetch` 必 `TypeError: Failed to fetch`（详见 `eval_with_cors_override`）。
+/// 所以这里也必须走 CORS 头注入路径，否则置顶请求永远到不了服务端。
+pub async fn page_post_protobuf(url: &str, body: &[u8]) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let b64 = base64_encode(body);
+    let b64_lit = serde_json::to_string(&b64).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const raw = atob({b64_lit}); \
+           const arr = new Uint8Array(raw.length); \
+           for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i); \
+           const r = await fetch({url_lit}, {{ \
+             method: 'POST', \
+             headers: {{ 'content-type': 'application/x-protobuf', 'accept': 'application/x-protobuf' }}, \
+             credentials: 'include', \
+             body: arr \
+           }}); \
+           const buf = await r.arrayBuffer(); \
+           const bytes = new Uint8Array(buf); \
+           let bin = ''; \
+           const CH = 0x8000; \
+           for (let i = 0; i < bytes.length; i += CH) {{ \
+             bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH)); \
+           }} \
+           let text = ''; \
+           for (let i = 0; i < bytes.length; i++) {{ \
+             const c = bytes[i]; \
+             text += (c >= 32 && c < 127) ? String.fromCharCode(c) : '.'; \
+           }} \
+           return JSON.stringify({{ http_status: r.status, len: bytes.length, text: text.slice(0, 1200), b64: btoa(bin) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+        }})()"
+    );
+    let got = eval_with_cors_override(
+        &ws,
+        "https://imapi.douyin.com/*",
+        "https://www.douyin.com",
+        &js,
+    )
+    .await?;
+    if got.status != 200 {
+        return Err(format!("页面请求返回 HTTP {}", got.status));
+    }
+    // 只取可打印片段的调用方（置顶看 "OK"）仍然需要 text，从原始字节里重新解出来。
+    let parsed: Value = serde_json::from_slice(&got.body).unwrap_or(Value::Null);
+    if std::env::var("BD_IM_TRACE").ok().as_deref() == Some("1") {
+        // 线上排障最缺的就是「服务端到底回了什么」：把可打印片段打出来，
+        // IM 的各种 INVALID_REQUEST / unexepcted session length 都能一眼看出。
+        let text: String = got
+            .body
+            .iter()
+            .map(|c| if (32..127).contains(c) { *c as char } else { '.' })
+            .take(300)
+            .collect();
+        eprintln!("[page_proxy] resp status={} len={} text={text}", got.status, got.body.len());
+    }
+    if parsed.get("text").is_some() {
+        return Ok(parsed);
+    }
+    let text: String = got
+        .body
+        .iter()
+        .map(|c| if (32..127).contains(c) { *c as char } else { '.' })
+        .take(1200)
+        .collect();
+    Ok(json!({ "http_status": got.status, "len": got.body.len(), "text": text }))
+}
+
+/// 页面上下文发 protobuf POST，并**把响应体原样取回**（base64）。
+///
+/// 与 `page_post_protobuf` 的区别：那个只回可打印片段（给置顶之类只看 "OK" 的场景），
+/// 这里回完整字节，调用方可以交给 `im_proto::parse_response` 正经解析。
+///
+/// ★ 2026-12-04 为什么必须有这个函数：私信（建会话 `v2/conversation/create`、
+/// 发消息 `v1/message/send`、拉历史 `v1/message/get_by_conversation`）原来全部走
+/// `post_frame` 的裸 reqwest。`imapi.douyin.com` 是跨域写接口，裸 HTTP 请求在
+/// Argus 眼里就是「非真实页面上下文」——本项目在动作代理那段注释里已经踩过并写明
+/// 这个坑（纯 HTTP 仿写写请求必被 Argus 判伪、当场烧掉会话），但私信这条链路当时
+/// 漏掉了。实测后果：10:14:07 发一条私信 → 服务端接受（success:true）→
+/// 10:17:07 整份会话在服务端被判「用户未登录」，`profile/self` 直连也返回
+/// `status_code:8`，用户被迫重新扫码。所以私信所有帧改走页面 fetch，
+/// 宁可多依赖一次动作代理窗，也不能再烧登录态。
+pub async fn page_post_protobuf_bytes(
+    url: &str,
+    body: &[u8],
+    extra_headers: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let trace = std::env::var("BD_IM_TRACE").ok().as_deref() == Some("1");
+    if trace { eprintln!("[page_proxy] enter url={url} bodylen={}", body.len()); }
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    if trace { eprintln!("[page_proxy] ws ready"); }
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    if trace { eprintln!("[page_proxy] session ensured"); }
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let b64 = base64_encode(body);
+    let b64_lit = serde_json::to_string(&b64).map_err(|e| e.to_string())?;
+    // ★★ 2026-12-05 决定性修复：**调用方构造的请求头必须真的发出去**。
+    //
+    // 原来这里只硬编码了 `content-type` / `accept` 两个头，`im.rs::post_frame` 精心
+    // 算出来的 `x-secsdk-csrf-token`、`bd-ticket-guard-*` 六头、`x-tt-session-dtrait`、
+    // `referer`、`origin` **全部被静默丢弃**，只有 cookie 靠 `credentials: 'include'`
+    // 兜住了。这就是「create 能过、send 被 KICK」的分水岭：发消息是写操作，服务端
+    // 要 CSRF 令牌与 TicketGuard 签名，缺了就回 `{"decision": "KICK"}` 并作废会话。
+    //
+    // 页面 fetch 的白名单里，`cookie`/`host`/`user-agent` 等是 forbidden header，
+    // 浏览器会自动补（且补的正是页面真实值，比我们自己塞更可信），所以这里跳过，
+    // 其余一律照发。
+    let mut hdr_pairs: Vec<(String, String)> = Vec::new();
+    for (k, v) in extra_headers {
+        let kl = k.to_ascii_lowercase();
+        if matches!(
+            kl.as_str(),
+            "cookie" | "host" | "user-agent" | "content-length" | "connection" | "referer" | "origin"
+        ) {
+            continue;
+        }
+        hdr_pairs.push((k.clone(), v.clone()));
+    }
+    hdr_pairs.push(("content-type".to_string(), "application/x-protobuf".to_string()));
+    hdr_pairs.push(("accept".to_string(), "application/x-protobuf".to_string()));
+    // 直接序列化成 JSON **对象**（而不是键值对数组）：数组字面量塞进 `JSON.parse(...)`
+    // 会先被 toString 成 "accept,application/..." 再解析，报
+    // `SyntaxError: Unexpected token 'a'`（实测踩过）。对象字面量没有这个问题。
+    let hdr_map: serde_json::Map<String, Value> = hdr_pairs
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let hdr_json = serde_json::to_string(&hdr_map).map_err(|e| e.to_string())?;
+    // 页面里用 btoa 回传字节：分片拼接，避免大响应触发 apply 参数上限。
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const raw = atob({b64_lit}); \
+           const arr = new Uint8Array(raw.length); \
+           for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i); \
+           const hdr = {hdr_json}; \
+           const r = await fetch({url_lit}, {{ \
+             method: 'POST', \
+             headers: hdr, \
+             credentials: 'include', \
+             body: arr \
+           }}); \
+           const buf = await r.arrayBuffer(); \
+           const bytes = new Uint8Array(buf); \
+           let bin = ''; \
+           const CH = 0x8000; \
+           for (let i = 0; i < bytes.length; i += CH) {{ \
+             bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH)); \
+           }} \
+           return JSON.stringify({{ http_status: r.status, len: bytes.length, b64: btoa(bin) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+        }})()"
+    );
+    // 必须走 CORS 头注入路径：`imapi.douyin.com` 的 POST 响应不带
+    // `Access-Control-Allow-Origin`，页面里直接 fetch 会 `TypeError: Failed to fetch`。
+    let got = eval_with_cors_override(
+        &ws,
+        "https://imapi.douyin.com/*",
+        "https://www.douyin.com",
+        &js,
+    )
+    .await?;
+    if got.status != 200 {
+        return Err(format!("页面请求返回 HTTP {}", got.status));
+    }
+    Ok(got.body)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn http_status(v: &Value) -> Option<u16> {
+    v.get("http_status").and_then(|x| x.as_u64()).map(|n| n as u16)
+}
+
+fn body_str(v: &Value) -> String {
+    v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+fn error_msg(v: &Value) -> String {
+    v.get("error").and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+/// 统一解析：页面脚本本身出错 / HTTP 非 200 / body 里 status_code != 0 都算失败。
+fn parse_result(v: &Value) -> Result<Value, String> {
+    if let Some(err) = v.get("error") {
+        return Err(err.as_str().unwrap_or("页面脚本异常").to_string());
+    }
+    let status = http_status(v).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("页面请求返回 HTTP {status}"));
+    }
+    let body = body_str(v);
+    if body.is_empty() {
+        return Err("页面请求返回空 body".into());
+    }
+    let parsed: Value = serde_json::from_str(&body).map_err(|_| body.clone())?;
+    let status_code = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+    if status_code != 0 {
+        let msg = parsed
+            .get("status_msg")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        return Err(format!("status_code={status_code} {msg}").trim().to_string());
+    }
+    Ok(parsed)
+}
+
+/// 页面上下文 GET 读接口（不强制 self 门禁；读接口不烧会话，且天然带页面指纹
+/// 绕过 Argus 的「非真实页面上下文」判定 —— 与写接口同一载体，只是只读）。
+///
+/// 2026-11-22 新增：`/aweme/v1/web/mix/listcollection/`（带 sec_user_id）在页面
+/// fetch 下返回 `status_code:0`；纯 HTTP（webSign）打同端点被 Argus 403。作者主页
+/// 合集列表由此路线拉取。
+pub async fn page_fetch_get(url: &str) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    // ★ 2026-11-22：body 原样传回会被 4 万字符截断（mix_infos 每个对象含 author 全量
+    // 信息，几个对象就超限，JSON 被切断导致解析失败而误回退 HTTP）。所以在页面里
+    // 先 JSON.parse + 精简 mix_infos 字段再传回。
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const r = await fetch({url_lit}, {{ \
+             method: 'GET', \
+             credentials: 'include', \
+             headers: {{ 'accept': 'application/json' }} \
+           }}); \
+           const t = await r.text(); \
+           try {{ \
+             const j = JSON.parse(t); \
+              if (j && typeof j.status_code !== 'undefined' && !Array.isArray(j.mix_infos)) {{ \
+                return JSON.stringify({{ http_status: r.status, body: JSON.stringify(j) }}); \
+              }} \
+             if (j && Array.isArray(j.mix_infos)) {{ \
+               j.mix_infos = j.mix_infos.map(function(m) {{ \
+                 var cu = m.cover_url || m.cover; \
+                 var cuu = (cu && cu.url_list && cu.url_list.length) ? cu.url_list[0] : ''; \
+                 var au = m.author || {{}}; \
+                 var at = (au.avatar_thumb || au.avatar_medium || au.avatar_larger || {{}}); \
+                 var atu = (at.url_list && at.url_list.length) ? at.url_list[0] : ''; \
+                 return {{ \
+                   mix_id: m.mix_id || '', \
+                   mix_name: m.mix_name || '', \
+                   cover_url: cuu, \
+                   desc: m.desc || '', \
+                   statis: m.statis || m.statistics || {{}}, \
+                   create_time: m.create_time || 0, \
+                   update_time: m.update_time || 0, \
+                   mix_type: m.mix_type || 0, \
+                   author: {{ \
+                     nickname: au.nickname || '', \
+                     sec_uid: au.sec_uid || '', \
+                     avatar_thumb: atu \
+                   }} \
+                 }}; \
+               }}); \
+               return JSON.stringify({{ http_status: r.status, body: JSON.stringify(j) }}); \
+             }} \
+           }} catch (e) {{}} \
+           return JSON.stringify({{ http_status: r.status, body: t.slice(0, 200000) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+       }})()"
+    );
+    let result = eval_in_page(&ws, &js).await?;
+    let text = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))
+}
+
+/// ── 各写接口的 URL/body 构造 ────────────────────────────────
+
+async fn query_url(path: &str) -> String {
+    let fp = page_fingerprint().await;
+    format!("{HJ_BASE}{path}?{}", base_query(fp.as_ref()))
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 视频点赞 / 取消点赞。
+pub async fn digg(aweme_id: &str, liked: bool) -> Result<Value, String> {
+    let typ = if liked { "1" } else { "0" };
+    let url = query_url("/aweme/v1/web/commit/item/digg/").await;
+    let body = form_body(&[("aweme_id", aweme_id), ("item_type", "0"), ("type", typ)]);
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "liked": liked, "aweme_id": aweme_id, "detail": parsed }))
+}
+
+/// 收藏 / 取消收藏。
+pub async fn collect(aweme_id: &str, collected: bool) -> Result<Value, String> {
+    let action = if collected { "1" } else { "0" };
+    let url = query_url("/aweme/v1/web/aweme/collect/").await;
+    let body = form_body(&[("aweme_id", aweme_id), ("action", action)]);
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "collected": collected, "aweme_id": aweme_id, "detail": parsed }))
+}
+
+/// 关注 / 取消关注。
+pub async fn follow(user_id: &str, follow: bool) -> Result<Value, String> {
+    let typ = if follow { "1" } else { "0" };
+    let url = query_url("/aweme/v1/web/commit/follow/user/").await;
+    let body = form_body(&[
+        ("user_id", user_id),
+        ("sec_user_id", user_id),
+        ("type", typ),
+    ]);
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "follow": follow, "user_id": user_id, "detail": parsed }))
+}
+
+/// 「不感兴趣」上报（fire-and-forget 类，也走页面上下文避免烧会话）。
+pub async fn dislike(aweme_id: &str) -> Result<Value, String> {
+    let url = query_url("/aweme/v1/web/commit/item/dislike/").await;
+    let body = form_body(&[("aweme_id", aweme_id), ("item_type", "0"), ("type", "1")]);
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "aweme_id": aweme_id, "detail": parsed }))
+}
+
+/// 评论点赞 / 取消点赞。
+///
+/// ★ 2026-11-20 实测定论：参数必须在 **query** 里（cid/aweme_id/digg_type/channel_id/
+/// app_name/item_type/level/enter_from/previous_page/type），body 留空；旧实现把
+/// cid/comment_id/item_type/type/level 全塞 body → 恒 `status_code:5 参数不合法`。
+/// digg_type/type: 1=点赞, 2=取消（参考实现 comment_actions.set_comment_liked 同款）。
+pub async fn comment_digg(aweme_id: &str, comment_id: &str, liked: bool) -> Result<Value, String> {
+    let typ = if liked { "1" } else { "2" };
+    let url = format!(
+        "{}&cid={}&aweme_id={}&digg_type={}&channel_id=0&app_name=aweme&item_type=0&level=1\
+         &enter_from=discover&previous_page=discover&type={}",
+        query_url("/aweme/v1/web/comment/digg/").await,
+        urlencoding::encode(comment_id),
+        urlencoding::encode(aweme_id),
+        typ,
+        typ,
+    );
+    let body = String::new();
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "liked": liked, "comment_id": comment_id, "detail": parsed }))
+}
+
+/// 发布评论（含回复）。
+pub async fn comment_publish(
+    aweme_id: &str,
+    text: &str,
+    reply_id: &str,
+    reply_to_reply_id: &str,
+) -> Result<Value, String> {
+    let url = query_url("/aweme/v1/web/comment/publish/").await;
+    let mut pairs = vec![
+        ("aweme_id", aweme_id),
+        ("text", text),
+        ("text_extra", "[]"),
+        ("is_following", "0"),
+        ("aweme_type", "0"),
+    ];
+    if !reply_id.is_empty() {
+        pairs.push(("reply_id", reply_id));
+    }
+    if !reply_to_reply_id.is_empty() {
+        pairs.push(("reply_to_reply_id", reply_to_reply_id));
+    }
+    let body = form_body(&pairs);
+    parse_result(&page_fetch(&url, &body).await?)
+        .map(|parsed| json!({ "success": true, "message": "评论已发布", "detail": parsed }))
+}

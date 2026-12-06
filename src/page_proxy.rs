@@ -475,16 +475,68 @@ async fn eval_with_cors_override(
                     params.get("responseStatusCode")
                 );
             }
-            // 预检（OPTIONS）必须原样放行：它的响应体是空的，fulfill 会把
-            // Access-Control-Allow-Headers/Methods 弄丢，导致后续 POST 被 CORS 拒掉。
+            // ── 预检（OPTIONS）：由我们自己 fulfill，**不能原样放行** ──────────
+            //
+            // ★★★ 2026-12-07（决定性根因）：`imapi.douyin.com` 的预检响应里
+            // `Access-Control-Allow-Headers` 白名单是：
+            //   Origin,Content-Type,Accept,X-Tt-Env,X-Csrftoken,X-Use-Ppe,X-Use-Boe,
+            //   Content-Length,X-Tt-Token,Bd-Ticket-Guard-*（一整套）,X-Tt-Session-Dtrait*
+            // **没有 `x-secsdk-csrf-token`**。而 `im.rs::post_frame` 会给写帧带这个头
+            // （它是抖音 web 写接口的 CSRF 令牌）。浏览器因此直接报：
+            //   Access to fetch at '.../v1/message/send' from origin 'https://www.douyin.com'
+            //   has been blocked by CORS policy: Request header field x-secsdk-csrf-token
+            //   is not allowed by Access-Control-Allow-Headers in preflight
+            // 表现为页面 fetch 抛 `TypeError: Failed to fetch`，私信一条都发不出去。
+            //
+            // 旧代码「原样 continueRequest」就是把服务端这份不完整白名单交给浏览器，
+            // 于是必然失败。这里改为自己回一个宽松预检：`Access-Control-Allow-Headers`
+            // 直接回显浏览器 `Access-Control-Request-Headers` 里要的那些头，这样
+            // 服务端白名单缺项不再是障碍（真实 POST 的响应头下面已经统一补 ACAO/ACAC）。
             if req_method.eq_ignore_ascii_case("OPTIONS") {
+                let want = params
+                    .get("request")
+                    .and_then(|r| r.get("headers"))
+                    .and_then(|h| h.as_object())
+                    .and_then(|m| {
+                        m.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("access-control-request-headers"))
+                            .and_then(|(_, v)| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let allow_headers = if want.is_empty() {
+                    "Origin,Content-Type,Accept,X-Csrftoken,X-Secsdk-Csrf-Token \
+                     Bd-Ticket-Guard-Client-Cert,Bd-Ticket-Guard-Client-Data,\
+                     Bd-Ticket-Guard-Iteration-Version,Bd-Ticket-Guard-Ree-Public-Key,\
+                     Bd-Ticket-Guard-Web-Version,Bd-Ticket-Guard-Web-Sign-Type,\
+                     X-Tt-Session-Dtrait,X-Tt-Session-Dtrait-V2,X-Tt-Session-Dtrait-Token"
+                        .to_string()
+                } else {
+                    want
+                };
+                if trace {
+                    eprintln!("[page_proxy] preflight fulfill allow={allow_headers}");
+                }
                 let gid = next_id;
                 next_id += 1;
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({ "id": gid, "method": "Fetch.continueRequest",
-                            "params": { "requestId": rid } })
-                        .to_string()
-                        .into(),
+                    json!({
+                        "id": gid, "method": "Fetch.fulfillRequest",
+                        "params": {
+                            "requestId": rid,
+                            "responseCode": 204,
+                            "responseHeaders": [
+                                { "name": "Access-Control-Allow-Origin", "value": origin },
+                                { "name": "Access-Control-Allow-Credentials", "value": "true" },
+                                { "name": "Access-Control-Allow-Methods", "value": "GET,POST,OPTIONS" },
+                                { "name": "Access-Control-Allow-Headers", "value": allow_headers },
+                                { "name": "Access-Control-Max-Age", "value": "43200" },
+                            ],
+                            "body": "",
+                        }
+                    })
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .map_err(|e| format!("CDP 发送失败: {e}"))?;
@@ -1252,6 +1304,54 @@ fn parse_result(v: &Value) -> Result<Value, String> {
         return Err(format!("status_code={status_code} {msg}").trim().to_string());
     }
     Ok(parsed)
+}
+
+/// 页面上下文 GET，**返回响应头**（`page_fetch_get` 只给 body，读不到
+/// `x-tt-verify-passport-decision` 这类「要不要二次验证」的信号）。
+///
+/// 2026-12-07 新增。真实抖音前端取私信身份令牌的完整路径（逆向
+/// `_dy_js/3191.7c5ff2c3.js` `getIdentitySecurityTokenRequest`）：
+///   1. `GET /passport/safe/get_identity_security_token/?scene=web_im&auto_retry_req=0
+///      &skip_verify=false&identity_token_force_get_tag=0`
+///   2. 成功 → `{identity_security_token, device_id}` →
+///      `identity_security_param = JSON.stringify({token})`
+///   3. 失败且响应头有 `x-tt-verify-passport-decision` → `need_verify=1` → 弹验证
+/// 所以这里必须把响应头一起带回来，否则调用方无法区分「没登录」「要验证」
+/// 「被风控拒绝」。
+pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let _inflight = InflightGuard::new();
+    ensure_session(&ws).await;
+    let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(async () => {{ \
+         try {{ \
+           const r = await fetch({url_lit}, {{ \
+             method: 'GET', \
+             credentials: 'include', \
+             headers: {{ 'accept': 'application/json, text/plain, */*' }}, \
+             cache: 'no-store' \
+           }}); \
+           const t = await r.text(); \
+           const h = {{}}; \
+           r.headers.forEach(function(v, k) {{ h[k] = v; }}); \
+           return JSON.stringify({{ http_status: r.status, headers: h, body: t.slice(0, 20000) }}); \
+         }} catch (e) {{ \
+           return JSON.stringify({{ error: String(e) }}); \
+         }} \
+       }})()",
+        url_lit = url_lit
+    );
+    let result = eval_in_page(&ws, &js).await?;
+    let text = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))
 }
 
 /// 页面上下文 GET 读接口（不强制 self 门禁；读接口不烧会话，且天然带页面指纹
