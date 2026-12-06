@@ -820,13 +820,33 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
 
-    // 门禁：页面上下文得先确认已登录（self 返回 status_code=0 且带昵称）。
+    // 门禁：页面上下文得先确认已登录。
+    //
+    // ★★★ 2026-12-07（第十五处）：原来只认 `profile/self` 的 `status_code == 0`。
+    // 实测（`_t_ps.py`/`_t_ps3.py`/`_t_lg.py`）：`profile/self` 在多种正常情况下也会
+    // 返回 `status_code:8`「用户未登录」—— 抖音对这个接口做了额外的严格校验，
+    // 而同一份 Cookie 打 `query/user` 却是 `status_code:0` 且带 `user_uid`。
+    // 只认 self 会让「页面其实已登录」被误判成未登录，写操作全部被门禁拒掉，
+    // 用户看到的就是「登录了还是发不出去」。
+    //
+    // 改成两级判据：self 的 `status_code == 0` **或** `query/user` 拿到非空
+    // `user_uid`（且不为 "0"）都算已登录。两者都不成立才算真的未登录。
     let probe_js = "(async () => { \
         try { \
             const r = await fetch('https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web', { method: 'GET', credentials: 'include' }); \
             const t = await r.text(); \
-            const m = t.match(/'\"?status_code'\"?:\\s*(\\d+)/) || t.match(/\\\"status_code\\\":(\\d+)/); \
-            return JSON.stringify({ http_status: r.status, st: m ? parseInt(m[1]) : -1, body: t.slice(0, 120) }); \
+            const m = t.match(/\\\"status_code\\\":(\\d+)/); \
+            const st = m ? parseInt(m[1]) : -1; \
+            let uid = ''; \
+            if (st !== 0) { \
+                try { \
+                    const r2 = await fetch('https://www.douyin.com/aweme/v1/web/query/user?device_platform=webapp&aid=6383&channel=channel_pc_web&publish_video_strategy_type=2', { method: 'GET', credentials: 'include' }); \
+                    const j2 = await r2.json(); \
+                    uid = String(j2 && j2.user_uid || ''); \
+                    if (uid === '0') uid = ''; \
+                } catch (e2) {} \
+            } \
+            return JSON.stringify({ http_status: r.status, st: st, uid: uid, body: t.slice(0, 120) }); \
         } catch (e) { \
             return JSON.stringify({ error: String(e) }); \
         } \
@@ -842,7 +862,8 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
         return Err(format!("页面上下文异常: {err}"));
     }
     let probe_st = probe.get("st").and_then(|x| x.as_i64()).unwrap_or(-1);
-    if probe_st != 0 {
+    let probe_uid = probe.get("uid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if probe_st != 0 && probe_uid.is_empty() {
         return Err(format!(
             "动作代理页面未登录（self status_code={probe_st}）：请等待窗口登录或重新扫码"
         ));
