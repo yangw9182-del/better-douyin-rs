@@ -395,19 +395,41 @@ async fn identity_security_headers() -> Vec<(String, String)> {
         .and_then(|d| d.get("description"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let need_verify = resp
-        .get("headers")
-        .and_then(|h| h.get("x-tt-verify-passport-decision"))
-        .is_some();
-    let zt_err = resp
-        .get("headers")
-        .and_then(|h| h.get("x-tt-identity-zt-err"))
-        .is_some();
+    let header_of = |name: &str| {
+        resp.get("headers")
+            .and_then(|h| h.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let need_verify = !header_of("x-tt-verify-passport-decision").is_empty();
+    let zt_err = !header_of("x-tt-identity-zt-err").is_empty();
+    let hdr_code = header_of("bd-tt-error-code");
     eprintln!(
-        "[im] 取私信身份令牌失败：http={http_status} code={err_code} \
+        "[im] 取私信身份令牌失败：http={http_status} code={err_code} hdr_code={hdr_code} \
          need_verify={need_verify} zt_err={zt_err} desc={err_desc}"
     );
+    // 记下原因，供 send_text 生成准确文案（不能让用户对着「验证」提示瞎等，
+    // 实际可能是网络出口被地区风控拒绝）。
+    IDENTITY_FAIL.with(|cell| {
+        *cell.borrow_mut() = if need_verify {
+            "need_verify".to_string()
+        } else if zt_err {
+            "zt_err".to_string()
+        } else if err_code == 4031 || hdr_code == "4031" {
+            "blocked_region".to_string()
+        } else if err_code != 0 {
+            format!("code_{err_code}")
+        } else {
+            format!("http_{http_status}")
+        };
+    });
     Vec::new()
+}
+
+thread_local! {
+    /// 最近一次取身份令牌失败的原因（`need_verify` / `zt_err` / `blocked_region` / …）。
+    static IDENTITY_FAIL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 fn build_frame(
@@ -999,11 +1021,29 @@ pub async fn send_text(
     // **整个 60 天会话被服务端作废** —— 用户看到的「提示成功 + 登录掉了」
     // （m00207 / m08963）就是这么来的。所以这里宁可报错也不能发。
     if identity_headers.is_empty() {
-        anyhow::bail!(
-            "无法获取私信身份令牌：抖音要求先完成一次安全验证（账号风险校验）。\
-             请点「重新登录」在登录窗口里完成验证后再发送 —— \
-             直接发送会被服务端判为风险请求并作废登录态。"
-        );
+        let reason = IDENTITY_FAIL.with(|cell| cell.borrow().clone());
+        let hint = match reason.as_str() {
+            // 实测：出口 IP 在境外（本机是香港数据中心 82.152.166.250）时，
+            // passport 一律回 4031「已阻止此次访问」，并且**不带**
+            // x-tt-verify-passport-decision —— 即不是「等用户过验证」，
+            // 而是该网络出口被直接拒绝。改代码、改 Cookie、换 UA 都无效。
+            "blocked_region" => {
+                "抖音拒绝了当前网络出口（服务端风控 error_code=4031，未要求验证）。\
+                 请关闭代理 / 切换到国内网络后重启应用重试 —— \
+                 这是网络侧限制，应用内无法绕过。"
+            }
+            "need_verify" => {
+                "抖音要求先完成一次安全验证。请点「重新登录」在登录窗口里完成滑块验证后再发送。"
+            }
+            "zt_err" => "抖音风控系统繁忙，请稍等一分钟再试。",
+            other => {
+                return Err(anyhow::anyhow!(
+                    "无法获取私信身份令牌（{other}）。直接发送会被服务端判为风险请求\
+                     并作废登录态，已中止本次发送。"
+                ))
+            }
+        };
+        anyhow::bail!("{hint}");
     }
     let frame = build_frame(
         signer,
