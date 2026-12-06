@@ -851,11 +851,14 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     let js = format!(
         "(async () => {{ \
          try {{ \
+           const csrf = (document.cookie.match(/(?:^|;\\s*)passport_csrf_token=([^;]+)/) || [,''])[1] \
+             || (document.cookie.match(/(?:^|;\\s*)passport_csrf_token_default=([^;]+)/) || [,''])[1] \
+             || 'DOWNGRADE'; \
            const r = await fetch({url_lit}, {{ \
              method: 'POST', \
              headers: {{ \
                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', \
-               'x-secsdk-csrf-token': 'DOWNGRADE' \
+               'x-secsdk-csrf-token': csrf \
              }}, \
              credentials: 'include', \
              body: {body_lit} \

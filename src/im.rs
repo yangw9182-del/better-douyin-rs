@@ -1105,15 +1105,26 @@ async fn im_request(
     }
 
     let headers = im_headers(&client.cookie, uri);
-    let ua = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(UA)
-        .to_string();
 
-    let query = sign::build_query(&params);
-    let a_bogus = sign::sign_detail(&query, &ua);
-    params.insert("a_bogus".into(), a_bogus);
+    // ★★★ 2026-12-07（第十四处，默认关）：这里原来**无条件**给每条读请求都塞一个
+    // `a_bogus`。而本项目的 `sign::sign_detail` 已确认算错（同 UA 下 213 字节，真实
+    // 页面 188 字节，见 `src/sign.rs` 与 `性能与缺陷修复报告.md` 3.x）。带一个「形状
+    // 对但内容错」的签名，比完全不带更容易被风控判成伪造 —— 好友列表每 30 秒刷新一次
+    // （`im_friend_refresh_interval_seconds`），等于每 30 秒往服务端送一次假签名，
+    // 与「刚登录几分钟后会话又被作废」的时间特征吻合。
+    //
+    // 默认只发不带 `a_bogus` 的裸 query：抖音的这些 web 接口在没有签名时走「降级放行」
+    // 分支（实测 `query/user` 不带签名仍 `status_code:0`），而带错签名会被判伪造。
+    // 想复现对照实验可设 `BD_IM_READ_BOGUS=1`。
+    if std::env::var("BD_IM_READ_BOGUS").ok().as_deref() == Some("1") {
+        let ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(UA);
+        let query = sign::build_query(&params);
+        let a_bogus = sign::sign_detail(&query, ua);
+        params.insert("a_bogus".into(), a_bogus);
+    }
 
     let url = format!("{IM_HOST}{uri}");
     let builder = if method == Method::POST {

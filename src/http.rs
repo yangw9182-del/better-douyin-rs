@@ -621,10 +621,22 @@ impl DouyinClient {
             HeaderName::from_static("origin"),
             HeaderValue::from_static("https://www.douyin.com"),
         );
-        headers.insert(
-            HeaderName::from_static("x-secsdk-csrf-token"),
-            HeaderValue::from_static("DOWNGRADE"),
-        );
+        // ★ 2026-12-07（第十四处）：这里原来写死 `HeaderValue::from_static("DOWNGRADE")`。
+        // `x-secsdk-csrf-token` 是抖音写接口的 CSRF 令牌，`DOWNGRADE` 只是「拿不到真令牌
+        // 时的降级标记」；Cookie 里明明有 `passport_csrf_token` 却一直发降级值，写接口会
+        // 判成令牌无效。与 `src/im.rs::post_frame`、`src/page_proxy.rs::page_fetch` 同一修法：
+        // 优先读真值，读不到才回退 `DOWNGRADE`。
+        let csrf_token = {
+            let map = self.cookie_map();
+            map.get("passport_csrf_token")
+                .or_else(|| map.get("passport_csrf_token_default"))
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "DOWNGRADE".to_string())
+        };
+        if let Ok(value) = HeaderValue::from_str(&csrf_token) {
+            headers.insert(HeaderName::from_static("x-secsdk-csrf-token"), value);
+        }
         headers.insert(
             HeaderName::from_static("cookie"),
             HeaderValue::from_str(&self.cookie).map_err(|e| anyhow::anyhow!("cookie invalid: {e}"))?,
