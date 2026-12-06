@@ -451,13 +451,31 @@ async fn post_frame(
         // 「第七处」把它们改成只在 `BD_IM_EXTRA_HEADERS=1` 时追加，理由是
         // 「Python 只送 5 个头」。但 Python 那条链路本身已被证明发不出去
         // （同 Cookie 下 `INVALID_REQUEST cmd=609`），不能当作「正确」的参照物。
-        // 而 `x-secsdk-csrf-token: DOWNGRADE` 是抖音写接口的 CSRF 降级令牌，
-        // 缺它时服务端可以直接把请求判成非页面发起 —— 这与烧会话的症状一致。
+        // 而 `x-secsdk-csrf-token` 是抖音写接口的 CSRF 令牌，缺它时服务端可以直接
+        // 把请求判成非页面发起 —— 这与烧会话的症状一致。
         ("sec-fetch-site", "same-site"),
         ("sec-fetch-mode", "cors"),
         ("sec-fetch-dest", "empty"),
-        ("x-secsdk-csrf-token", "DOWNGRADE"),
     ];
+    // ★★★ 2026-12-06 决定性修复（第十二处）：**CSRF 令牌必须是 Cookie 里的真值**，
+    // 不能是写死的 `"DOWNGRADE"`。
+    //
+    // 实测（本节写定时）：`config.json` 的 Cookie 里躺着
+    //   passport_csrf_token = db931071f3c1fec5336ba8175c8c83e1
+    //   passport_csrf_token_default = 同值
+    // 而写帧这里此前硬编码 `x-secsdk-csrf-token: DOWNGRADE`。同一文件的
+    // `im_headers()`（读接口路径，第 1054-1055 行）恰恰是**读真值**的：
+    //   `&cookie_value(cookie, "passport_csrf_token").unwrap_or_else(|| "DOWNGRADE".to_string())`
+    // 也就是说「读接口用真令牌、写接口用降级令牌」——写接口才是校验 CSRF 的那个。
+    // 这解释了为什么 `/v2/conversation/create`（不校验 CSRF）能回 `cmd=609 OK`，
+    // 而 `/v1/message/send`（校验写操作 CSRF）必定被 KICK。
+    let csrf_token = cookie_value(&client.cookie, "passport_csrf_token")
+        .or_else(|| cookie_value(&client.cookie, "passport_csrf_token_default"))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "DOWNGRADE".to_string());
+    if let Ok(value) = HeaderValue::from_str(&csrf_token) {
+        headers.insert(HeaderName::from_static("x-secsdk-csrf-token"), value);
+    }
     for (k, v) in base {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
