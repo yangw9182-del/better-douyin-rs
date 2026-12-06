@@ -1,0 +1,13 @@
+# 只提交构建所需，其余全部忽略（本项目没有源码目录，只有 src/ 和 web/）
+/*
+!/.github/
+!/src/
+!/web/
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/config.example.json
+!/build.rs
+!/tauri.conf.json
+!/icons/
+!/.gitignore

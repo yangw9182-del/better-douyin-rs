@@ -1,0 +1,516 @@
+//! 本地「观看进度库」——合集进度 / 单条视频进度 / 播放历史。
+//!
+//! ## 为什么不是数据库（sqlite / sled）
+//! `Cargo.toml` 里没有 `rusqlite` / `sled`，本轮约束是**不加需要联网下载的
+//! crate**。而这里的真实数据规模是「一个人在本机看过的片子」：几百到几千条，
+//! 单条字段不到 10 个。JSON 全量序列化 2000 条约 400KB、实测 <5ms；
+//! 常驻内存是一个 `HashMap`，读取是 O(1) 内存查表，**比 sqlite 起连接、
+//! 比 sled 开 LSM 更省**（sqlite 常驻还要几 MB page cache）。
+//! 所以：**内存索引 + 去抖落盘 JSON + 原子写**。
+//!
+//! ## 与网页版隔离
+//! 文件名 `bd_local_watch_v1.json`（`bd_` 前缀 + 独立文件名），落在应用数据
+//! 目录（与 `config.json` 同级），**不碰任何 WebView2 站点存储 / localStorage**，
+//! 网页版抖音的数据与它互不可见。
+//!
+//! ## 落盘策略（三条硬约束）
+//! 1. **去抖**：内存立即更新，磁盘由后台线程按 `FLUSH_DEBOUNCE`(=5s) 合并落盘；
+//!    5 秒内的多次更新只写一次。`FLUSH_TICK`(=1s) 检查一次，所以最坏延迟
+//!    约 6 秒 < 10 秒上限。
+//! 2. **原子写**：先写 `*.json.tmp` 再 `rename`（Windows 的 `MoveFileEx`
+//!    带替换语义），崩溃时最多丢最后一次增量，不会得到半截损坏的 JSON。
+//! 3. **上限淘汰**：超过 `MAX_ENTRIES`(=2000) 条时按 `updated_at` 淘汰最旧，
+//!    文件不会无限膨胀。
+//!
+//! 进程退出前 `flush_now()`（`main.rs` 在窗口关闭后调用）补一次落盘。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::api::SharedState;
+
+/// 落盘文件名：`bd_` 前缀 + `local` 语义，明确区分于网页版数据。
+const FILE_NAME: &str = "bd_local_watch_v1.json";
+
+/// 文件版本号：将来改结构时可以靠它做迁移。
+const FILE_VERSION: u32 = 1;
+
+/// 单文件最大条目数（超出按 `updated_at` 淘汰最旧）。
+const MAX_ENTRIES: usize = 2000;
+
+/// 去抖窗口：距上次落盘不足这个时间就继续攒着。
+const FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// 后台检查间隔：最坏落盘延迟 ≈ TICK + DEBOUNCE。
+const FLUSH_TICK: Duration = Duration::from_secs(1);
+
+/// 一条记录。三种 `kind` 共用同一个结构（字段精简，序列化快）：
+/// - `mix`：合集进度，`id` = mix_id，`index` = 看到第几集，`aweme_id` = 那一集
+/// - `video`：单条视频进度，`id` = aweme_id
+/// - `history`：播放历史，`id` = aweme_id，同一 id 只留最新一条
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchEntry {
+    /// "mix" | "video" | "history"
+    pub kind: String,
+    /// mix_id 或 aweme_id
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover: String,
+    /// 合集里的第几集（0 基）；非合集为 0
+    #[serde(default)]
+    pub index: i64,
+    /// 当前正在看的这一条 aweme_id（合集进度用它做续播定位）
+    #[serde(default)]
+    pub aweme_id: String,
+    #[serde(default)]
+    pub position_ms: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
+    /// 毫秒时间戳：淘汰排序 / 「上次看到」判断都靠它
+    pub updated_at: i64,
+}
+
+impl WatchEntry {
+    fn key(&self) -> String {
+        key_of(&self.kind, &self.id)
+    }
+}
+
+fn key_of(kind: &str, id: &str) -> String {
+    // \u{1} 不可能出现在 kind / id 里，作为分隔符不会误合并。
+    format!("{kind}\u{1}{id}")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 磁盘文件形状：`{"v":1,"t":<ms>,"entries":[...]}`
+#[derive(Serialize, Deserialize)]
+struct FileShape {
+    #[serde(default)]
+    v: u32,
+    #[serde(default)]
+    t: i64,
+    #[serde(default)]
+    entries: Vec<WatchEntry>,
+}
+
+struct Inner {
+    map: HashMap<String, WatchEntry>,
+    /// 每次变更 +1；落盘后把 `flushed_seq` 追平，两者不等即「有脏数据」。
+    seq: u64,
+    flushed_seq: u64,
+    last_flush: Instant,
+    loaded: bool,
+}
+
+impl Inner {
+    fn dirty(&self) -> bool {
+        self.seq != self.flushed_seq
+    }
+}
+
+static STORE: OnceLock<Mutex<Inner>> = OnceLock::new();
+static STARTED: OnceLock<()> = OnceLock::new();
+
+fn file_path() -> PathBuf {
+    // 与 config.json 同目录（可执行文件同级，开发期回退到 CWD）——即「应用数据目录」。
+    crate::config::Config::path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(FILE_NAME)
+}
+
+fn store() -> &'static Mutex<Inner> {
+    STORE.get_or_init(|| {
+        Mutex::new(Inner {
+            map: HashMap::new(),
+            seq: 0,
+            flushed_seq: 0,
+            // 起点回拨一个去抖窗口：首次有脏数据时立刻可写。
+            last_flush: Instant::now() - FLUSH_DEBOUNCE * 2,
+            loaded: false,
+        })
+    })
+}
+
+/// 首次访问时把磁盘内容读进内存。读失败（首次运行 / 文件损坏）当作空库，
+/// **绝不因为读失败而覆盖已有文件**：只有真正发生写入才会落盘。
+fn ensure_loaded(inner: &mut Inner) {
+    if inner.loaded {
+        return;
+    }
+    inner.loaded = true;
+    let path = file_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    match serde_json::from_str::<FileShape>(&text) {
+        Ok(shape) => {
+            inner.map.reserve(shape.entries.len());
+            for entry in shape.entries {
+                if entry.id.is_empty() || entry.kind.is_empty() {
+                    continue;
+                }
+                let key = entry.key();
+                // 同一 key 重复时保留 updated_at 更新的那条。
+                match inner.map.get(&key) {
+                    Some(old) if old.updated_at >= entry.updated_at => {}
+                    _ => {
+                        inner.map.insert(key, entry);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            // 损坏文件另存一份，别把用户数据直接丢掉。
+            let backup = path.with_extension(format!("json.corrupt.{}", now_ms()));
+            let _ = std::fs::rename(&path, &backup);
+            tracing::warn!("watch_store: 解析 {FILE_NAME} 失败（{err}），已另存为 {backup:?}");
+        }
+    }
+}
+
+/// upsert 一条记录（内存立即生效，落盘去抖）。
+pub fn upsert(mut entry: WatchEntry) -> WatchEntry {
+    if entry.updated_at <= 0 {
+        entry.updated_at = now_ms();
+    }
+    let key = entry.key();
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut guard);
+    guard.map.insert(key, entry.clone());
+    guard.seq += 1;
+    evict_if_needed(&mut guard);
+    entry
+}
+
+/// 超过上限时按 `updated_at` 淘汰最旧的一批。
+fn evict_if_needed(inner: &mut Inner) {
+    if inner.map.len() <= MAX_ENTRIES {
+        return;
+    }
+    let overflow = inner.map.len() - MAX_ENTRIES;
+    let mut keys: Vec<(String, i64)> = inner
+        .map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.updated_at))
+        .collect();
+    keys.sort_by_key(|(_, ts)| *ts);
+    for (key, _) in keys.into_iter().take(overflow) {
+        inner.map.remove(&key);
+    }
+}
+
+/// 删除一条：`kind` 为空时按 id 跨类别删除。
+pub fn remove_entry(kind: &str, id: &str) -> usize {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut guard);
+    let mut removed = 0usize;
+    if kind.is_empty() {
+        for k in ["mix", "video", "history"] {
+            if guard.map.remove(&key_of(k, id)).is_some() {
+                removed += 1;
+            }
+        }
+    } else if guard.map.remove(&key_of(kind, id)).is_some() {
+        removed = 1;
+    }
+    if removed > 0 {
+        guard.seq += 1;
+    }
+    removed
+}
+
+/// 清空：`kind` 为空时清掉全部三类。
+pub fn clear(kind: &str) -> usize {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut guard);
+    let before = guard.map.len();
+    if kind.is_empty() {
+        guard.map.clear();
+    } else {
+        guard.map.retain(|_, v| v.kind != kind);
+    }
+    let removed = before - guard.map.len();
+    if removed > 0 {
+        guard.seq += 1;
+    }
+    removed
+}
+
+/// 列表查询：按 `updated_at` 倒序（最近看的在前）。
+pub fn list(kind: &str, limit: usize) -> Vec<WatchEntry> {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut guard);
+    let mut items: Vec<WatchEntry> = guard
+        .map
+        .values()
+        .filter(|v| kind.is_empty() || v.kind == kind)
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    if limit > 0 && items.len() > limit {
+        items.truncate(limit);
+    }
+    items
+}
+
+/// 内存里的条目数（诊断用）。
+pub fn count() -> usize {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut guard);
+    guard.map.len()
+}
+
+/// 立刻落盘（进程退出前 / 测试用）。返回是否真的写了文件。
+pub fn flush_now() -> bool {
+    flush_if_dirty(true)
+}
+
+/// 落盘。`force=true` 时忽略去抖窗口。
+fn flush_if_dirty(force: bool) -> bool {
+    let (snapshot, seq) = {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        ensure_loaded(&mut guard);
+        if !guard.dirty() {
+            return false;
+        }
+        if !force && guard.last_flush.elapsed() < FLUSH_DEBOUNCE {
+            return false;
+        }
+        let snapshot: Vec<WatchEntry> = guard.map.values().cloned().collect();
+        let seq = guard.seq;
+        // 先记时间戳再写：写的时候如果又来了新请求，seq 会再次超过 flushed_seq。
+        guard.last_flush = Instant::now();
+        (snapshot, seq)
+    };
+
+    let shape = FileShape {
+        v: FILE_VERSION,
+        t: now_ms(),
+        entries: snapshot,
+    };
+    let path = file_path();
+    let result = write_atomic(&path, &shape);
+
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(()) => {
+            if guard.flushed_seq < seq {
+                guard.flushed_seq = seq;
+            }
+            true
+        }
+        Err(err) => {
+            tracing::warn!("watch_store: 落盘失败（{err}），下个周期重试");
+            false
+        }
+    }
+}
+
+/// 原子写：`*.json.tmp` → `rename`（同名覆盖）。
+fn write_atomic(path: &std::path::Path, shape: &FileShape) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    // 紧凑序列化（非 pretty）：2000 条约 400KB，字符串化 <5ms。
+    let text = serde_json::to_string(shape).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 启动后台落盘线程（幂等）。由 `main.rs` 在起服务时调用一次。
+pub fn start() {
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    // 先触发一次加载，让首次写入前磁盘内容已在内存里。
+    {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        ensure_loaded(&mut guard);
+    }
+    std::thread::Builder::new()
+        .name("bd-watch-flush".into())
+        .spawn(|| loop {
+            std::thread::sleep(FLUSH_TICK);
+            let due = {
+                let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+                guard.dirty() && guard.last_flush.elapsed() >= FLUSH_DEBOUNCE
+            };
+            if due {
+                flush_if_dirty(false);
+            }
+        })
+        .ok();
+}
+
+pub fn routes() -> Router<SharedState> {
+    // 同一路径的多个方法必须挂在同一条 .route() 上——axum 对重复路径会 panic。
+    Router::new()
+        .route(
+            "/api/local/watch",
+            get(list_handler).post(upsert_handler).delete(delete_handler),
+        )
+        .route("/api/local/watch/clear", post(clear_handler))
+}
+
+/// `GET /api/local/watch?kind=mix|video|history&limit=`
+async fn list_handler(Query(query): Query<HashMap<String, String>>) -> Response {
+    let kind = query.get("kind").cloned().unwrap_or_default();
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let entries = list(&kind, limit);
+    Json(json!({
+        "success": true,
+        "kind": kind,
+        "count": entries.len(),
+        "entries": entries,
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertBody {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    cover: String,
+    #[serde(default)]
+    index: i64,
+    #[serde(default)]
+    aweme_id: String,
+    #[serde(default)]
+    position_ms: i64,
+    #[serde(default)]
+    duration_ms: i64,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+fn valid_kind(kind: &str) -> bool {
+    matches!(kind, "mix" | "video" | "history")
+}
+
+/// `POST /api/local/watch` upsert 一条。
+async fn upsert_handler(Json(body): Json<UpsertBody>) -> Response {
+    if !valid_kind(&body.kind) {
+        return Json(json!({ "success": false, "message": "kind 必须是 mix / video / history" })).into_response();
+    }
+    if body.id.trim().is_empty() {
+        return Json(json!({ "success": false, "message": "id 不能为空" })).into_response();
+    }
+    // 进度不去管非法负值，只做一次向下钳制。
+    let entry = upsert(WatchEntry {
+        kind: body.kind,
+        id: body.id.trim().to_string(),
+        title: body.title,
+        cover: body.cover,
+        index: body.index.max(0),
+        aweme_id: body.aweme_id,
+        position_ms: body.position_ms.max(0),
+        duration_ms: body.duration_ms.max(0),
+        updated_at: body.updated_at,
+    });
+    Json(json!({ "success": true, "entry": entry })).into_response()
+}
+
+/// `DELETE /api/local/watch?id=&kind=`
+async fn delete_handler(Query(query): Query<HashMap<String, String>>) -> Response {
+    let id = query.get("id").cloned().unwrap_or_default();
+    if id.trim().is_empty() {
+        return Json(json!({ "success": false, "message": "id 不能为空" })).into_response();
+    }
+    let kind = query.get("kind").cloned().unwrap_or_default();
+    let removed = remove_entry(&kind, id.trim());
+    Json(json!({ "success": true, "removed": removed })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ClearBody {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// `POST /api/local/watch/clear`（body 可选 `{"kind":"mix"}`）
+async fn clear_handler(body: Option<Json<ClearBody>>) -> Response {
+    let kind = body
+        .and_then(|Json(b)| b.kind)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let removed = clear(&kind);
+    Json(json!({ "success": true, "removed": removed, "kind": kind })).into_response()
+}
+
+/// 前端初始化时可能想先看一眼总量。
+#[allow(dead_code)]
+pub fn stats() -> Value {
+    json!({ "count": count(), "max": MAX_ENTRIES, "file": file_path().to_string_lossy() })
+}
+
+/// 路由辅助：把 `State` 用上（axum 0.8 的 handler 不需要 state 时也允许省略，
+/// 这里保留签名一致性交给 `api::router` 合并）。
+#[allow(dead_code)]
+pub type WatchRouter = Router<SharedState>;
+
+#[allow(dead_code)]
+fn _state_marker(_: State<SharedState>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_keeps_newest() {
+        let mut inner = Inner {
+            map: HashMap::new(),
+            seq: 0,
+            flushed_seq: 0,
+            last_flush: Instant::now(),
+            loaded: true,
+        };
+        for i in 0..(MAX_ENTRIES + 10) {
+            let entry = WatchEntry {
+                kind: "history".into(),
+                id: format!("a{i}"),
+                title: String::new(),
+                cover: String::new(),
+                index: 0,
+                aweme_id: String::new(),
+                position_ms: 0,
+                duration_ms: 0,
+                updated_at: i as i64,
+            };
+            inner.map.insert(entry.key(), entry);
+        }
+        evict_if_needed(&mut inner);
+        assert_eq!(inner.map.len(), MAX_ENTRIES);
+        // 最旧的 a0..a9 应被淘汰
+        assert!(!inner.map.contains_key(&key_of("history", "a0")));
+        assert!(inner.map.contains_key(&key_of("history", &format!("a{}", MAX_ENTRIES + 9))));
+    }
+}

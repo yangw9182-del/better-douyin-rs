@@ -1,0 +1,1287 @@
+//! 抖音 IM 私信客户端：关系签名（ECDSA）、protobuf 帧发送、好友列表、消息历史。
+//!
+//! 协议与 Python 版 `src/api/im_client.py` 对齐：
+//! - 私信收发走 `imapi.douyin.com` 的自定义 protobuf 帧，必须带 `dy_relation_signer`
+//!   里的 ticket / ts_sign / client_cert / private_key 才能签名；
+//! - 好友列表/在线状态走 `www-hj.douyin.com` 的普通 JSON 接口，不需要签名参数。
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Method;
+use serde_json::{json, Value};
+
+use crate::config::Config;
+use crate::http::{common_headers, common_params, DouyinClient, UA};
+use crate::im_proto;
+use crate::sign;
+
+pub const IMAPI: &str = "https://imapi.douyin.com";
+pub const IM_HOST: &str = "https://www-hj.douyin.com";
+const SDK_VERSION: &str = "1.1.3";
+const BUILD_NUMBER: &str = "5fa6ff1:Detached: 5fa6ff1111fd53aafc4c753505d3c93daad74d27";
+const PC_SDK_VERSION: &str = "0.1.6";
+const PC_BUILD_NUMBER: &str = "fef1a80:p/lzg/store";
+const SIGNER_COOKIE: &str = "dy_relation_signer";
+const MISSING_SIGNER_MESSAGE: &str =
+    "私信安全参数未采集完整，请在设置中重新登录 Cookie 后重试";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn random_hex(len: usize) -> String {
+    const CHARS: &[u8] = b"0123456789abcdef";
+    let mut seed = now_ms() ^ ((std::process::id() as u64) << 24);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push(CHARS[((seed >> 33) & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn random_uuid() -> String {
+    let a = random_hex(8);
+    let b = random_hex(4);
+    let c = random_hex(4);
+    let d = random_hex(4);
+    let e = random_hex(12);
+    format!("{a}-{b}-{c}-{d}-{e}")
+}
+
+/// 关系签名参数（来自 `dy_relation_signer` Cookie）。
+#[derive(Debug, Clone, Default)]
+pub struct RelationSigner {
+    pub ticket: String,
+    pub ts_sign: String,
+    pub client_cert: String,
+    pub private_key: String,
+    pub uid: String,
+    pub dtrait: String,
+    pub raw: Value,
+}
+
+impl RelationSigner {
+    fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let get = |key: &str| {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let signer = Self {
+            ticket: get("ticket"),
+            ts_sign: get("ts_sign"),
+            client_cert: get("client_cert"),
+            private_key: get("private_key"),
+            uid: get("uid"),
+            dtrait: get("dtrait"),
+            raw: value.clone(),
+        };
+        if signer.complete() {
+            Some(signer)
+        } else {
+            None
+        }
+    }
+
+    /// 从已解析的 signer JSON 里取自己的数字 uid。
+    ///
+    /// 私信长连接要用它区分「好友来信」和「我自己在别的设备发的、被多端同步推回来
+    /// 的消息」。只读 uid，不要求 signer 四件套齐全——接收消息不需要签名能力，
+    /// 缺 ticket 也不该导致过滤失效（那样会退化成旧行为：自己的消息也弹通知）。
+    pub fn uid_of(signer: Option<&Value>) -> String {
+        signer
+            .and_then(|v| v.get("uid"))
+            .map(|v| match v {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// 发送消息所需四项是否齐全。
+    pub fn complete(&self) -> bool {
+        !self.ticket.is_empty()
+            && !self.ts_sign.is_empty()
+            && !self.client_cert.is_empty()
+            && !self.private_key.is_empty()
+    }
+
+    /// 从 `dy_relation_signer` Cookie 值里解（URL 编码 → base64 → JSON）。
+    pub fn from_cookie_value(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let unquoted = urlencoding::decode(trimmed)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| trimmed.to_string());
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(unquoted.as_bytes())
+            .ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        Self::from_json(&value)
+    }
+}
+
+fn cookie_value(cookie: &str, key: &str) -> Option<String> {
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 当前登录账号的数字 uid（来自 `/user/profile/self/`，权威来源）。
+///
+/// `relation_signer.uid` 是登录那一刻写进 Cookie 的值，之后**不会再刷新**：
+/// 换了账号、或者同样的 Cookie 里 signer 由上一轮遗留，它就会停留在旧账号上。
+/// 建会话时这个值会拼进 `participants=<对方>,<自己>` 并参与 ECDSA 签名，
+/// 一旦是旧 uid，服务端直接回 `INVALID_REQUEST` —— 表现为「私信发不出去」。
+pub fn current_uid_of(config: &Config) -> String {
+    config
+        .current_user_profile
+        .get("uid")
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+}
+
+/// 解析当前账号可用的关系签名参数：优先配置字段，其次 Cookie。
+///
+/// 返回前一定用 [`current_uid_of`] 校正 `uid`：签名材料（票/私钥）可以来自 Cookie 或
+/// 缓存，但「我是谁」只能以已登录账号资料为准，否则会用旧 uid 去建会话和签名。
+pub fn resolve_signer(config: &Config) -> Option<RelationSigner> {
+    let authority = current_uid_of(config);
+    let mut signer = match config.relation_signer.as_ref() {
+        Some(value) => RelationSigner::from_json(value).or_else(|| {
+            let raw = cookie_value(&config.cookie, SIGNER_COOKIE)?;
+            RelationSigner::from_cookie_value(&raw)
+        })?,
+        None => {
+            let raw = cookie_value(&config.cookie, SIGNER_COOKIE)?;
+            RelationSigner::from_cookie_value(&raw)?
+        }
+    };
+    if !authority.is_empty() && authority != signer.uid {
+        if std::env::var("BD_IM_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "[im-trace] signer.uid 过期：缓存 {} → 权威 {}",
+                if signer.uid.is_empty() { "-" } else { &signer.uid },
+                authority
+            );
+        }
+        signer.uid = authority;
+    }
+    Some(signer)
+}
+
+/// 解析抖音下发的 ECDSA 私钥。
+///
+/// 注意：登录窗口采集到的 PEM 正文是**单行**的（抖音的 securitySDK 就这么拼），而
+/// `pem-rfc7468` 解码器要求除最后一行外每行必须恰好 64 字符 → 直接 `from_pkcs8_pem`
+/// 会报 `PEM Base64 error: invalid Base64 encoding`。这里自己剥掉 PEM 头尾、按 DER 解析，
+/// 顺带兼容字面量 `\n` 转义、以及 `BEGIN EC PRIVATE KEY`（SEC1）两种写法。
+fn parse_signing_key(private_key_pem: &str) -> anyhow::Result<p256::ecdsa::SigningKey> {
+    use base64::Engine;
+    use p256::pkcs8::DecodePrivateKey;
+
+    let text = private_key_pem.trim().replace("\\n", "\n");
+    if text.is_empty() {
+        return Err(anyhow::anyhow!("私信签名私钥为空"));
+    }
+
+    // 没有 PEM 头就当成裸 base64 的 DER。
+    if !text.contains("-----BEGIN") {
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(text.split_whitespace().collect::<String>())
+            .map_err(|err| anyhow::anyhow!("私信签名私钥 base64 解码失败: {err}"))?;
+        return p256::ecdsa::SigningKey::from_pkcs8_der(&der)
+            .map_err(|err| anyhow::anyhow!("私信签名私钥解析失败: {err}"));
+    }
+
+    let body: String = text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("");
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .map_err(|err| anyhow::anyhow!("私信签名私钥 base64 解码失败: {err}"))?;
+    p256::ecdsa::SigningKey::from_pkcs8_der(&der)
+        .map_err(|err| anyhow::anyhow!("私信签名私钥解析失败: {err}"))
+}
+
+/// 对请求串做 ECDSA-SHA256 签名，输出 DER 的 base64（与 Python cryptography 一致）。
+pub fn ecdsa_sign(value: &str, private_key_pem: &str) -> anyhow::Result<String> {
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::DecodePrivateKey;
+
+    let key = parse_signing_key(private_key_pem)?;
+    let signature: Signature = key.sign(value.as_bytes());
+    Ok(base64::engine::general_purpose::STANDARD.encode(signature.to_der().as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// protobuf 帧
+// ---------------------------------------------------------------------------
+
+pub(crate) fn im_common_headers(cookie: &str) -> Vec<(String, String)> {
+    let webid = cookie_value(cookie, "webid")
+        .or_else(|| cookie_value(cookie, "ttwid"))
+        .unwrap_or_default();
+    let fp = cookie_value(cookie, "s_v_web_id")
+        .unwrap_or_else(|| format!("verify_0{}", random_hex(16)));
+    let mut headers: Vec<(String, String)> = [
+        ("session_aid", "6383"),
+        ("session_did", "0"),
+        ("app_name", "douyin_pc"),
+        ("priority_region", "cn"),
+        (
+            "user_agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+        ),
+        ("cookie_enabled", "true"),
+        ("browser_language", "zh-CN"),
+        ("browser_platform", "MacIntel"),
+        ("browser_name", "Mozilla"),
+        (
+            "browser_version",
+            "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+        ),
+        ("browser_online", "true"),
+        ("screen_width", "1680"),
+        ("screen_height", "1050"),
+        ("referer", "https://www.douyin.com/jingxuan"),
+        ("timezone_name", "Asia/Shanghai"),
+        ("deviceId", "0"),
+        ("is-retry", "0"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    headers.push(("webid".into(), webid));
+    headers.push(("fp".into(), fp));
+    headers
+}
+
+fn build_frame(
+    signer: &RelationSigner,
+    cmd: u32,
+    body: &[u8],
+    request_sign: &str,
+    sdk_version: &str,
+    build_number: &str,
+    extra_headers: &[(String, String)],
+    cookie: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let mut headers = im_common_headers(cookie);
+    headers.extend(extra_headers.iter().cloned());
+    let sdk_cert = im_proto::encode_sdk_cert(&signer.client_cert);
+    let sequence_id = 10_000 + (rand::random::<u64>() % 1_001);
+    Ok(im_proto::build_request(&im_proto::RequestParts {
+        cmd,
+        sequence_id,
+        token: &signer.ticket,
+        ts_sign: &signer.ts_sign,
+        sdk_cert_b64: &sdk_cert,
+        request_sign,
+        body,
+        headers: &headers,
+        sdk_version,
+        build_number,
+    }))
+}
+
+async fn post_frame(
+    client: &DouyinClient,
+    url: &str,
+    payload: Vec<u8>,
+    with_signed_query: bool,
+) -> anyhow::Result<Value> {
+    let mut headers = HeaderMap::new();
+    let ua = if UA.is_empty() { "Mozilla/5.0" } else { UA };
+    for (k, v) in [
+        ("user-agent", ua),
+        ("accept", "application/x-protobuf"),
+        ("content-type", "application/x-protobuf"),
+        ("referer", "https://www.douyin.com/"),
+        ("origin", "https://www.douyin.com"),
+    ] {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(&client.cookie) {
+        headers.insert(HeaderName::from_static("cookie"), value);
+    }
+
+    let mut params: Vec<(String, String)> = Vec::new();
+    if with_signed_query {
+        let fp = cookie_value(&client.cookie, "s_v_web_id")
+            .unwrap_or_else(|| format!("verify_0{}", random_hex(16)));
+        let ms_token = cookie_value(&client.cookie, "msToken")
+            .unwrap_or_else(|| random_hex(107));
+        let mut map = BTreeMap::new();
+        map.insert("verifyFp".to_string(), fp.clone());
+        map.insert("fp".to_string(), fp);
+        map.insert("msToken".to_string(), ms_token);
+        let query = sign::build_query(&map);
+        let a_bogus = sign::sign_detail(&query, ua);
+        params = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        params.push(("a_bogus".to_string(), a_bogus));
+    }
+
+    let mut builder = client.http.post(url).headers(headers).body(payload);
+    if !params.is_empty() {
+        builder = builder.query(&params);
+    }
+    let resp = builder.send().await?;
+    let status = resp.status().as_u16();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    if status != 200 || bytes.is_empty() {
+        anyhow::bail!("IM protobuf 接口失败（HTTP {status}）");
+    }
+    let parsed = im_proto::parse_response(&bytes);
+    if !parsed.error_desc.is_empty() {
+        anyhow::bail!("{}", parsed.error_desc);
+    }
+    if !parsed.message.is_empty()
+        && !matches!(parsed.message.to_lowercase().as_str(), "ok" | "success")
+    {
+        anyhow::bail!("{}", parsed.message);
+    }
+    Ok(json!({
+        "cmd": parsed.cmd,
+        "sequence_id": parsed.sequence_id,
+        "message": parsed.message,
+        "messages": parsed.messages.iter().map(message_json).collect::<Vec<_>>(),
+        "next_cursor": parsed.next_cursor,
+        "has_more": parsed.has_more,
+        "conversation": parsed.conversation.as_ref().map(|c| json!({
+            "conversation_id": c.conversation_id,
+            "conversation_short_id": c.conversation_short_id,
+            "conversation_type": c.conversation_type,
+            "ticket": c.ticket,
+        })),
+        "ack_message": parsed.ack_message.as_ref().map(message_json),
+    }))
+}
+
+fn message_json(message: &im_proto::ImMessage) -> Value {
+    json!({
+        "conversation_id": message.conversation_id,
+        "conversation_short_id": message.conversation_short_id,
+        "conversation_type": message.conversation_type,
+        "server_message_id": message.server_message_id,
+        "index_in_conversation": message.index_in_conversation,
+        "sender": message.sender,
+        "sender_uid": message.sender.to_string(),
+        "content": normalize_content(&message.content),
+        "raw_content": message.raw_content,
+        "message_type": message.message_type,
+        "create_time": message.create_time,
+        "created_at": message.create_time,
+    })
+}
+
+/// 把私信正文归一化成可读文本（系统命令消息返回空串表示丢弃）。
+pub fn normalize_content(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return raw.to_string();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return raw.to_string();
+    };
+    if value.get("command_type").is_some() {
+        // 连续聊天火花是唯一值得展示的系统命令。
+        if let Some(ext) = value.get("ext_data").and_then(|v| v.as_str()) {
+            if ext.contains("a:consecutive_chat_data") {
+                let parsed: Value = serde_json::from_str(ext).unwrap_or(Value::Null);
+                let days = parsed
+                    .get("consecutive_count_info")
+                    .and_then(|v| v.get("consecutive_count"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                return if days > 0 {
+                    format!("🔥 连续聊天火花已亮起（第 {days} 天）")
+                } else {
+                    "🔥 连续聊天火花已亮起".to_string()
+                };
+            }
+        }
+        return String::new();
+    }
+    for key in ["text", "tips", "hint_text"] {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
+            if !text.trim().is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 私信：建会话 / 发文本 / 拉历史
+// ---------------------------------------------------------------------------
+
+pub async fn create_conversation(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+) -> anyhow::Result<Value> {
+    let my_uid: u64 = signer.uid.parse().unwrap_or(0);
+    let to_uid_num: u64 = to_uid
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("好友 uid 不是数字：{to_uid}"))?;
+    let sign_data = format!("avatar_url=&idempotent_id=&name=&participants={to_uid_num},{my_uid}");
+    let request_sign = ecdsa_sign(&sign_data, &signer.private_key)?;
+    let body = im_proto::create_conversation_body(to_uid_num, my_uid);
+    let frame = build_frame(
+        signer,
+        609,
+        &body,
+        &request_sign,
+        SDK_VERSION,
+        BUILD_NUMBER,
+        &[],
+        &client.cookie,
+    )?;
+    let url = format!("{IMAPI}/v2/conversation/create");
+    let parsed = post_frame(client, &url, frame, false).await?;
+    let conversation = parsed
+        .get("conversation")
+        .cloned()
+        .filter(|v| {
+            v.get("conversation_id")
+                .and_then(|x| x.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| anyhow::anyhow!("创建私信会话失败：返回里没有会话信息"))?;
+    Ok(conversation)
+}
+
+/// 发送一条文本私信，返回发送结果。
+pub async fn send_text(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+    content: &str,
+) -> anyhow::Result<Value> {
+    let conversation = create_conversation(client, signer, to_uid).await?;
+    let conversation_id = conversation
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let conversation_short_id: u64 = conversation
+        .get("conversation_short_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let ticket = conversation
+        .get("ticket")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let msg_content = serde_json::to_string(&json!({
+        "mention_users": [],
+        "aweType": 700,
+        "richTextInfos": [],
+        "text": content,
+    }))?;
+    let client_message_id = random_uuid();
+    let sign_data = format!(
+        "content={msg_content}&conversation_id={conversation_id}&conversation_short_id={conversation_short_id}"
+    );
+    let request_sign = ecdsa_sign(&sign_data, &signer.private_key)?;
+    let body = im_proto::send_message_body(
+        &conversation_id,
+        conversation_short_id,
+        &ticket,
+        &msg_content,
+        &client_message_id,
+        now_ms(),
+        7,
+    );
+    let frame = build_frame(
+        signer,
+        100,
+        &body,
+        &request_sign,
+        PC_SDK_VERSION,
+        PC_BUILD_NUMBER,
+        &[],
+        &client.cookie,
+    )?;
+    let url = format!("{IMAPI}/v1/message/send");
+    let parsed = post_frame(client, &url, frame, true).await?;
+    let ack = parsed.get("ack_message").cloned().filter(|v| !v.is_null());
+    let message_id = ack
+        .as_ref()
+        .and_then(|v| v.get("server_message_id"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Ok(json!({
+        "success": true,
+        "message": if ack.is_some() { "发送成功" } else { "发送请求已提交，等待私信通道确认" },
+        "client_message_id": client_message_id,
+        "message_id": message_id,
+        "pending_ack": ack.is_none(),
+        "conversation": conversation,
+        "raw": parsed,
+    }))
+}
+
+/// 拉取与某个好友的历史消息。
+pub async fn get_history(    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+    conversation_id: &str,
+    conversation_short_id: u64,
+    conversation_type: u32,
+    cursor: i64,
+) -> anyhow::Result<Value> {
+    let (conv_id, short_id, conv_type) = if !conversation_id.is_empty() && conversation_short_id > 0
+    {
+        (
+            conversation_id.to_string(),
+            conversation_short_id,
+            if conversation_type > 0 { conversation_type } else { 1 },
+        )
+    } else if !to_uid.trim().is_empty() {
+        let conversation = create_conversation(client, signer, to_uid).await?;
+        (
+            conversation
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            conversation
+                .get("conversation_short_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            conversation
+                .get("conversation_type")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u32,
+        )
+    } else {
+        return get_recent_user_messages(client, signer, cursor).await;
+    };
+
+    let body = im_proto::get_by_conversation_body(&conv_id, short_id, conv_type, cursor, 20);
+    let frame = build_frame(
+        signer,
+        301,
+        &body,
+        "",
+        SDK_VERSION,
+        BUILD_NUMBER,
+        &[],
+        &client.cookie,
+    )?;
+    let url = format!("{IMAPI}/v1/message/get_by_conversation");
+    let parsed = post_frame(client, &url, frame, false).await?;
+    let messages = parsed
+        .get("messages")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    Ok(json!({
+        "success": true,
+        "messages": messages,
+        "next_cursor": parsed.get("next_cursor").cloned().unwrap_or(json!(0)),
+        "has_more": parsed.get("has_more").cloned().unwrap_or(json!(false)),
+        "conversation": {
+            "conversation_id": conv_id,
+            "conversation_short_id": short_id,
+            "conversation_type": conv_type,
+        },
+    }))
+}
+
+pub async fn get_recent_user_messages(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    cursor: i64,
+) -> anyhow::Result<Value> {
+    let body = im_proto::get_user_message_body(cursor);
+    let frame = build_frame(
+        signer,
+        128,
+        &body,
+        "",
+        SDK_VERSION,
+        BUILD_NUMBER,
+        &[],
+        &client.cookie,
+    )?;
+    let url = format!("{IMAPI}/v1/message/get_user_message");
+    let parsed = post_frame(client, &url, frame, false).await?;
+    Ok(json!({
+        "success": true,
+        "messages": parsed.get("messages").cloned().unwrap_or_else(|| json!([])),
+        "next_cursor": parsed.get("next_cursor").cloned().unwrap_or(json!(0)),
+        "has_more": parsed.get("has_more").cloned().unwrap_or(json!(false)),
+        "conversation": Value::Null,
+    }))
+}
+
+pub fn missing_signer_message() -> &'static str {
+    MISSING_SIGNER_MESSAGE
+}
+
+// ---------------------------------------------------------------------------
+// 好友 JSON 接口（不需要关系签名）
+// ---------------------------------------------------------------------------
+
+fn im_headers(cookie: &str, uri: &str) -> HeaderMap {
+    let mut headers = common_headers();
+    let insert = |headers: &mut HeaderMap, k: &'static str, v: &str| {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v))
+        {
+            headers.insert(name, value);
+        }
+    };
+    insert(&mut headers, "cookie", cookie);
+    insert(&mut headers, "referer", "https://www.douyin.com/");
+    insert(&mut headers, "origin", "https://www.douyin.com");
+    insert(&mut headers, "sec-fetch-site", "same-site");
+    insert(
+        &mut headers,
+        "x-secsdk-csrf-token",
+        &cookie_value(cookie, "passport_csrf_token").unwrap_or_else(|| "DOWNGRADE".to_string()),
+    );
+    if let Some(uifid) = cookie_value(cookie, "UIFID") {
+        insert(&mut headers, "uifid", &uifid);
+    }
+    if uri.starts_with("/aweme/v1/web/im/") {
+        insert(
+            &mut headers,
+            "sec-ch-ua",
+            "\"Chromium\";v=\"148\", \"Microsoft Edge\";v=\"148\", \"Not/A)Brand\";v=\"99\"",
+        );
+    }
+    headers
+}
+
+async fn im_request(
+    client: &DouyinClient,
+    uri: &str,
+    params_extra: BTreeMap<String, String>,
+    body: Option<BTreeMap<String, String>>,
+    method: Method,
+) -> anyhow::Result<Value> {
+    let mut params = common_params();
+    for (k, v) in [
+        ("update_version_code", "170400"),
+        ("version_code", "170400"),
+        ("version_name", "17.4.0"),
+        ("browser_version", "148.0.0.0"),
+        ("engine_version", "148.0.0.0"),
+        ("round_trip_time", "0"),
+    ] {
+        params.insert(k.to_string(), v.to_string());
+    }
+    for (k, v) in params_extra {
+        params.insert(k, v);
+    }
+
+    let headers = im_headers(&client.cookie, uri);
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(UA)
+        .to_string();
+
+    let query = sign::build_query(&params);
+    let a_bogus = sign::sign_detail(&query, &ua);
+    params.insert("a_bogus".into(), a_bogus);
+
+    let url = format!("{IM_HOST}{uri}");
+    let builder = if method == Method::POST {
+        client
+            .http
+            .post(&url)
+            .query(&params.into_iter().collect::<Vec<_>>())
+            .form(&body.unwrap_or_default().into_iter().collect::<Vec<_>>())
+    } else {
+        client
+            .http
+            .get(&url)
+            .query(&params.into_iter().collect::<Vec<_>>())
+    };
+    let resp = builder.headers(headers).send().await?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if status != 200 || text.is_empty() {
+        anyhow::bail!("IM 接口请求失败（HTTP {status}）");
+    }
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    let status_code = value.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if status_code != 0 {
+        let message = value
+            .get("status_msg")
+            .or_else(|| value.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("IM 接口返回错误");
+        anyhow::bail!("{message}");
+    }
+    Ok(value)
+}
+
+/// 分享面板好友（spotlight relation 原始响应）。
+pub async fn spotlight_relations(client: &DouyinClient, count: u32) -> anyhow::Result<Value> {
+    let mut params = BTreeMap::new();
+    params.insert("count".into(), count.clamp(1, 100).to_string());
+    params.insert("source".into(), "coldup".into());
+    params.insert("max_time".into(), now_ms().to_string());
+    params.insert("min_time".into(), "0".into());
+    params.insert("need_remove_share_panel".into(), "true".into());
+    params.insert("need_sorted_info".into(), "true".into());
+    params.insert("with_fstatus".into(), "1".into());
+    im_request(
+        client,
+        "/aweme/v1/web/im/spotlight/relation/",
+        params,
+        None,
+        Method::GET,
+    )
+    .await
+}
+
+/// 用户资料（昵称/头像）。
+pub async fn user_info(client: &DouyinClient, sec_user_ids: &[String]) -> anyhow::Result<Value> {
+    let mut body = BTreeMap::new();
+    body.insert(
+        "sec_user_ids".into(),
+        serde_json::to_string(sec_user_ids).unwrap_or_else(|_| "[]".into()),
+    );
+    im_request(
+        client,
+        "/aweme/v1/web/im/user/info/",
+        BTreeMap::new(),
+        Some(body),
+        Method::POST,
+    )
+    .await
+}
+
+/// 在线状态。
+pub async fn active_status(
+    client: &DouyinClient,
+    sec_user_ids: &[String],
+    conv_ids: &[String],
+) -> anyhow::Result<Value> {
+    let mut body = BTreeMap::new();
+    body.insert(
+        "conv_ids".into(),
+        serde_json::to_string(conv_ids).unwrap_or_else(|_| "[]".into()),
+    );
+    body.insert(
+        "sec_user_ids".into(),
+        serde_json::to_string(sec_user_ids).unwrap_or_else(|_| "[]".into()),
+    );
+    body.insert("source".into(), "heartbeat".into());
+    im_request(
+        client,
+        "/aweme/v1/web/im/user/active/status/",
+        BTreeMap::new(),
+        Some(body),
+        Method::POST,
+    )
+    .await
+}
+
+/// IM 设备标识（WebSocket 接入用）。
+/// 补齐设备身份 Cookie（`ttwid` / `odin_tt`）。
+///
+/// 登录窗口只能读到非 HttpOnly 的 Cookie，`ttwid` 这类浏览器级设备标识读不到；
+/// 而 `/aweme/v1/web/query/user`（取 IM device_id）必须带 `ttwid`，否则返回
+/// `status_code: 12, DeviceId 异常`。这里直接访问首页，从响应的 `Set-Cookie` 捡回来。
+pub async fn prime_device_cookies(cookie: &str) -> String {
+    const NEEDED: [&str; 2] = ["ttwid", "odin_tt"];
+    let missing: Vec<&str> = NEEDED
+        .into_iter()
+        .filter(|name| cookie_value(cookie, name).is_none())
+        .collect();
+    if missing.is_empty() {
+        return cookie.to_string();
+    }
+
+    let Ok(client) = DouyinClient::new(cookie.to_string()) else {
+        return cookie.to_string();
+    };
+    let response = client
+        .http
+        .get("https://www.douyin.com/")
+        .headers(common_headers())
+        .header("cookie", cookie)
+        .send()
+        .await;
+    let Ok(response) = response else {
+        return cookie.to_string();
+    };
+
+    let mut merged = cookie.to_string();
+    for value in response.headers().get_all("set-cookie") {
+        let Ok(text) = value.to_str() else { continue };
+        // 只取 `.douyin.com` 作用域的 Cookie 头一段，属性部分丢弃。
+        let head = text.split(';').next().unwrap_or("").trim();
+        let Some((name, val)) = head.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if val.is_empty() || !NEEDED.contains(&name) {
+            continue;
+        }
+        if cookie_value(&merged, name).is_some() {
+            continue;
+        }
+        merged.push_str(&format!("; {name}={val}"));
+    }
+    merged
+}
+
+pub async fn device_id(client: &DouyinClient) -> Option<String> {
+    let mut params = BTreeMap::new();
+    params.insert("publish_video_strategy_type".into(), "2".into());
+    let value = im_request(
+        client,
+        "/aweme/v1/web/query/user",
+        params,
+        None,
+        // ★ 2026-11-21 [e79fa660 修复]：Python 参考实现（`common_request` 默认 GET）
+        // 用 GET 取 device_id，Rust 原来用 POST（空表单体）→ 服务端返回
+        // `status_code:12 参数不合法`式错误、WS 实时接收永远起不来。
+        // 实测 GET 返 `status_code:0, id=<16 位>`，WS 链路由此打通。
+        Method::GET,
+    )
+    .await
+    .ok()?;
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn str_at(value: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(text) = value.get(*key).and_then(|v| v.as_str()) {
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn int_at(value: &Value, keys: &[&str]) -> i64 {
+    for key in keys {
+        let Some(field) = value.get(*key) else { continue };
+        // 抖音的 64 位 id 有时是数字、有时被序列化成字符串，两种都要认。
+        if let Some(num) = field.as_i64() {
+            return num;
+        }
+        if let Some(num) = field.as_u64() {
+            return num as i64;
+        }
+        if let Some(text) = field.as_str() {
+            if let Ok(num) = text.trim().parse::<i64>() {
+                return num;
+            }
+        }
+    }
+    0
+}
+
+/// 递归收集响应里所有带 `sec_uid` 的对象（与 Python `collect_sec_uid_records` 等价）。
+fn collect_sec_uid_records(value: &Value, out: &mut Vec<(String, Value)>) {
+    match value {
+        Value::Object(map) => {
+            let sec_uid = str_at(value, &["sec_uid", "sec_user_id", "secUid"]);
+            if sec_uid.starts_with("MS4w") {
+                out.push((sec_uid, value.clone()));
+            }
+            for child in map.values() {
+                collect_sec_uid_records(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_sec_uid_records(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 把 spotlight 原始响应归一化成分享面板好友列表（与 Python `normalize_share_friends` 对齐）。
+pub fn normalize_share_friends(response: &Value, limit: usize) -> Vec<Value> {
+    use crate::format::first_url;
+
+    let mut users: Vec<(String, Value)> = Vec::new();
+    if let Some(list) = response.get("followings").and_then(|v| v.as_array()) {
+        for item in list {
+            let sec_uid = str_at(item, &["sec_uid", "sec_user_id"]);
+            if sec_uid.is_empty() || users.iter().any(|(uid, _)| uid == &sec_uid) {
+                continue;
+            }
+            users.push((sec_uid, item.clone()));
+        }
+    }
+
+    // 最近分享元数据：conv_id / conv_type / 分享天数 / 最后分享时间。
+    let mut recent: Vec<(String, Value)> = Vec::new();
+    for key in [
+        "mix_recent_share_day_sort",
+        "mix_recent_share_users",
+        "single_recent_share_users",
+    ] {
+        let Some(list) = response.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in list {
+            let sec_uid = str_at(item, &["sec_uid", "sec_user_id"]);
+            if sec_uid.is_empty() {
+                continue;
+            }
+            let mut meta = json!({ "is_recent_share": true });
+            let conv_id = str_at(item, &["conv_id"]);
+            if !conv_id.is_empty() {
+                meta["conv_id"] = json!(conv_id);
+            }
+            if item.get("conv_type").is_some() {
+                meta["conv_type"] = json!(int_at(item, &["conv_type"]));
+            }
+            if item.get("share_day_cnt").is_some() {
+                meta["share_day_count"] = json!(int_at(item, &["share_day_cnt"]));
+            }
+            let stamp = int_at(item, &["last_share_timestamp", "timestamp"]);
+            if stamp > 0 {
+                meta["last_share_timestamp"] = json!(stamp);
+            }
+            match recent.iter_mut().find(|(uid, _)| uid == &sec_uid) {
+                Some(slot) => {
+                    for (k, v) in meta.as_object().cloned().unwrap_or_default() {
+                        slot.1[k] = v;
+                    }
+                }
+                None => recent.push((sec_uid, meta)),
+            }
+        }
+    }
+
+    // 会话列表里 conv_type == 0 的好友排最前。
+    let mut ordered: Vec<String> = Vec::new();
+    if let Some(sorted) = response.get("sorted_info").and_then(|v| v.as_array()) {
+        for item in sorted {
+            if int_at(item, &["conv_type"]) != 0 {
+                continue;
+            }
+            let sec_uid = str_at(item, &["sec_uid", "sec_user_id"]);
+            if !sec_uid.is_empty() && !ordered.contains(&sec_uid) {
+                ordered.push(sec_uid);
+            }
+        }
+    }
+    for (sec_uid, _) in &users {
+        if !ordered.contains(sec_uid) {
+            ordered.push(sec_uid.clone());
+        }
+    }
+
+    let mut friends: Vec<Value> = Vec::new();
+    for sec_uid in ordered {
+        let Some((_, user)) = users.iter().find(|(uid, _)| uid == &sec_uid) else {
+            continue;
+        };
+        let uid = int_at(user, &["uid", "user_id"]);
+        let nickname = str_at(user, &["nickname", "remark_name", "unique_id", "short_id"]);
+        if nickname.is_empty() {
+            continue;
+        }
+        let mut friend = json!({
+            "uid": if uid > 0 { uid.to_string() } else { String::new() },
+            "sec_uid": sec_uid,
+            "nickname": nickname,
+            "avatar_thumb": first_url(user.get("avatar_thumb").unwrap_or(&Value::Null)),
+            "avatar_medium": first_url(
+                user.get("avatar_medium")
+                    .or_else(|| user.get("avatar_168x168"))
+                    .unwrap_or(&Value::Null)
+            ),
+            "unique_id": str_at(user, &["unique_id"]),
+            "short_id": str_at(user, &["short_id"]),
+            "follow_status": int_at(user, &["follow_status"]),
+            "follower_status": int_at(user, &["follower_status"]),
+            "is_recent_share": false,
+        });
+        if let Some((_, meta)) = recent.iter().find(|(uid, _)| uid == &sec_uid) {
+            for (k, v) in meta.as_object().cloned().unwrap_or_default() {
+                friend[k] = v;
+            }
+        }
+        friends.push(friend);
+        if friends.len() >= limit {
+            break;
+        }
+    }
+    friends
+}
+
+/// 从 spotlight 响应里挑出分享面板的 sec_uid 顺序表。
+pub fn share_sorted_sec_uids(response: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(sorted) = response.get("sorted_info").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in sorted {
+        let sec_uid = str_at(item, &["sec_uid", "sec_user_id"]);
+        if sec_uid.is_empty() || out.contains(&sec_uid) {
+            continue;
+        }
+        if int_at(item, &["conv_type"]) == 0 {
+            out.insert(0, sec_uid);
+        } else {
+            out.push(sec_uid);
+        }
+    }
+    out
+}
+
+/// 递归收集响应里所有带 sec_uid 的对象（供 handler 直接使用）。
+pub fn sec_uid_records(value: &Value) -> Vec<Value> {
+    let mut records: Vec<(String, Value)> = Vec::new();
+    collect_sec_uid_records(value, &mut records);
+    records.into_iter().map(|(_, record)| record).collect()
+}
+
+/// 把 spotlight 里的「最近互动」记录归一成前端用的形状。
+///
+/// 前端好友列表要展示「火花」天数（`share_day_count`，即连续聊天天数）和会话号，
+/// 所以这里不能只留时间戳。
+fn interaction_record(sec_uid: &str, stamp: i64, record: &Value) -> Value {
+    let mut out = json!({
+        "sec_uid": sec_uid,
+        "last_share_timestamp": stamp,
+        "is_recent_share": true,
+    });
+    let share_day_count = int_at(
+        record,
+        &["share_day_cnt", "share_day_count", "consecutive_chat_days"],
+    );
+    if share_day_count > 0 {
+        out["share_day_count"] = json!(share_day_count);
+    }
+    let conv_id = str_at(record, &["conv_id", "conversation_id"]);
+    if !conv_id.is_empty() {
+        out["conv_id"] = json!(conv_id);
+    }
+    if record.get("conv_type").is_some() {
+        out["conv_type"] = json!(int_at(record, &["conv_type"]));
+    }
+    out
+}
+
+/// 合并两条互动记录：时间取最大，火花/会话号/类型取「有值的那一条」。
+fn merge_interaction(target: &mut Value, incoming: &Value, stamp: i64) {
+    target["sec_uid"] = incoming.get("sec_uid").cloned().unwrap_or(Value::Null);
+    target["is_recent_share"] = json!(true);
+    target["last_share_timestamp"] = json!(stamp);
+    for key in ["share_day_count", "conv_id"] {
+        let incoming_has = incoming
+            .get(key)
+            .map(|value| match value {
+                Value::String(text) => !text.is_empty(),
+                Value::Number(number) => number.as_i64().unwrap_or(0) > 0,
+                _ => false,
+            })
+            .unwrap_or(false);
+        if !incoming_has {
+            continue;
+        }
+        let target_missing = match target.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty(),
+            Some(Value::Number(number)) => number.as_i64().unwrap_or(0) <= 0,
+            _ => true,
+        };
+        if target_missing {
+            target[key] = incoming[key].clone();
+        }
+    }
+    if target.get("conv_type").is_none() {
+        if let Some(conv_type) = incoming.get("conv_type") {
+            target["conv_type"] = conv_type.clone();
+        }
+    }
+}
+
+/// 从 spotlight 响应里提取「最近互动」列表（sec_uid + 最后互动时间 + 火花天数）。
+pub fn recent_interactions(response: &Value) -> Vec<Value> {
+    let mut records: Vec<(String, Value)> = Vec::new();
+    collect_sec_uid_records(response, &mut records);
+    let mut best: Vec<(String, i64, Value)> = Vec::new();
+    for (sec_uid, record) in records {
+        let stamp = int_at(
+            &record,
+            &["last_share_timestamp", "timestamp", "latest_message_at"],
+        );
+        if stamp <= 0 {
+            continue;
+        }
+        let stamp = if stamp < 1_000_000_000_000 {
+            stamp * 1000
+        } else {
+            stamp
+        };
+        // 同一个好友会在 spotlight 里出现多次（最近分享 / 会话列表 / 排序信息），
+        // 火花天数和 conv_id 往往只挂在其中某一条上，所以按字段合并而不是整条替换。
+        let candidate = interaction_record(&sec_uid, stamp, &record);
+        match best.iter_mut().find(|(uid, _, _)| uid == &sec_uid) {
+            Some(slot) => {
+                if stamp > slot.1 {
+                    slot.1 = stamp;
+                }
+                merge_interaction(&mut slot.2, &candidate, slot.1);
+            }
+            None => best.push((sec_uid.clone(), stamp, candidate)),
+        }
+    }
+    best.into_iter().map(|(_, _, value)| value).collect()
+}
+
+/// 从 spotlight 响应里收集好友 sec_uid（最多 `limit` 个）。
+pub fn spotlight_sec_user_ids(response: &Value, limit: usize) -> Vec<String> {
+    let mut records: Vec<(String, Value)> = Vec::new();
+    collect_sec_uid_records(response, &mut records);
+    let mut ids: Vec<String> = Vec::new();
+    for (sec_uid, _) in records {
+        if ids.contains(&sec_uid) {
+            continue;
+        }
+        ids.push(sec_uid);
+        if ids.len() >= limit {
+            break;
+        }
+    }
+    ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_content_reads_text() {
+        let raw = r#"{"mention_users":[],"aweType":700,"richTextInfos":[],"text":"你好"}"#;
+        assert_eq!(normalize_content(raw), "你好");
+    }
+
+    #[test]
+    fn normalize_content_filters_control_message() {
+        let raw = r#"{"command_type":1}"#;
+        assert_eq!(normalize_content(raw), "");
+    }
+
+    #[test]
+    fn normalize_content_keeps_plain_text() {
+        assert_eq!(normalize_content("hello"), "hello");
+    }
+
+    /// 签名材料可以缓存，但「我是谁」必须以已登录账号为准：
+    /// 否则用旧 uid 建会话，服务端回 INVALID_REQUEST（私信发不出去）。
+    #[test]
+    fn resolve_signer_overrides_stale_uid_with_current_profile() {
+        let mut config = Config::default();
+        config.current_user_profile = json!({ "uid": 1091189360050631u64, "nickname": "小水怪" });
+        config.relation_signer = Some(json!({
+            "ticket": "hash.abc",
+            "ts_sign": "ts.2.def",
+            "client_cert": "pub.xyz",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "uid": "4254423470322595",
+        }));
+
+        let signer = resolve_signer(&config).expect("签名材料齐全应当解析成功");
+        assert_eq!(signer.uid, "1091189360050631");
+        // 其余字段不能被顺手改掉。
+        assert_eq!(signer.ticket, "hash.abc");
+        assert_eq!(signer.ts_sign, "ts.2.def");
+    }
+
+    #[test]
+    fn resolve_signer_keeps_uid_when_profile_missing() {
+        let mut config = Config::default();
+        config.relation_signer = Some(json!({
+            "ticket": "hash.abc",
+            "ts_sign": "ts.2.def",
+            "client_cert": "pub.xyz",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "uid": "4254423470322595",
+        }));
+
+        let signer = resolve_signer(&config).expect("签名材料齐全应当解析成功");
+        assert_eq!(signer.uid, "4254423470322595");
+    }
+
+    #[test]
+    fn current_uid_of_reads_number_and_string() {
+        let mut config = Config::default();
+        config.current_user_profile = json!({ "uid": "1091189360050631" });
+        assert_eq!(current_uid_of(&config), "1091189360050631");
+        config.current_user_profile = json!({ "uid": 1091189360050631u64 });
+        assert_eq!(current_uid_of(&config), "1091189360050631");
+        config.current_user_profile = json!({});
+        assert_eq!(current_uid_of(&config), "");
+    }
+
+    #[test]
+    fn share_sorted_puts_conv_type_zero_first() {
+        let response = json!({
+            "sorted_info": [
+                {"sec_uid": "MS4wA", "conv_type": 1},
+                {"sec_uid": "MS4wB", "conv_type": 0},
+            ]
+        });
+        assert_eq!(share_sorted_sec_uids(&response), vec!["MS4wB", "MS4wA"]);
+    }
+}

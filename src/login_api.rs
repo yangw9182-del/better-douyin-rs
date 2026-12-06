@@ -1,0 +1,723 @@
+//! 登录 Cookie 同步：接收登录子进程回传的 Cookie，校验后落库配置。
+//!
+//! 对应 Python 版 `src/web/cookie_login.py:626 cookie_browser_login_status_sync`。
+//! 前端通过 Socket.IO `cookie_login_status` 事件看到 pending / success / error。
+
+use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use axum::{
+    extract::State,
+    response::Response,
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+
+use crate::api::{ok, SharedState};
+use crate::http::DouyinClient;
+
+/// 登录标记 Cookie（出现任意一个就认为已登录）。
+const LOGIN_MARKER_KEYS: [&str; 4] = ["sessionid", "sessionid_ss", "sid_guard", "uid_tt"];
+const SIGNER_COOKIE: &str = "dy_relation_signer";
+const PROFILE_COOKIE: &str = "dy_current_user_profile";
+
+/// 只能由浏览器 HttpOnly 下发、`document.cookie` 读不到的设备身份 Cookie。
+///
+/// 登录窗口回传的 Cookie 会缺这些项，导致 `query/user` 返回 `DeviceId 异常`，
+/// 进而拿不到私信长连接用的 device_id。这里从上一份配置里续传。
+const HTTP_ONLY_DEVICE_COOKIES: [&str; 6] = [
+    "ttwid",
+    "odin_tt",
+    "bd_ticket_guard_server_data",
+    "UIFID",
+    "webid",
+    "msToken",
+];
+
+/// 当前登录子进程（用于 cancel）。
+static LOGIN_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+/// 当前验证子进程（用于 cancel）。
+static VERIFY_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+/// 当前 `LOGIN_CHILD` 是不是「动作代理窗」（`--login --timeout` + `BD_LOGIN_ACTION_PROXY=1`）。
+///
+/// ★ 2026-11-29：`page_proxy` 的空闲回收要能区分两种登录子进程——
+///   - 动作代理窗：常驻、只用来在页面上下文里 fetch 写接口，空闲可以杀掉省内存（冷启 7~8s）；
+///   - 用户扫码登录窗：绝对不能碰，用户可能正在手机扫码。
+/// 两者是同一个可执行文件、同一套 `--login` 参数，唯一差别就是 spawn 时注入的环境变量，
+/// 所以在拉起处记一个标志位，`cancel_child` 清掉它即可，不必去枚举进程命令行。
+static ACTION_PROXY_CHILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LOGIN_CHILD` 存在且确实是动作代理窗时才为 true（空闲回收的安全闸门）。
+pub(crate) fn is_action_proxy_child() -> bool {
+    ACTION_PROXY_CHILD.load(std::sync::atomic::Ordering::SeqCst)
+        && LOGIN_CHILD.lock().unwrap().is_some()
+}
+
+fn emit(state: &SharedState, event: &str, message: &str, cookie_set: bool) {
+    crate::socket_io::broadcast(
+        &state.hub,
+        "cookie_login_status",
+        json!({ "event": event, "message": message, "cookie_set": cookie_set }),
+    );
+}
+
+/// 一条 Cookie：name / value / domain / path。
+#[derive(Debug, Clone)]
+struct CookieEntry {
+    name: String,
+    value: String,
+    domain: String,
+}
+
+fn normalize_entries(raw: &Value) -> Vec<CookieEntry> {
+    let arr = raw.as_array().cloned().unwrap_or_default();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        let key = (name.clone(), value.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(CookieEntry {
+            name,
+            value,
+            domain: item
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        });
+    }
+    out
+}
+
+fn has_login_cookie(entries: &[CookieEntry]) -> bool {
+    let passport = entries
+        .iter()
+        .find(|e| e.name == "passport_auth_status")
+        .map(|e| e.value.as_str())
+        .unwrap_or("");
+    if passport == "1" {
+        return true;
+    }
+    entries
+        .iter()
+        .any(|e| LOGIN_MARKER_KEYS.contains(&e.name.as_str()) && !e.value.is_empty())
+}
+
+/// 拼 Cookie 头：只保留对 www.douyin.com 生效的项，并剔除两个自定义 Cookie。
+fn serialize_cookie_header(entries: &[CookieEntry]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        if entry.name == SIGNER_COOKIE || entry.name == PROFILE_COOKIE {
+            continue;
+        }
+        let domain = entry.domain.trim_start_matches('.').to_lowercase();
+        let applies = domain.is_empty()
+            || domain == "www.douyin.com"
+            || "www.douyin.com".ends_with(&format!(".{domain}"));
+        if !applies {
+            continue;
+        }
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == entry.name) {
+            slot.1 = entry.value.clone();
+        } else {
+            pairs.push((entry.name.clone(), entry.value.clone()));
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 把 `previous` 里存在的 HttpOnly 设备 Cookie 补进 `cookie`（不覆盖已有个项）。
+fn merge_device_cookies(cookie: &str, previous: &str) -> String {
+    if previous.trim().is_empty() {
+        return cookie.to_string();
+    }
+    let present: Vec<&str> = cookie
+        .split(';')
+        .filter_map(|part| part.split_once('=').map(|(k, _)| k.trim()))
+        .collect();
+    let mut extra: Vec<String> = Vec::new();
+    for name in HTTP_ONLY_DEVICE_COOKIES {
+        if present.contains(&name) {
+            continue;
+        }
+        for part in previous.split(';') {
+            let part = part.trim();
+            if let Some((key, value)) = part.split_once('=') {
+                if key.trim() == name && !value.trim().is_empty() {
+                    extra.push(format!("{name}={}", value.trim()));
+                    break;
+                }
+            }
+        }
+    }
+    if extra.is_empty() {
+        return cookie.to_string();
+    }
+    format!("{cookie}; {}", extra.join("; "))
+}
+
+/// 从 Cookie 里取 ticket-guard 的 `ticket`。
+///
+/// 抖音有两种写法：旧结构 `bd_ticket_guard_server_data`（值 = b64(JSON{ticket,…})），
+/// 新结构 `bd_ticket_guard_ticket`（值 = `hash.<base64>`，本身就是要用的票）。
+/// 新会话只带新结构时，旧实现取不到票 → `stale` 恒为 false → 新会话配旧 signer 旧票，
+/// 写请求被服务端判「票不对」→ 先回滑块再降级会话（实测点一次赞当场踢掉会话）。
+/// 所以这里新旧都认；返回的票用于和 signer 里的 ticket 比对「是否同一批」。
+fn cookie_ticket_of(cookie: &str) -> Option<String> {
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some((key, value)) = part.split_once('=') {
+            let key = key.trim();
+            if key == "bd_ticket_guard_server_data" {
+                let v = decode_cookie_json(value)?;
+                let ticket = v
+                    .get("ticket")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())?;
+                return Some(ticket);
+            }
+            if key == "bd_ticket_guard_ticket" {
+                // 这个值在 cookie 里是 URL 编码形态（`hash.<b64>` 里的 + / = 被编成
+                // %2B / %3D），而 dy_relation_signer JSON 里的 ticket 是原始形态
+                // （含裸 + / =）。「同批」比较必须先把两侧归一：这里解码后再返回。
+                let ticket = urlencoding::decode(value.trim())
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| value.trim().to_string())
+                    .trim()
+                    .to_string();
+                if !ticket.is_empty() {
+                    return Some(ticket);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_cookie_json(raw: &str) -> Option<Value> {
+    use base64::Engine;
+    let decoded = urlencoding::decode(raw.trim())
+        .map(|v| v.into_owned())
+        .unwrap_or_else(|_| raw.trim().to_string());
+    let bytes = base64::engine::general_purpose::STANDARD.decode(decoded.as_bytes()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn signer_from_entries(entries: &[CookieEntry]) -> Option<Value> {
+    let raw = entries.iter().rev().find(|e| e.name == SIGNER_COOKIE)?.value.clone();
+    let value = decode_cookie_json(&raw)?;
+    // 网上网页版要求 ticket/ts_sign/public_key/ecdh_key/uid 齐全才算可用。
+    let ready = ["ticket", "ts_sign", "public_key", "ecdh_key", "uid"]
+        .iter()
+        .all(|key| value.get(*key).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()));
+    if ready { Some(value) } else { None }
+}
+
+fn profile_from_entries(entries: &[CookieEntry]) -> Option<Value> {
+    let raw = entries.iter().rev().find(|e| e.name == PROFILE_COOKIE)?.value.clone();
+    decode_cookie_json(&raw)
+}
+
+/// `POST /api/cookie/browser_login/status_sync`：登录子进程回传 Cookie。
+///
+/// 返回值里的 `success` 是**给子进程看的信号**：true = 「这份 Cookie 已经被接受，可以关窗口了」。
+/// 所以「无事可做」的情况不能回 `success: true` —— 子进程会当成登录成功立刻自关。
+/// 这里统一用 `accepted` 字段表达「要不要关窗口」，`success` 只表示「这次回传本身处理成功」。
+async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let event = body.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    if event != "cookies_polled" {
+        return ok(json!({ "success": true, "accepted": false }));
+    }
+    let entries = normalize_entries(body.get("cookies").unwrap_or(&Value::Null));
+    if !has_login_cookie(&entries) {
+        // 还没有登录 Cookie（用户还在登录页上），继续等。
+        return ok(json!({ "success": true, "accepted": false }));
+    }
+
+    emit(&state, "pending", "已检测到登录 Cookie，正在校验登录状态", false);
+
+    let mut cookie = serialize_cookie_header(&entries);
+    if cookie.is_empty() {
+        return ok(json!({ "success": true, "accepted": false }));
+    }
+    // 补齐 HttpOnly 设备 Cookie，否则 query/user 会报「DeviceId 异常」。
+    {
+        let previous = state.config.read().await.cookie.clone();
+        cookie = merge_device_cookies(&cookie, &previous);
+    }
+    // ★ 2026-11-19：「须点「一键登录」确认才发正式会话」。
+    // 抖音扫码是两步：扫码只授权，弹层里的「<昵称> 一键登录」确认按钮点掉后才
+    // 签发 60 天正式会话（sid_guard TTL 5183999、is_dbsc=true）。
+    // 只到「扫码授权」那一步时，服务端给的 sid_guard TTL 只有 21600（6 小时）、
+    // is_dbsc=false —— 这种临时态 seconds 一到必死（用户「登录一分钟就失效」）。
+    // 这里在真正校验之前先拦截临时态：verify 校验成功能过，但 TTL 不对就是没点确认，
+    // 不能当成登录成功关窗。ps: dy_relation_signer 的 ticket 也会是旧批（probe 只在
+    // 开窗时取一次），所以延时模式直接拒掉，让子进程继续留窗等正式态。
+    {
+        let is_dbsc_true = entries
+            .iter()
+            .find(|e| e.name == "is_dbsc")
+            .map(|e| e.value == "true")
+            .unwrap_or(false);
+        let sid_guard = entries
+            .iter()
+            .find(|e| e.name == "sid_guard")
+            .map(|e| e.value.as_str())
+            .unwrap_or("");
+        let ttl: i64 = sid_guard.split('|').nth(2).unwrap_or("0").trim().parse().unwrap_or(0);
+        // 正式态判据：is_dbsc=true，或 TTL 至少 24 小时（60 天会话 ~5183999s）。
+        // 临时态（扫码只授权、没点「一键登录」确认）：is_dbsc=false 且 TTL=21600。
+        let temporary = !is_dbsc_true && ttl > 0 && ttl < 86_400;
+        if temporary {
+            eprintln!(
+                "[main] 检测到临时态会话（TTL={ttl}s is_dbsc=false），等「一键登录」确认后再接受"
+            );
+            return ok(json!({
+                "success": true,
+                "accepted": false,
+                "message": "已检测到扫码，等待「一键登录」确认完成…"
+            }));
+        }
+    }
+
+    // ★ 2026-11-19 v2：signer 与 Cookie 票必须同批才接受关窗。
+    // 实测（m30032）：正式会话拿到了（is_dbsc=true、TTL 5183999），但整场登录
+    // dy_relation_signer 从未写出（旧 probe 只试 40 次≈1 分钟就放弃；用户开窗
+    // 10+ 分钟才扫码）→ 写请求（点赞/收藏/关注）无 bd-ticket-guard-* 头 →
+    // 服务端回「需要完成滑块验证」并把刚登录的会话踢掉。
+    // 所以这里硬性要求：signer 存在且其 ticket 与 Cookie 里 bd_ticket_guard_ticket
+    // 同批才 accepted=true。登录窗里 login_probe.js 的 syncLoop 会持续重采，
+    // 直到票同批，窗口在这期间保持打开回传。
+    let signer = signer_from_entries(&entries);
+    let signer_ticket = signer
+        .as_ref()
+        .and_then(|v| v.get("ticket"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cookie_ticket = cookie_ticket_of(&cookie);
+    let signer_ready = !signer_ticket.is_empty()
+        && cookie_ticket.as_deref().is_some_and(|t| t == signer_ticket);
+    if !signer_ready {
+        eprintln!(
+            "[main] signer 未就绪（signer_ticket={} cookie_ticket={}），等签名同批后再接受",
+            if signer_ticket.is_empty() { "-" } else { &signer_ticket },
+            cookie_ticket.as_deref().unwrap_or("-")
+        );
+        return ok(json!({
+            "success": true,
+            "accepted": false,
+            "message": "已登录，正在获取私信签名…"
+        }));
+    }
+    let profile = profile_from_entries(&entries);
+
+    let client = match DouyinClient::new(cookie.clone()) {
+        Ok(c) => c,
+        Err(err) => {
+            emit(&state, "error", &format!("登录失败：{err}"), false);
+            return ok(json!({ "success": false, "accepted": false, "message": err.to_string() }));
+        }
+    };
+    let user = match crate::http::verify_cookie(&client).await {
+        Ok(user) => user,
+        Err(err) => {
+            let message = format!("Cookie 校验失败：{err}");
+            emit(&state, "error", &message, false);
+            return ok(json!({ "success": false, "accepted": false, "message": message }));
+        }
+    };
+
+    let sec_uid = crate::format::str_at(&user, "sec_uid").to_string();
+    let nickname = crate::format::str_at(&user, "nickname").to_string();
+    let avatar = crate::format::first_url(&user.get("avatar_thumb").cloned().unwrap_or(Value::Null));
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.cookie = cookie;
+        cfg.current_user_profile = user.clone();
+        cfg.current_sec_uid = sec_uid.clone();
+        if let Some(profile) = profile {
+            // 用网页抓到的资料补全（avatar 等可能比 verify 返回的更全）。
+            if let Some(obj) = profile.as_object() {
+                if cfg.current_user_profile.get("avatar_thumb").is_none() {
+                    if let Some(avatar) = obj.get("avatar_thumb") {
+                        cfg.current_user_profile["avatar_thumb"] = avatar.clone();
+                    }
+                }
+            }
+        }
+        // 关系签名（ticket/ts_sign/ecdh_key）必须和 Cookie 里的登录票同一批，
+        // 否则动作接口（点赞/收藏/关注/评论）会被服务端判为「票不对」：先回
+        // 「需要完成滑块验证」，紧接着把整个会话降级成未登录 —— 实测点一次赞
+        // 就把刚登录的会话踢掉（m29030）。
+        //
+        // 以前这里只在「拿到新 signer」时才覆盖，拿不到就保留上一轮的旧票，
+        // 于是新会话配旧票，必然复现上面那个现象。现在改成：Cookie 里那份
+        // `bd_ticket_guard_server_data.ticket` 和现存 signer 的 ticket 不一致，
+        // 就把 signer 换成本轮拿到的（拿不到就清空），宁可暂时没有签名，
+        // 也不能拿旧票去签新会话。
+        let cookie_ticket = cookie_ticket_of(&cfg.cookie);
+        let current_ticket = cfg
+            .relation_signer
+            .as_ref()
+            .and_then(|v| v.get("ticket"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let stale = match (&cookie_ticket, current_ticket.is_empty()) {
+            (Some(t), _) => t != &current_ticket,
+            (None, _) => false,
+        };
+        if stale {
+            eprintln!(
+                "[login] 关系签名与 Cookie 不同批（cookie_ticket={} current_ticket={}），丢弃旧签名",
+                cookie_ticket.as_deref().unwrap_or("-"),
+                if current_ticket.is_empty() { "-" } else { &current_ticket }
+            );
+            cfg.relation_signer = signer.clone();
+        } else if let Some(signer) = signer.as_ref() {
+            cfg.relation_signer = Some(signer.clone());
+        }
+        let cookie_for_account = cfg.cookie.clone();
+        crate::api::upsert_account_pub(&mut cfg, &sec_uid, &nickname, &avatar, &cookie_for_account, true);
+        let _ = cfg.save();
+    }
+    *state.client.write().await = Some(client);
+
+    let signer_ready = signer.is_some();
+    let message = if signer_ready {
+        format!("登录成功：{nickname}（私信签名已就绪）")
+    } else {
+        format!("登录成功：{nickname}（私信签名未取到，可稍后在设置里重试）")
+    };
+    emit(&state, "success", &message, true);
+
+    ok(json!({
+        "success": true,
+        "accepted": true,
+        "message": message,
+        "nickname": nickname,
+        "sec_uid": sec_uid,
+        "relation_signer_ready": signer_ready,
+    }))
+}
+
+/// `POST /api/cookie/browser_login`：拉起登录子进程。
+async fn browser_login(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let timeout = body
+        .get("timeout")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(300)
+        .clamp(30, 900);
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => return crate::api::fail(format!("无法定位程序位置：{err}")),
+    };
+    let port = body
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u16)
+        .or_else(|| std::env::var("PORT").ok().and_then(|p| p.parse().ok()))
+        .unwrap_or(39143);
+
+    // 同一个进程已经在跑就先收掉。
+    cancel_child();
+
+    // 用 spawn_tracked：子进程立刻纳入 Job Object，宿主被强杀时内核会连它的
+    // WebView2 树一起收掉（否则会留下还在出声的孤儿）。
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--login", "--port", &port.to_string(), "--timeout", &timeout.to_string()]);
+    let child = crate::job_object::spawn_tracked(&mut cmd);
+    match child {
+        Ok(child) => {
+            *LOGIN_CHILD.lock().unwrap() = Some(child);
+            // 用户扫码窗：不是动作代理，空闲回收不能碰它。
+            ACTION_PROXY_CHILD.store(false, std::sync::atomic::Ordering::SeqCst);
+            emit(&state, "pending", "登录窗口已打开，请在窗口中完成抖音登录", false);
+            ok(json!({ "success": true, "message": "登录窗口已打开，请在窗口中完成抖音登录" }))
+        }
+        Err(err) => crate::api::fail(format!("启动登录窗口失败：{err}")),
+    }
+}
+
+/// `POST /api/cookie/browser_login/cancel`：关闭登录子进程。
+async fn browser_login_cancel(State(state): State<SharedState>) -> Response {
+    let cancelled = cancel_child();
+    emit(&state, "cancelled", "登录已取消", false);
+    ok(json!({
+        "success": cancelled,
+        "message": if cancelled { "已取消登录" } else { "没有正在进行的登录窗口" },
+    }))
+}
+
+fn cancel_child() -> bool {
+    let child = LOGIN_CHILD.lock().unwrap().take();
+    // 子进程已经拿走/杀掉，代理标志位同步清掉，避免 `is_action_proxy_child` 读到脏状态。
+    ACTION_PROXY_CHILD.store(false, std::sync::atomic::Ordering::SeqCst);
+    match child {
+        Some(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        None => false,
+    }
+}
+
+/// 退出前的收尾：把 `--login` 子进程（含它自己那棵 WebView2 进程树）确定性地杀掉。
+///
+/// 为什么必须有这一步（实测事故）：主窗口关闭后，`main` 只是刷新落盘就返回，
+/// 那个常驻的「动作代理」子进程谁也没杀 —— 它持有自己的 WebView2，
+/// 里面若还在播媒体就会**继续出声**。用户听到的是「关了窗口声音还在响」，
+/// 若是新旧实例叠加，还会听成「两个重复的声音 + 回声」。
+///
+/// 注意：进程死后系统会回收它持有的音频会话，所以只要这里 kill 成功，
+/// 就不会再有残留声源；不需要再去前端 mute 什么。
+pub fn shutdown_children() {
+    if cancel_child() {
+        eprintln!("[login] 退出前已终止登录/代理子进程");
+    }
+}
+
+/// `GET /api/cookie/login_ready`：给设置页面的「私信签名是否就绪」提示用。
+async fn login_ready(State(state): State<SharedState>) -> Response {
+    let cfg = state.config.read().await;
+    let signer = crate::im::resolve_signer(&cfg);
+    let profile = cfg.current_user_profile.clone();
+    let ready = signer.is_some();
+    let uid = crate::format::str_at(&profile, "uid").to_string();
+    // 这里只判断「有没有 Cookie 字符串」，不等于「Cookie 还有效」。
+    // 之前 `logged_in=true` 但 `/api/verify_cookie` 返回 `valid:false`，前端会以为已登录
+    // 而隐藏「去登录」按钮；现在多带一个 `cookie_set` 让前端可以区分。
+    let cookie_set = !cfg.cookie.trim().is_empty();
+    ok(json!({
+        "success": true,
+        "logged_in": cookie_set,
+        "cookie_set": cookie_set,
+        "relation_signer_ready": ready,
+        "uid": uid,
+        "nickname": crate::format::str_at(&profile, "nickname"),
+    }))
+}
+
+/// `POST /api/open_verify_browser`：拉起滑块验证子进程（独立窗口）。
+///
+/// 收藏/喜欢/搜索等接口返回 `need_verify` 时，前端 `requestVerifyRecovery` 会调这里。
+/// 验证窗口用独立 WebView2 数据目录、灌入当前 Cookie，用户拖完滑块后窗口里的
+/// `document.cookie` 会变化，子进程轮询回传 `POST /api/verify_browser/status_sync`。
+async fn open_verify_browser(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let target_url = body
+        .get("target_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_else(|| "https://www.douyin.com/".to_string());
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => return crate::api::fail(format!("无法定位程序位置：{err}")),
+    };
+    let port = body
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u16)
+        .or_else(|| std::env::var("PORT").ok().and_then(|p| p.parse().ok()))
+        .unwrap_or(39143);
+
+    // 同一个验证窗口已经在跑就先收掉，避免堆窗口。
+    cancel_verify_child();
+
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--verify",
+        "--port",
+        &port.to_string(),
+        "--url",
+        &target_url,
+        "--timeout",
+        "1800",
+    ]);
+    let child = crate::job_object::spawn_tracked(&mut cmd);
+    match child {
+        Ok(child) => {
+            *VERIFY_CHILD.lock().unwrap() = Some(child);
+            emit(&state, "pending", "验证窗口已打开，请完成滑块验证后关闭窗口", false);
+            ok(json!({
+                "success": true,
+                "message": "已打开验证窗口，请完成滑块验证",
+                "open_url": target_url,
+            }))
+        }
+        Err(err) => crate::api::fail(format!("启动验证窗口失败：{err}")),
+    }
+}
+
+/// `POST /api/verify_browser/status_sync`：验证子进程回传 Cookie（滑块验证成功会改写 Cookie）。
+async fn verify_status_sync(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let event = body.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    if event != "cookies_polled" {
+        return ok(json!({ "success": true }));
+    }
+    let entries = normalize_entries(body.get("cookies").unwrap_or(&Value::Null));
+    if entries.is_empty() {
+        return ok(json!({ "success": true }));
+    }
+
+    let mut cookie = serialize_cookie_header(&entries);
+    if cookie.is_empty() {
+        return ok(json!({ "success": true }));
+    }
+    {
+        let previous = state.config.read().await.cookie.clone();
+        cookie = merge_device_cookies(&cookie, &previous);
+    }
+
+    let client = match DouyinClient::new(cookie.clone()) {
+        Ok(c) => c,
+        Err(err) => {
+            emit(&state, "error", &format!("验证后 Cookie 无效：{err}"), false);
+            return ok(json!({ "success": false, "message": err.to_string() }));
+        }
+    };
+
+    // 验证成功与否用 check_cookie 判定（能区分「未登录 / 要验证 / 被风控」）；
+    // 失败也照样落盘（可能是部分更新）。
+    let state_kind = crate::http::check_cookie(&client).await;
+    let user = match &state_kind {
+        crate::http::CookieState::Valid(u) => Some(u.clone()),
+        _ => None,
+    };
+    let mut cfg = state.config.write().await;
+    cfg.cookie = cookie;
+    if let Some(user) = user.as_ref() {
+        cfg.current_user_profile = user.clone();
+        let sec_uid = crate::format::str_at(user, "sec_uid").to_string();
+        let nickname = crate::format::str_at(user, "nickname").to_string();
+        let avatar = crate::format::first_url(
+            &user.get("avatar_thumb").cloned().unwrap_or(Value::Null),
+        );
+        if !sec_uid.is_empty() {
+            cfg.current_sec_uid = sec_uid.clone();
+            let cookie_for_account = cfg.cookie.clone();
+            crate::api::upsert_account_pub(
+                &mut cfg,
+                &sec_uid,
+                &nickname,
+                &avatar,
+                &cookie_for_account,
+                true,
+            );
+        }
+    }
+    let _ = cfg.save();
+    drop(cfg);
+
+    if user.is_some() {
+        *state.client.write().await = Some(client);
+        emit(&state, "success", "验证完成，Cookie 已更新", true);
+        // `accepted` 是验证子进程判断「可以关窗」的唯一信号 —— 见 login.rs
+        // `handle_verify_result`。以前这里只回 `success`，而 `success` 只表示
+        // 「这次回传处理成功」，于是子进程永远不知道该关窗，窗口一直挂在桌面上。
+        ok(json!({
+            "success": true,
+            "accepted": true,
+            "message": "验证完成，Cookie 已更新",
+        }))
+    } else {
+        let message = state_kind.message();
+        // 只有「确实还需要用户继续操作」才回 accepted=false 继续等；
+        // 被风控拦截 / 其它失败要让子进程关窗，否则用户会对着一个永远不会成功的
+        // 窗口干等 30 分钟。
+        let retry_worth = matches!(
+            state_kind,
+            crate::http::CookieState::NeedVerify | crate::http::CookieState::NotLoggedIn
+        );
+        emit(&state, "pending", &message, false);
+        ok(json!({
+            "success": true,
+            "accepted": false,
+            "message": message,
+            "need_verify": matches!(state_kind, crate::http::CookieState::NeedVerify),
+            "need_login": matches!(state_kind, crate::http::CookieState::NotLoggedIn),
+            "blocked": matches!(state_kind, crate::http::CookieState::Blocked(_)),
+            // 不主动中止时子进程继续轮询；告诉它「还有没有意义」。
+            "keep_waiting": retry_worth,
+        }))
+    }
+}
+
+/// `POST /api/verify_browser/close`：用户点「已完成验证」后收掉验证窗口。
+///
+/// 不关的话窗口会一直停在桌面上（子进程最多挂 30 分钟），用户以为还卡着。
+async fn close_verify_browser() -> Response {
+    let closed = cancel_verify_child();
+    ok(json!({ "success": true, "closed": closed }))
+}
+
+fn cancel_verify_child() -> bool {
+    let child = VERIFY_CHILD.lock().unwrap().take();
+    match child {
+        Some(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        None => false,
+    }
+}
+
+/// 确保「动作代理登录窗」在跑；不在就拉起一个（种当前 Cookie + CookieManager 注入
+/// HttpOnly 会话 + BD_LOGIN_ACTION_PROXY=1 常驻）。返回窗口 PID（做不了就 None）。
+///
+/// 供 `/api/action_via_page` 等页面代理路由在代理窗缺失时自动恢复用；调用前必须先
+/// `cancel_login_child` 清掉老登录窗，避免多窗并存。
+pub fn spawn_action_proxy(timeout_secs: u64) -> Option<u32> {
+    let exe = std::env::current_exe().ok()?;
+    let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(39143);
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--login", "--port", &port.to_string(), "--timeout", &timeout_secs.to_string()])
+        .env("BD_LOGIN_ACTION_PROXY", "1")
+        .env("BD_LOGIN_DEBUG_PORT", "9233")
+        .env_remove("BD_LOGIN_NO_SEED");
+    // 同上：常驻代理窗是最容易在宿主崩溃后变成孤儿的一类子进程。
+    let child = crate::job_object::spawn_tracked(&mut cmd).ok()?;
+    let pid = child.id();
+    *LOGIN_CHILD.lock().unwrap() = Some(child);
+    ACTION_PROXY_CHILD.store(true, std::sync::atomic::Ordering::SeqCst);
+    Some(pid)
+}
+
+pub(crate) fn cancel_login_child() -> bool {
+    cancel_child()
+}
+
+pub fn routes() -> Router<SharedState> {
+    Router::new()
+        .route("/api/cookie/browser_login", post(browser_login))
+        .route("/api/cookie/browser_login/cancel", post(browser_login_cancel))
+        .route("/api/cookie/browser_login/status_sync", post(status_sync))
+        .route("/api/cookie/login_ready", axum::routing::get(login_ready))
+        .route("/api/open_verify_browser", post(open_verify_browser))
+        .route("/api/verify_browser/close", post(close_verify_browser))
+        .route("/api/verify_browser/status_sync", post(verify_status_sync))
+}
+

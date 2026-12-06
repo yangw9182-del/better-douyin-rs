@@ -1,0 +1,970 @@
+//! 互动类动作与只读补充接口：点赞/收藏/关注、通知、评论回复、合集、混剪列表。
+
+use std::collections::BTreeMap;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+
+use crate::api::{SharedState, APP_VERSION};
+use crate::http::DouyinClient;
+
+fn ok(value: impl Into<Value>) -> Response {
+    Json(value.into()).into_response()
+}
+
+fn fail(message: impl Into<String>) -> Response {
+    Json(json!({ "success": false, "message": message.into() })).into_response()
+}
+
+fn fail_code(code: StatusCode, message: impl Into<String>) -> Response {
+    (
+        code,
+        Json(json!({ "success": false, "message": message.into() })),
+    )
+        .into_response()
+}
+
+pub fn routes() -> Router<SharedState> {
+    Router::new()
+        .route("/api/video_like", post(video_like))
+        .route("/api/video_collect", post(video_collect))
+        .route("/api/video_dislike", post(video_dislike))
+        .route("/api/user_follow", post(user_follow))
+        .route("/api/get_notices", post(get_notices))
+        .route("/api/get_comment_replies", post(get_comment_replies))
+        .route("/api/get_collected_mixes", post(get_collected_mixes))
+        .route("/api/get_mix_videos", post(get_mix_videos))
+        .route("/api/get_author_mixes", post(get_author_mixes))
+        .route("/api/author_mixes", post(get_author_mixes))
+        .route("/api/comment_digg", post(comment_digg))
+        .route("/api/comment_publish", post(comment_publish))
+        // ★ 2026-11-20：页面上下文动作代理（不走纯 HTTP，避免 Argus 烧会话）。
+        .route("/api/action_via_page", post(action_via_page))
+        .route("/api/restart_app", post(restart_app))
+}
+
+/// 页面上下文动作代理的统一入口：把写操作放进 douyin.com 页面上下文执行。
+///
+/// 请求体：`{ "action": "digg"|"collect"|"follow"|"comment_digg"|"comment_publish", ...动作参数 }`。
+/// 说明：纯 HTTP 仿写写请求必被 Argus 弹滑块并烧会话（多轮实测），
+/// 页面内 fetch 则 status_code:0 且会话存活（watcher v14 实测 PASS）。
+/// 此路由要求「动作代理登录窗」在跑（--login BD_LOGIN_ACTION_PROXY=1）。
+async fn action_via_page(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let action = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let aweme_id = str_field(&payload, &["aweme_id", "awemeId"]);
+    let comment_id = str_field(&payload, &["comment_id", "commentId"]);
+    let user_id = str_field(&payload, &["user_id", "userId", "sec_uid", "secUid"]);
+    let text = str_field(&payload, &["text"]);
+
+    let result = match action.as_str() {
+        "digg" => crate::page_proxy::digg(&aweme_id, bool_field(&payload, &["liked"]).unwrap_or(true)).await,
+        "collect" => crate::page_proxy::collect(&aweme_id, bool_field(&payload, &["collected"]).unwrap_or(true)).await,
+        "follow" => crate::page_proxy::follow(&user_id, bool_field(&payload, &["follow"]).unwrap_or(true)).await,
+        "comment_digg" => crate::page_proxy::comment_digg(
+            &aweme_id,
+            &comment_id,
+            bool_field(&payload, &["liked"]).unwrap_or(true),
+        )
+        .await,
+        "comment_publish" => crate::page_proxy::comment_publish(
+            &aweme_id,
+            &text,
+            &str_field(&payload, &["reply_id"]),
+            &str_field(&payload, &["reply_to_reply_id"]),
+        )
+        .await,
+        other => return fail_code(StatusCode::BAD_REQUEST, format!("未知动作: {other}")),
+    };
+
+    match result {
+        Ok(mut fine) => {
+            fine.as_object_mut().map(|map| map.insert("via_page".into(), json!(true)));
+            ok(fine)
+        }
+        Err(msg) => ok(json!({
+            "success": false,
+            "via_page": true,
+            "message": msg,
+            "need_action_proxy": msg.contains("动作代理不可用"),
+        })),
+    }
+}
+
+/// 未登录/需验证/被风控拦截的统一响应。
+///
+/// 第三类 `blocked` 是后加的：抖音对一部分接口（作品列表、收藏、合集）会直接回
+/// `403 Blocked by ArgusSecurityPlugin Signature Not Found`。那不是「没登录」也不是
+/// 「要过滑块」——用户坐在验证窗口里等滑块，永远等不到，点「已完成验证」也永远不通过。
+/// 这类必须单独告诉前端「接口被风控拦截」，不能让用户白折腾。
+fn auth_error(resp: &crate::http::ApiResponse) -> Response {
+    if resp.blocked {
+        return ok(json!({
+            "success": false,
+            "blocked": true,
+            "message": "抖音风控拦截了该接口（签名校验未通过），稍后重试或换个账号/网络再试",
+        }));
+    }
+    if resp.need_login {
+        return ok(json!({
+            "success": false,
+            "need_login": true,
+            "message": "请先登录，再继续操作",
+            "verify_url": "https://www.douyin.com/",
+        }));
+    }
+    ok(json!({
+        "success": false,
+        "need_verify": true,
+        "message": "需要完成滑块验证后重试",
+        "verify_url": resp.verify_url.clone().unwrap_or_else(|| "https://www.douyin.com/".into()),
+    }))
+}
+
+fn bool_field(payload: &Value, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(value) = payload.get(*key) {
+            if let Some(b) = value.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = value.as_str() {
+                return Some(matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+            }
+            if let Some(n) = value.as_i64() {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+
+fn str_field(payload: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(value) = payload.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 确保动作代理窗（CDP 9233）在跑；不在就拉起并等它就绪。
+///
+/// ⑧ 合集「有时打开没视频」的根因：`get_mix_videos` 原来直接调
+/// `page_proxy::page_fetch_get`，代理窗没运行时拿到 Err 就静默回退纯 HTTP
+/// （sign_mode=1 无 webSign）→ Argus 403 → 前端只看到 `blocked` / 空列表。
+/// 写操作走 `via_page_ensure` 时本来就有拉起逻辑，这里抽出来给读接口复用。
+///
+/// 返回 true = 代理窗可用（原本就在跑，或拉起成功）。
+pub(crate) async fn ensure_action_proxy() -> bool {
+    if crate::page_proxy::page_target_ws_blocking().is_some() {
+        return true;
+    }
+    crate::login_api::cancel_login_child();
+    if crate::login_api::spawn_action_proxy(7200).is_none() {
+        return false;
+    }
+    // 最多等 ~40s：CDP 9233 target 出现 + 页面加载 + Cookie 种入。
+    for _ in 0..80 {
+        if crate::page_proxy::page_target_ws_blocking().is_some() {
+            // 页面刚起来可能还没带登录态，稍等片刻再执行。
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    false
+}
+
+/// 页面代理执行；代理窗缺失时自动拉起（复用登录窗机制 + CookieManager 注入 HttpOnly
+/// 会话）等就绪后重试一次。绝不回退纯 HTTP —— 纯 HTTP 写请求必被 Argus 烧会话。
+async fn via_page_ensure(payload: &Value, action: &str) -> Result<Value, String> {
+    match call_page_proxy(action, payload).await {
+        Ok(v) => Ok(v),
+        Err(msg) if msg.contains("动作代理不可用") => {
+            if !ensure_action_proxy().await {
+                return Err("动作代理窗口启动超时".to_string());
+            }
+            call_page_proxy(action, payload).await
+        }
+        Err(msg) => Err(msg),
+    }
+}
+
+fn call_page_proxy<'a>(
+    action: &'a str,
+    payload: &'a Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    let aweme_id = str_field(payload, &["aweme_id", "awemeId"]);
+    Box::pin(async move {
+        match action {
+            "digg" => crate::page_proxy::digg(&aweme_id, bool_field(payload, &["liked"]).unwrap_or(true)).await,
+            "collect" => crate::page_proxy::collect(&aweme_id, bool_field(payload, &["collected"]).unwrap_or(true)).await,
+            "dislike" => crate::page_proxy::dislike(&aweme_id).await,
+            "follow" => {
+                let uid = str_field(payload, &["user_id", "userId", "sec_uid", "secUid"]);
+                crate::page_proxy::follow(&uid, bool_field(payload, &["follow"]).unwrap_or(true)).await
+            }
+            "comment_digg" => {
+                let cid = str_field(payload, &["comment_id", "commentId"]);
+                crate::page_proxy::comment_digg(&aweme_id, &cid, bool_field(payload, &["liked"]).unwrap_or(true)).await
+            }
+            "comment_publish" => {
+                let text = str_field(payload, &["text"]);
+                crate::page_proxy::comment_publish(
+                    &aweme_id,
+                    &text,
+                    &str_field(payload, &["reply_id"]),
+                    &str_field(payload, &["reply_to_reply_id"]),
+                )
+                .await
+            }
+            _ => Err(format!("未知动作: {action}")),
+        }
+    })
+}
+
+/// 页面代理结果的统一响应映射：成功带 via_page 标记；失败按文案分 need_login /
+/// need_verify / 代理缺失。
+fn page_action_response(result: Result<Value, String>) -> Response {
+    match result {
+        Ok(mut v) => {
+            v.as_object_mut().map(|m| m.insert("via_page".into(), json!(true)));
+            ok(v)
+        }
+        Err(msg) => {
+            if msg.contains("status_code=8") || msg.contains("未登录") {
+                return ok(json!({
+                    "success": false,
+                    "need_login": true,
+                    "via_page": true,
+                    "message": msg,
+                }));
+            }
+            if msg.contains("滑块") || msg.contains("验证") || msg.contains("风控") {
+                return ok(json!({
+                    "success": false,
+                    "need_verify": true,
+                    "via_page": true,
+                    "message": msg,
+                }));
+            }
+            ok(json!({
+                "success": false,
+                "via_page": true,
+                "message": msg,
+                "need_action_proxy": msg.contains("动作代理不可用"),
+            }))
+        }
+    }
+}
+
+/// 点赞/取消点赞。★ 2026-11-20：改走页面上下文代理（纯 HTTP 必烧会话）。
+async fn video_like(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "作品ID不能为空");
+    }
+    page_action_response(via_page_ensure(&payload, "digg").await)
+}
+
+/// 收藏/取消收藏。★ 2026-11-20：改走页面上下文代理。
+async fn video_collect(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "作品ID不能为空");
+    }
+    page_action_response(via_page_ensure(&payload, "collect").await)
+}
+
+/// 「不感兴趣」上报：把用户的负反馈回传给抖音，让推荐算法自己收敛，
+/// 而不是只在前端本地记一个集合（那样刷到同类内容不会变少）。
+///
+/// 抖音网页版对这个动作的接口没有公开文档，这里按点赞（digg）同族路径推断：
+/// `POST /aweme/v1/web/commit/item/dislike/`，参数 `aweme_id` + `item_type=0`。
+/// 上报失败不影响本地体验：前端仍会本地标记并把这条从推荐流里过滤掉，
+/// 所以这里失败只回报 success=false，不弹错。
+async fn video_dislike(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "作品ID不能为空");
+    }
+    // 负反馈是 fire-and-forget；页面上下文代理失败也只是本地兜底，不弹错。
+    match via_page_ensure(&payload, "dislike").await {
+        Ok(mut v) => {
+            v.as_object_mut().map(|m| m.insert("via_page".into(), json!(true)));
+            ok(v)
+        }
+        Err(msg) => ok(json!({ "success": false, "message": msg })),
+    }
+}
+
+/// 关注/取消关注。★ 2026-11-20：改走页面上下文代理。
+async fn user_follow(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["user_id", "userId", "sec_uid", "secUid"]).is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 user_id");
+    }
+    page_action_response(via_page_ensure(&payload, "follow").await)
+}
+
+fn detail_params(aweme_id: &str) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    params.insert("aweme_id".into(), aweme_id.to_string());
+    params.insert("aid".into(), "1128".into());
+    params.insert("version_name".into(), "23.5.0".into());
+    params.insert("device_platform".into(), "webapp".into());
+    params.insert("os".into(), "windows".into());
+    params
+}
+
+/// 通知列表。`notice_list_v2` 是抖音新版结构，字段与 Python 版一致地原样透传。
+async fn get_notices(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let max_time = payload
+        .get("max_time")
+        .or_else(|| payload.get("maxTime"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let min_time = payload
+        .get("min_time")
+        .or_else(|| payload.get("minTime"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let notice_group = payload
+        .get("notice_group")
+        .or_else(|| payload.get("noticeGroup"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(960);
+
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("is_new_notice".into(), "1".into());
+    // 只读不写：原来的 1 会让服务端在每次拉列表后就地标记已读，
+    // 用户只是打开消息浮层、根本没点开通知，红点就消失了 —— 不能再传 1。
+    // 需要真正标记已读时由前端显式调用 mark_notice_read（参数 ok=1）。
+    params.insert("is_mark_read".into(), "0".into());
+    params.insert("notice_group".into(), notice_group.to_string());
+    params.insert("count".into(), count.to_string());
+    params.insert("min_time".into(), min_time.to_string());
+    params.insert("max_time".into(), max_time.to_string());
+
+    match client
+        .get("/aweme/v1/web/notice/", params, &[("Referer", "https://www.douyin.com/")], None, 1)
+        .await
+    {
+        Ok(resp) => {
+            if resp.needs_auth_action() {
+                return auth_error(&resp);
+            }
+            let status_code = resp.body.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            if status_code != 0 {
+                return fail(resp.message());
+            }
+            let raw = resp
+                .body
+                .get("notice_list_v2")
+                .or_else(|| resp.body.get("notice_list"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            // 抖音返回的是原始 notice_list_v2，前端要的是归一化结构，必须整形后再给。
+            let (notices, unread) = crate::notices::format_notices(&raw);
+            let cursor = resp
+                .body
+                .get("min_time")
+                .or_else(|| resp.body.get("max_time"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            ok(json!({
+                "success": true,
+                "notices": notices,
+                "unread_count": unread,
+                "cursor": cursor,
+                "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+            }))
+        }
+        Err(err) => fail(format!("获取通知失败: {err}")),
+    }
+}
+
+async fn get_comment_replies(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let aweme_id = str_field(&payload, &["aweme_id", "awemeId"]);
+    let comment_id = str_field(&payload, &["comment_id", "commentId"]);
+    if aweme_id.is_empty() || comment_id.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 aweme_id 或 comment_id");
+    }
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(6)
+        .clamp(1, 50);
+    let cursor = payload
+        .get("cursor")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("item_id".into(), aweme_id.clone());
+    params.insert("comment_id".into(), comment_id.clone());
+    params.insert("cursor".into(), cursor.to_string());
+    params.insert("count".into(), count.to_string());
+    params.insert("item_type".into(), "0".into());
+
+    let referer = format!("https://www.douyin.com/video/{aweme_id}");
+    match client
+        .get(
+            "/aweme/v1/web/comment/list/reply/",
+            params,
+            &[("Referer", referer.as_str())],
+            Some("https://www-hj.douyin.com"),
+            1,
+        )
+        .await
+    {
+        Ok(resp) => {
+            if resp.needs_auth_action() {
+                return auth_error(&resp);
+            }
+            let comments: Vec<Value> = resp
+                .body
+                .get("comments")
+                .and_then(|v| v.as_array())
+                .map(|list| list.iter().map(crate::format::comment_item).collect())
+                .unwrap_or_default();
+            ok(json!({
+                "success": true,
+                "comments": comments,
+                "total": resp.body.get("total").cloned().unwrap_or(Value::from(0)),
+                "cursor": resp.body.get("cursor").cloned().unwrap_or(Value::from(0)),
+                "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+            }))
+        }
+        Err(err) => fail(format!("获取回复失败: {err}")),
+    }
+}
+
+/// 收藏合集列表。
+async fn get_collected_mixes(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let cursor = payload
+        .get("cursor")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("cursor".into(), cursor.to_string());
+    params.insert("count".into(), count.to_string());
+
+    match client
+        .get("/aweme/v1/web/mix/listcollection/", params, &[], None, 3)
+        .await
+    {
+        Ok(resp) => {
+            if resp.needs_auth_action() {
+                return auth_error(&resp);
+            }
+            let items: Vec<Value> = resp
+                .body
+                .get("mix_infos")
+                .or_else(|| resp.body.get("mix_list"))
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .map(|mix| {
+                            // ★ 2026-12-02 Bug 1：这里原来只发 `cover` / `statistics` 两个名字，
+                            // 而前端 CollectedMixItem 读的是 `cover_url` / `statis` / `author` /
+                            // `update_time` / `mix_type`。字段名对不上 → statis 恒为 undefined →
+                            // episodeCount=0 → 每张合集卡封面都落到 fallback 文案「收藏合集」，
+                            // 一屏十几张全一样，用户看到的就是「合集角标重复」。
+                            // 同时这里原先只发 6 个字段，作者/更新时间/类型全丢。
+                            // 统一对齐 get_author_mixes 的契约：双份别名 + 完整字段。
+                            let cover =
+                                crate::format::first_url(mix.get("cover_url").unwrap_or(&Value::Null));
+                            // listcollection 上游对收藏合集恒不返回 statis（实测全 {}），
+                            // 但 mix_info 里可能带 `statis`；两处都试，仍为空时下面是空对象。
+                            let statis = mix
+                                .get("statis")
+                                .or_else(|| mix.get("statistics"))
+                                .cloned()
+                                .unwrap_or(json!({}));
+                            json!({
+                                "mix_id": crate::format::str_at(mix, "mix_id"),
+                                "mix_name": crate::format::str_at(mix, "mix_name"),
+                                "cover": cover,
+                                "cover_url": cover,
+                                "desc": crate::format::str_at(mix, "desc"),
+                                "statis": statis,
+                                "statistics": statis,
+                                "author": mix.get("author").cloned().unwrap_or(json!({})),
+                                "create_time": mix.get("create_time").cloned().unwrap_or(Value::from(0)),
+                                "update_time": mix.get("update_time").cloned().unwrap_or(Value::from(0)),
+                                "mix_type": mix.get("mix_type").cloned().unwrap_or(Value::from(0)),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok(json!({
+                "success": true,
+                "data": items,
+                "cursor": resp.body.get("cursor").cloned().unwrap_or(Value::from(0)),
+                "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+            }))
+        }
+        Err(err) => fail(format!("获取合集失败: {err}")),
+    }
+}
+
+/// 某个合集里的作品列表。
+async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let series_id = str_field(&payload, &["series_id", "seriesId", "mix_id", "mixId"]);
+    if series_id.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 series_id");
+    }
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let cursor = payload
+        .get("cursor")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("mix_id".into(), series_id.clone());
+    params.insert("cursor".into(), cursor.to_string());
+    params.insert("count".into(), count.to_string());
+
+    // ★ 2026-11-22：合集视频列表优先走页面上下文 GET —— 纯 HTTP（sign_mode=1 无
+    // webSign）打 /aweme/v1/web/mix/aweme/ 被 Argus 403（实测 success:False），
+    // 页面 fetch 天然绕过（author_mixes 同款方案已验证）。
+    // ★ 2026-11-29：**先走纯 HTTP 的 webSign（sign_mode=3）**，成本 0、不碰页面。
+    //
+    // 实测（`_probe_websign_mix.py`，直接用 config.json 的 cookie 复算）：
+    //   `msg = "{uifid}_{ts}_{WEB_SIGN_SALT}_{query}"` 的 MD5 → 200、`aweme_list` **9 条**，
+    //   与代理窗停在 `jingxuan` 上页面内 fetch 的结果完全一致。
+    //
+    // 为什么必须提前：⑧「有些有合集的却不显示」的根因就是这条链。代理窗为了省内存
+    // 首屏/停放页被改成 `robots.txt`（纯文本），而 `mix/aweme` 需要页面里的 SPA
+    // fetch 签名器（a_bogus / webSign 三件套）——纯文本页没有，于是
+    // `403 Blocked by ArgusSecurityPlugin Uifid Not Found`，前端只看到 `blocked`
+    // 或空列表。恢复停放页到 `jingxuan` 虽然能修，但内存会从 300MB 涨回 1330MB，
+    // 与「资源占用优化到最低」冲突。纯 HTTP + webSign 同时满足两边。
+    //
+    // 失败（UIFID 缺失 / 被风控）才回落到页面 fetch，再回落到 sign_mode=1 老路径。
+    let mut websign_err = String::new();
+    match client
+        .get(
+            "/aweme/v1/web/mix/aweme/",
+            params.clone(),
+            &[("Referer", "https://www.douyin.com/")],
+            None,
+            3,
+        )
+        .await
+    {
+        Ok(resp) => {
+            let items: Vec<Value> = resp
+                .body
+                .get("aweme_list")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(crate::format::recommended_video)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !items.is_empty() {
+                eprintln!("[mix_videos] webSign 纯 HTTP 命中 {} 条，无需页面上下文", items.len());
+                return ok(json!({
+                    "success": true,
+                    "data": items,
+                    "cursor": resp.body.get("cursor").cloned().unwrap_or(Value::from(0)),
+                    "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+                }));
+            }
+            websign_err = format!("webSign 未取到列表: http {} {}", resp.status, resp.message());
+            eprintln!("[mix_videos] {websign_err}，回落页面上下文");
+        }
+        Err(err) => {
+            websign_err = format!("webSign 失败: {err}");
+            eprintln!("[mix_videos] {websign_err}，回落页面上下文");
+        }
+    }
+
+    let page_url = format!(
+        "https://www.douyin.com/aweme/v1/web/mix/aweme/?device_platform=webapp&aid=6383&channel=channel_pc_web&mix_id={}&cursor={}&count={}",
+        urlencoding::encode(&series_id),
+        cursor,
+        count
+    );
+    // ★ 2026-11-25：代理窗没在跑时先拉起 —— 否则 page_fetch_get 直接 Err，
+    // 静默回退纯 HTTP 被 Argus 判 blocked，用户看到「合集打开没视频」。
+    if !ensure_action_proxy().await {
+        eprintln!("[mix_videos] 动作代理窗拉起失败，回退 HTTP（大概率被风控拦截）");
+    }
+    // ★ 2026-11-25：代理窗刚拉起时页面还在导航，第一次 fetch 可能拿到空/失败（实测
+    // 拉起后 16s 那次回 blocked，等页面 settle 再打就 15 条）。这里重试 3 次、每次隔
+    // 1.5s，把启动竞态消化掉，避免直接落到会被风控拦的纯 HTTP 分支。
+    const PAGE_FETCH_ATTEMPTS: usize = 3;
+    let mut page_last_err = String::new();
+    for attempt in 0..PAGE_FETCH_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+        match crate::page_proxy::page_fetch_get(&page_url).await {
+            Ok(v) => {
+                let target = &v;
+                let http_status = target.get("http_status").and_then(|x| x.as_u64()).unwrap_or(0);
+                let body = target.get("body").and_then(|x| x.as_str()).unwrap_or("");
+                if http_status == 200 {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+                        let sc = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                        if sc == 0 {
+                            let items: Vec<Value> = parsed
+                                .get("aweme_list")
+                                .and_then(|v| v.as_array())
+                                .map(|list| {
+                                    list.iter()
+                                        .filter_map(crate::format::recommended_video)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            // ⑧ 合集「有时打开没视频」：页面上下文偶尔返回 status_code=0 但
+                            // aweme_list 为空（参数还没热 / 抖音偶发空列表）。此时若直接返回
+                            // 空数组，前端只会显示「该合集暂无视频」。改成重试/落到下面的 HTTP
+                            // 分支再试，两条链路都空才认定为真空。
+                            if !items.is_empty() {
+                                return ok(json!({
+                                    "success": true,
+                                    "data": items,
+                                    "cursor": parsed.get("cursor").cloned().unwrap_or(Value::from(0)),
+                                    "has_more": parsed.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+                                }));
+                            }
+                            page_last_err =
+                                "page fetch 返回空列表（status_code=0）".to_string();
+                            eprintln!("[mix_videos] 第 {} 次 page fetch 空列表，重试", attempt + 1);
+                            continue;
+                        }
+                    }
+                }
+                // 页面请求失败（未登录/网络）→ 重试，最后落到 HTTP 分支
+                page_last_err = format!("page fetch 未走通: {v}");
+                eprintln!("[mix_videos] 第 {} 次 page fetch 未走通，重试", attempt + 1);
+            }
+            Err(err) => {
+                page_last_err = err.clone();
+                eprintln!("[mix_videos] 第 {} 次 page fetch 不可用: {err}", attempt + 1);
+            }
+        }
+    }
+    eprintln!("[mix_videos] 页面上下文 {} 次均失败（{page_last_err}），回退 HTTP", PAGE_FETCH_ATTEMPTS);
+
+    match client
+        .get("/aweme/v1/web/mix/aweme/", params, &[], None, 1)
+        .await
+    {
+        Ok(resp) => {
+            if resp.needs_auth_action() {
+                return auth_error(&resp);
+            }
+            let items: Vec<Value> = resp
+                .body
+                .get("aweme_list")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(crate::format::recommended_video)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok(json!({
+                "success": true,
+                "data": items,
+                "cursor": resp.body.get("cursor").cloned().unwrap_or(Value::from(0)),
+                "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+            }))
+        }
+        Err(err) => fail(format!("获取合集作品失败: {err}")),
+    }
+}
+
+/// 某个作者（主页）的合集列表。
+///
+/// 前端 dm-author-mix 已实现 UI（作者主页「合集」Tab），本路由补齐后端：
+/// 上游 `GET /aweme/v1/web/user/mix/listcollection/`，参数 `sec_user_id / count / cursor`。
+/// 输出结构见下方 items 构造（`data: [{mix_id, mix_name, cover, cover_url, desc, statis,
+/// statistics, author, create_time, update_time, mix_type}]`），与 `get_collected_mixes` 对齐。
+async fn get_author_mixes(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let sec_uid = str_field(&payload, &["sec_uid", "secUid", "sec_user_id", "secUserId"]);
+    if sec_uid.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 sec_uid");
+    }
+    let max_mixes = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(50)
+        .clamp(1, 100) as usize;
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+
+    // ★ 2026-11-29：作者合集数据源换掉 listcollection。
+    // 实测 /aweme/v1/web/mix/listcollection/ 语义是「收藏的合集」，抖音对普通作者一律回
+    // status_code 3002279「该用户已将收藏列表设为私密，收藏的内容不可见」；
+    // /aweme/v1/web/mix/list/ 对作者恒为空（total/mix_infos 都是 null）；
+    // /aweme/v1/web/user/mix/list/ 与 /mix/series/list/ 都是 404（Unsupported path）。
+    // 唯一可靠的路：先拉作者作品列表，从中聚合出 distinct mix_info.mix_id
+    // （用户问的「有些有合集的但是不显示」正是这里——以前靠 listcollection 永远拿不到），
+    // 再对每个 mix_id 打 /aweme/v1/web/mix/detail/ 补 desc / statis / author / update_time。
+    let mut mix_ids: Vec<String> = Vec::new();
+    let mut seen_mix: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut max_cursor: i64 = 0;
+    let mut pages = 0usize;
+    let mut first_page_ok = false;
+    while pages < 5 && mix_ids.len() < max_mixes {
+        pages += 1;
+        let mut params = BTreeMap::new();
+        params.insert("publish_video_strategy_type".into(), "2".into());
+        params.insert("max_cursor".into(), max_cursor.to_string());
+        params.insert("sec_user_id".into(), sec_uid.clone());
+        params.insert("locate_query".into(), "false".into());
+        params.insert("show_live_replay_strategy".into(), "1".into());
+        params.insert("need_time_list".into(), "0".into());
+        params.insert("time_list_query".into(), "0".into());
+        params.insert("whale_cut_token".into(), String::new());
+        params.insert("count".into(), "50".into());
+        let resp = match client
+            .get(
+                "/aweme/v1/web/aweme/post/",
+                params,
+                &[("Referer", "https://www.douyin.com/")],
+                None,
+                3,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if pages == 1 {
+                    return fail(format!("获取作者作品失败: {err}"));
+                }
+                break;
+            }
+        };
+        if resp.needs_auth_action() {
+            return auth_error(&resp);
+        }
+        first_page_ok = true;
+        let list = resp
+            .body
+            .get("aweme_list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if list.is_empty() {
+            break;
+        }
+        for aweme in &list {
+            let mix_info = match aweme.get("mix_info") {
+                Some(v) if !v.is_null() => v,
+                _ => continue,
+            };
+            let mix_id = crate::format::str_at(mix_info, "mix_id").to_string();
+            if mix_id.is_empty() || !seen_mix.insert(mix_id.clone()) {
+                continue;
+            }
+            mix_ids.push(mix_id);
+            if mix_ids.len() >= max_mixes {
+                break;
+            }
+        }
+        let has_more = resp
+            .body
+            .get("has_more")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if has_more != 1 {
+            break;
+        }
+        let next = resp
+            .body
+            .get("max_cursor")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if next <= max_cursor {
+            break;
+        }
+        max_cursor = next;
+    }
+
+    if !first_page_ok {
+        return fail("获取作者作品失败：作品列表不可用");
+    }
+    if mix_ids.is_empty() {
+        return ok(json!({ "success": true, "data": [], "cursor": 0, "has_more": false }));
+    }
+
+    // 页面上下文可用性：mix/detail 纯 HTTP 会被 Argus 拦，统一走代理窗页面 fetch。
+    if !ensure_action_proxy().await {
+        eprintln!("[author_mixes] 动作代理窗拉起失败，mix/detail 可能拿不到详情");
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    for mix_id in &mix_ids {
+        let mut name = String::new();
+        let mut cover = String::new();
+        let mut desc = String::new();
+        let mut statis = json!({});
+        let mut author = json!({});
+        let mut create_time = Value::from(0);
+        let mut update_time = Value::from(0);
+        let mut mix_type = Value::from(0);
+
+        let page_url = format!(
+            "https://www.douyin.com/aweme/v1/web/mix/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&mix_id={}",
+            urlencoding::encode(mix_id)
+        );
+        let mut detail_ok = false;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            }
+            let Ok(v) = crate::page_proxy::page_fetch_get(&page_url).await else {
+                continue;
+            };
+            let http_status = v.get("http_status").and_then(|x| x.as_u64()).unwrap_or(0);
+            let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+            if http_status != 200 {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+                continue;
+            };
+            let sc = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+            if sc != 0 {
+                continue;
+            }
+            let Some(mi) = parsed.get("mix_info").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            name = crate::format::str_at(mi, "mix_name").to_string();
+            cover = crate::format::first_url(mi.get("cover_url").unwrap_or(&Value::Null));
+            desc = crate::format::str_at(mi, "desc").to_string();
+            statis = mi
+                .get("statis")
+                .or_else(|| mi.get("statistics"))
+                .cloned()
+                .unwrap_or(json!({}));
+            author = mi.get("author").cloned().unwrap_or(json!({}));
+            create_time = mi.get("create_time").cloned().unwrap_or(Value::from(0));
+            update_time = mi.get("update_time").cloned().unwrap_or(Value::from(0));
+            mix_type = mi.get("mix_type").cloned().unwrap_or(Value::from(0));
+            detail_ok = true;
+            break;
+        }
+        if !detail_ok {
+            eprintln!("[author_mixes] mix/detail 未取到 {mix_id}，仅用作品里的 mix_id 展示");
+        }
+        items.push(json!({
+            "mix_id": mix_id,
+            "mix_name": name,
+            "cover": cover,
+            "cover_url": cover,
+            "desc": desc,
+            "statis": statis,
+            "statistics": statis,
+            "create_time": create_time,
+            "update_time": update_time,
+            "mix_type": mix_type,
+            "author": author,
+        }));
+    }
+
+    ok(json!({
+        "success": true,
+        "data": items,
+        "cursor": 0,
+        "has_more": false,
+    }))
+}
+
+/// 评论点赞。抖音该接口同样在 www-hj 域名下。
+/// 评论点赞。★ 2026-11-20：改走页面上下文代理。
+async fn comment_digg(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty()
+        || str_field(&payload, &["comment_id", "commentId"]).is_empty()
+    {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 aweme_id 或 comment_id");
+    }
+    page_action_response(via_page_ensure(&payload, "comment_digg").await)
+}
+
+/// 发布评论。★ 2026-11-20：改走页面上下文代理（发评论风控最严，纯 HTTP 必烧会话）。
+async fn comment_publish(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty()
+        || str_field(&payload, &["text"]).is_empty()
+    {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 aweme_id 或 text");
+    }
+    page_action_response(via_page_ensure(&payload, "comment_publish").await)
+}
+
+async fn restart_app() -> Response {
+    ok(json!({
+        "success": true,
+        "message": "请手动重启程序使改动生效",
+        "version": APP_VERSION,
+    }))
+}
+
+/// 供内部复用的详情拉取（与 api.rs 中的同名逻辑保持一致）。
+#[allow(dead_code)]
+async fn fetch_detail(client: &DouyinClient, aweme_id: &str) -> anyhow::Result<Value> {
+    let resp = client
+        .get("/aweme/v1/web/aweme/detail/", detail_params(aweme_id), &[], None, 1)
+        .await?;
+    if resp.needs_auth_action() {
+        anyhow::bail!("Cookie 已失效或需要验证");
+    }
+    resp.body
+        .get("aweme_detail")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("获取视频详情失败：{}", resp.message()))
+}

@@ -1,0 +1,791 @@
+//! 好友私信相关 HTTP 接口：好友列表/在线状态、分享好友、消息历史、发送私信、
+//! 会话摘要持久化。
+//!
+//! 协议对齐 Python 版 `src/web/friend_im.py` 与 `src/web/config_routes.py`。
+
+use std::path::PathBuf;
+
+use axum::{
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+
+use crate::api::SharedState;
+use crate::config::Config;
+use crate::im;
+
+fn ok(value: impl Into<Value>) -> Response {
+    Json(value.into()).into_response()
+}
+
+fn fail(message: impl Into<String>) -> Response {
+    Json(json!({ "success": false, "message": message.into() })).into_response()
+}
+
+fn str_of(payload: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(text) = payload.get(*key).and_then(|v| v.as_str()) {
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
+            }
+        }
+        if let Some(num) = payload.get(*key).and_then(|v| v.as_i64()) {
+            return num.to_string();
+        }
+    }
+    String::new()
+}
+
+fn int_of(payload: &Value, key: &str, default: i64) -> i64 {
+    payload
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(default)
+}
+
+fn string_list(payload: &Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(items) = payload.get(*key).and_then(|v| v.as_array()) {
+            return items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn sanitize_sec_user_ids(ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if !id.starts_with("MS4w") || out.iter().any(|existing| existing == id) {
+            continue;
+        }
+        out.push(id.to_string());
+    }
+    out
+}
+
+/// GET/POST /api/friend_chat_state —— 会话摘要与未读数（按当前账号隔离）。
+fn chat_state_path(config: &Config) -> PathBuf {
+    let base = Config::path();
+    let file_name = if config.current_sec_uid.trim().is_empty() {
+        "friend_chat_state.json".to_string()
+    } else {
+        format!("friend_chat_state_{}.json", config.current_sec_uid.trim())
+    };
+    base.with_file_name(file_name)
+}
+
+fn sanitize_chat_state(value: &Value) -> Value {
+    let mut summaries = serde_json::Map::new();
+    if let Some(map) = value.get("summaries").and_then(|v| v.as_object()) {
+        for (sec_uid, item) in map {
+            let sec_uid = sec_uid.trim();
+            if sec_uid.is_empty() || sec_uid.len() > 220 || !item.is_object() {
+                continue;
+            }
+            let latest_message = item
+                .get("latestMessage")
+                .or_else(|| item.get("latest_message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let latest_at = item
+                .get("latestMessageAt")
+                .or_else(|| item.get("latest_message_at"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let unread = item
+                .get("unreadCount")
+                .or_else(|| item.get("unread_count"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(0, 999);
+            if latest_at <= 0 && unread <= 0 {
+                continue;
+            }
+            summaries.insert(
+                sec_uid.to_string(),
+                json!({
+                    "latestMessage": latest_message,
+                    "latestMessageAt": latest_at,
+                    "unreadCount": unread,
+                }),
+            );
+        }
+    }
+    let mut unread_counts = serde_json::Map::new();
+    if let Some(map) = value.get("unreadCounts").and_then(|v| v.as_object()) {
+        for (sec_uid, count) in map {
+            let sec_uid = sec_uid.trim();
+            if sec_uid.is_empty() || sec_uid.len() > 220 {
+                continue;
+            }
+            let count = count.as_i64().unwrap_or(0).clamp(0, 999);
+            if count <= 0 {
+                continue;
+            }
+            unread_counts.insert(sec_uid.to_string(), json!(count));
+        }
+    }
+    json!({ "summaries": summaries, "unreadCounts": unread_counts })
+}
+
+async fn get_chat_state(State(state): State<SharedState>) -> Response {
+    let path = {
+        let config = state.config.read().await;
+        chat_state_path(&config)
+    };
+    let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    if text.trim().is_empty() {
+        return ok(json!({ "success": true, "summaries": {}, "unreadCounts": {} }));
+    }
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let sanitized = sanitize_chat_state(&parsed);
+    ok(json!({
+        "success": true,
+        "summaries": sanitized.get("summaries").cloned().unwrap_or(json!({})),
+        "unreadCounts": sanitized.get("unreadCounts").cloned().unwrap_or(json!({})),
+    }))
+}
+
+async fn save_chat_state(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let path = {
+        let config = state.config.read().await;
+        chat_state_path(&config)
+    };
+    let sanitized = sanitize_chat_state(&payload);
+    let merged = json!({
+        "summaries": sanitized.get("summaries").cloned().unwrap_or(json!({})),
+        "unreadCounts": sanitized.get("unreadCounts").cloned().unwrap_or(json!({})),
+    });
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Err(err) = tokio::fs::write(
+        &path,
+        serde_json::to_string_pretty(&merged).unwrap_or_else(|_| "{}".into()),
+    )
+    .await
+    {
+        return fail(format!("保存私信会话状态失败: {err}"));
+    }
+    ok(json!({ "success": true, "message": "已保存" }))
+}
+
+/// 好友资料与在线状态（分页）。
+async fn friend_online_status(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+
+    let offset = int_of(&payload, "offset", 0).max(0) as usize;
+    let limit = int_of(&payload, "limit", 20).clamp(1, 100) as usize;
+    let provided = sanitize_sec_user_ids(&string_list(&payload, &["sec_user_ids", "secUserIds"]));
+    let conv_ids = string_list(&payload, &["conv_ids", "convIds"]);
+
+    let (mut sec_user_ids, recent) = match im::spotlight_relations(&client, 500).await {
+        Ok(response) => (
+            sanitize_sec_user_ids(&im::spotlight_sec_user_ids(&response, 500)),
+            im::recent_interactions(&response),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+
+    // spotlight 的原始顺序里，最近聊过 / 互关的好友本应靠前，但实测拿到的顺序
+    // 和 `recent_interactions` 几乎不重叠（第 1 页 20 人里 0 个有火花）。
+    // 这里手动把有互动的提到最前，保证翻到的第一页就是「互关 + 火花」那一批。
+    if !recent.is_empty() {
+        let interaction_ids: Vec<String> = recent
+            .iter()
+            .filter_map(|item| item.get("sec_uid").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        let mut reordered: Vec<String> = Vec::new();
+        for id in &interaction_ids {
+            if sec_user_ids.iter().any(|existing| existing == id) && !reordered.contains(id) {
+                reordered.push(id.clone());
+            }
+        }
+        for id in &sec_user_ids {
+            if !reordered.contains(id) {
+                reordered.push(id.clone());
+            }
+        }
+        if reordered.len() == sec_user_ids.len() {
+            sec_user_ids = reordered;
+        }
+    }
+
+    if sec_user_ids.is_empty() {
+        let config = state.config.read().await;
+        sec_user_ids = sanitize_sec_user_ids(&config.im_friend_sec_user_ids);
+        // 回头把 spotlight 拿到的 ID 缓存进配置，下次 Cookie 异常也能用。
+        drop(config);
+    }
+    if sec_user_ids.is_empty() {
+        sec_user_ids = provided;
+    }
+    if sec_user_ids.is_empty() {
+        return ok(json!({
+            "success": false,
+            "message": "没有获取到 IM 好友关系；Cookie 可用，但 spotlight relation 没有返回可用 sec_user_id。",
+        }));
+    }
+
+    {
+        let mut config = state.config.write().await;
+        if config.im_friend_sec_user_ids != sec_user_ids {
+            config.im_friend_sec_user_ids = sec_user_ids.clone();
+            let _ = config.save();
+        }
+    }
+
+    let all_sec_user_ids = sec_user_ids.clone();
+    let total_count = all_sec_user_ids.len();
+    let page_offset = offset.min(total_count);
+    let page_ids: Vec<String> = all_sec_user_ids
+        .iter()
+        .skip(page_offset)
+        .take(limit)
+        .cloned()
+        .collect();
+    let next_offset = page_offset + page_ids.len();
+
+    let mut user_info_data: Vec<Value> = Vec::new();
+    let mut active_status_data: Vec<Value> = Vec::new();
+    let mut user_info_extra: Value = Value::Null;
+    let mut active_status_extra: Value = Value::Null;
+
+    for chunk in page_ids.chunks(20) {
+        let chunk: Vec<String> = chunk.to_vec();
+        match im::user_info(&client, &chunk).await {
+            Ok(response) => {
+                if user_info_extra.is_null() {
+                    user_info_extra = response.get("extra").cloned().unwrap_or(Value::Null);
+                }
+                user_info_data.extend(im::sec_uid_records(&response));
+            }
+            Err(err) => return fail(format!("获取好友资料失败: {err}")),
+        }
+        match im::active_status(&client, &chunk, &conv_ids).await {
+            Ok(response) => {
+                if active_status_extra.is_null() {
+                    active_status_extra = response.get("extra").cloned().unwrap_or(Value::Null);
+                }
+                active_status_data.extend(im::sec_uid_records(&response));
+            }
+            Err(err) => return fail(format!("获取好友在线状态失败: {err}")),
+        }
+    }
+
+    ok(json!({
+        "success": true,
+        "message": "获取好友在线状态成功",
+        "sec_user_ids": page_ids,
+        "all_sec_user_ids": all_sec_user_ids,
+        "recent_interactions": recent,
+        "offset": page_offset,
+        "limit": limit,
+        "next_offset": next_offset,
+        "total_count": total_count,
+        "has_more": next_offset < total_count,
+        "user_info": { "data": user_info_data, "extra": user_info_extra },
+        "active_status": { "data": active_status_data, "extra": active_status_extra },
+    }))
+}
+
+/// 分享面板好友列表。
+async fn share_friends(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    let count = int_of(&payload, "count", 50).clamp(1, 100) as usize;
+    match im::spotlight_relations(&client, count as u32).await {
+        Ok(response) => {
+            let friends = im::normalize_share_friends(&response, count);
+            ok(json!({
+                "success": true,
+                "message": "获取分享好友成功",
+                "friends": friends,
+                "count": friends.len(),
+                "has_more": false,
+            }))
+        }
+        Err(err) => fail(format!("获取分享好友失败: {err}")),
+    }
+}
+
+/// 好友私信历史。
+async fn friend_messages(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    let signer = {
+        let config = state.config.read().await;
+        im::resolve_signer(&config)
+    };
+    let Some(signer) = signer else {
+        return ok(json!({
+            "success": false,
+            "message": im::missing_signer_message(),
+            "need_relation_signer": true,
+        }));
+    };
+
+    let to_uid = str_of(&payload, &["to_user_id", "toUserId", "uid"]);
+    let conversation_id = str_of(&payload, &["conversation_id", "conversationId"]);
+    let conversation_short_id = int_of(&payload, "conversation_short_id", 0).max(0) as u64;
+    let conversation_type = int_of(&payload, "conversation_type", 1).max(0) as u32;
+    let cursor = int_of(&payload, "cursor", 0);
+
+    match im::get_history(
+        &client,
+        &signer,
+        &to_uid,
+        &conversation_id,
+        conversation_short_id,
+        conversation_type,
+        cursor,
+    )
+    .await
+    {
+        Ok(value) => {
+            // ★ 2026-11-29：桌面版以前只在本地清未读，网页端永远是「未读」。
+            // 打开会话（首屏 cursor==0）时顺手把最新一条消息上报为已读，让网页端同步。
+            if cursor == 0 {
+                mark_read_best_effort(&value).await;
+            }
+            ok(value)
+        }
+        Err(err) => fail(format!("获取私信历史失败: {err}")),
+    }
+}
+
+/// 从 `get_history` 的返回里取会话三元组 + 最新消息，静默上报已读。
+async fn mark_read_best_effort(history: &Value) {
+    let conversation = history.get("conversation").cloned().unwrap_or(Value::Null);
+    let conv_id = conversation
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if conv_id.is_empty() {
+        return;
+    }
+    let conv_short_id = conversation
+        .get("conversation_short_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let conv_type = conversation
+        .get("conversation_type")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let messages = history
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // 取 server_message_id 最大的一条（消息列表顺序不保证，按 id 单调递增最可靠）。
+    let mut best: Option<(i64, i64)> = None; // (server_message_id, create_time)
+    for message in &messages {
+        let id = message
+            .get("server_message_id")
+            .and_then(|v| v.as_i64())
+            .or_else(|| message.get("server_message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()))
+            .unwrap_or(0);
+        if id <= 0 {
+            continue;
+        }
+        let created = message
+            .get("create_time")
+            .and_then(|v| v.as_i64())
+            .or_else(|| message.get("created_at").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        if best.map(|(bid, _)| id > bid).unwrap_or(true) {
+            best = Some((id, created));
+        }
+    }
+    let Some((msg_id, create_time)) = best else {
+        return;
+    };
+    let body = json!({
+        "msg_ids": [{
+            "msg_id": msg_id,
+            "conv_id": conv_id,
+            "conv_short_id": conv_short_id,
+            "create_time": create_time,
+            "conv_type": conv_type,
+        }],
+        "is_retry": false,
+        "source": "msg_tab",
+    });
+    let url = concat!(
+        "https://www.douyin.com/aweme/v1/web/im_communication/msg_read_switch/",
+        "?device_platform=webapp&aid=6383&channel=channel_pc_web"
+    );
+    if crate::action_api::ensure_action_proxy().await {
+        if let Err(err) = crate::page_proxy::page_post_json(url, &body.to_string()).await {
+            eprintln!("[im] 已读上报失败（忽略）: {err}");
+        }
+    }
+}
+
+/// 发送文本私信。
+async fn send_friend_message(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let to_uid = str_of(&payload, &["to_user_id", "toUserId", "uid"]);
+    let content = str_of(&payload, &["content", "message"]);
+    if to_uid.is_empty() {
+        return fail("缺少好友数字 uid，无法发送私信");
+    }
+    if content.is_empty() {
+        return fail("消息内容不能为空");
+    }
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    let signer = {
+        let config = state.config.read().await;
+        im::resolve_signer(&config)
+    };
+    let Some(signer) = signer else {
+        return ok(json!({
+            "success": false,
+            "message": im::missing_signer_message(),
+            "need_relation_signer": true,
+        }));
+    };
+    match im::send_text(&client, &signer, &to_uid, &content).await {
+        Ok(value) => ok(value),
+        Err(err) => fail(format!("发送私信失败: {err}")),
+    }
+}
+
+/// 分享视频卡片私信（暂未接入，明确提示）。
+async fn send_friend_video_share(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let to_uid = str_of(&payload, &["to_user_id", "toUserId", "uid"]);
+    if to_uid.is_empty() {
+        return fail("缺少好友数字 uid，无法分享视频");
+    }
+    let signer = {
+        let config = state.config.read().await;
+        im::resolve_signer(&config)
+    };
+    if signer.is_none() {
+        return ok(json!({
+            "success": false,
+            "message": im::missing_signer_message(),
+            "need_relation_signer": true,
+        }));
+    }
+    fail("Rust 版暂未支持分享视频卡片私信，可先发送文字或链接")
+}
+
+/// 发送图片私信（暂未接入，明确提示）。
+async fn send_friend_image_message(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let to_uid = str_of(&payload, &["to_user_id", "toUserId", "uid"]);
+    if to_uid.is_empty() {
+        return fail("缺少好友数字 uid，无法发送图片");
+    }
+    let signer = {
+        let config = state.config.read().await;
+        im::resolve_signer(&config)
+    };
+    if signer.is_none() {
+        return ok(json!({
+            "success": false,
+            "message": im::missing_signer_message(),
+            "need_relation_signer": true,
+        }));
+    }
+    fail("Rust 版暂未支持图片私信，可先发送文字")
+}
+
+/// 私信通道状态（前端轮询兜底）。
+async fn im_status(State(state): State<SharedState>) -> Response {
+    ok(json!({
+        "success": true,
+        "status": crate::im_ws::status_json(&state),
+    }))
+}
+
+/// 调试用：手工广播一条 `im_message` 事件（只有 `BD_DEV=1` 时才注册路由）。
+///
+/// 用途：私信通知链路（GlobalImNotifier）没法在没有真实好友发消息时端到端验证，
+/// 这里把 payload 直接丢进同一个 Socket.IO hub，等价于 im_ws 收到推送后的行为。
+async fn dev_im_message(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let sender_uid = str_of(&payload, &["sender_uid", "senderUid"]);
+    let content = str_of(&payload, &["content", "text"]);
+    if sender_uid.is_empty() {
+        return fail("缺少 sender_uid");
+    }
+    if content.is_empty() {
+        return fail("缺少 content");
+    }
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let server_message_id = {
+        let id = str_of(&payload, &["server_message_id"]);
+        if id.is_empty() {
+            format!("dev-{created_at}")
+        } else {
+            id
+        }
+    };
+    state.hub.emit(
+        "im_message",
+        json!({
+            "conversation_id": str_of(&payload, &["conversation_id"]),
+            "conversation_short_id": str_of(&payload, &["conversation_short_id"]),
+            "conversation_type": payload.get("conversation_type").cloned().unwrap_or(json!(1)),
+            "server_message_id": server_message_id,
+            "index_in_conversation": payload.get("index_in_conversation").cloned().unwrap_or(json!(0)),
+            "sender_uid": sender_uid,
+            "sec_uid": str_of(&payload, &["sec_uid", "secUid"]),
+            "content": content,
+            "raw_content": str_of(&payload, &["raw_content"]),
+            "created_at": created_at,
+        }),
+    );
+    ok(json!({ "success": true, "sessions": state.hub.session_count() }))
+}
+
+/// 私信已读上报（同步网页端未读数）。
+///
+/// ★ 2026-11-29 实测：`POST /aweme/v1/web/im_communication/msg_read_switch/` 只认
+/// `device_platform/aid/channel` 三个 query，body 里必须给出**对方最后一条消息**的
+/// `msg_id` 与会话三元组（`conv_id` 形如 `0:1:<peer_uid>:<my_uid>`、`conv_short_id`、
+/// `conv_type`），缺 `create_time` 会回 `status_code:5 参数不合法`。
+async fn mark_friend_read(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let msg_id = int_of(&payload, "msg_id", 0);
+    let conv_id = str_of(&payload, &["conv_id", "conversation_id"]);
+    if msg_id <= 0 || conv_id.is_empty() {
+        return fail("缺少 msg_id / conv_id（需要对方最后一条消息的 id 与会话 id）");
+    }
+    let conv_short_id = int_of(&payload, "conv_short_id", 0);
+    let create_time = int_of(&payload, "create_time", 0);
+    let conv_type = int_of(&payload, "conv_type", 1).max(1);
+    let body = json!({
+        "msg_ids": [{
+            "msg_id": msg_id,
+            "conv_id": conv_id,
+            "conv_short_id": conv_short_id,
+            "create_time": create_time,
+            "conv_type": conv_type,
+        }],
+        "is_retry": false,
+        "source": "msg_tab",
+    });
+    let url = concat!(
+        "https://www.douyin.com/aweme/v1/web/im_communication/msg_read_switch/",
+        "?device_platform=webapp&aid=6383&channel=channel_pc_web"
+    );
+    match crate::action_api::ensure_action_proxy().await {
+        true => {}
+        false => {
+            return fail("动作代理不可用：登录窗未运行（请先在桌面窗口完成登录）");
+        }
+    }
+    let body_text = body.to_string();
+    match crate::page_proxy::page_post_json(url, &body_text).await {
+        Ok(v) => {
+            let err = v
+                .get("msg_ids_resp")
+                .and_then(|x| x.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|x| x.get("err_code"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
+            if err != 0 {
+                fail(format!("已读上报被拒绝 err_code={err}"))
+            } else {
+                ok(json!({ "success": true, "detail": v }))
+            }
+        }
+        Err(err) => fail(format!("已读上报失败: {err}")),
+    }
+}
+
+/// 会话置顶 / 取消置顶（同步网页端）。
+///
+/// ★ 2026-11-29 实测（`_probe_pin_flip.py`）：网页端右键「置顶」发的是
+/// `POST https://imapi.douyin.com/v1/conversation/set_setting_info`，protobuf 帧
+/// `cmd=921`，body 里再套一层 `field 921`（见 `im_proto::set_setting_info_body`），
+/// 开关是内层 field 4。不需要 a_bogus / ECDSA 签名，但必须带登录 Cookie，
+/// 所以走页面上下文（后端 reqwest 直连会被 ja3 拦）。
+/// 返回里含 `OK` 即成功；实测取消后该行退出置顶区，恢复后回到原位。
+async fn pin_friend(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let mut conv_id = str_of(&payload, &["conv_id", "conversation_id"]);
+    let peer_uid = str_of(&payload, &["peer_uid", "peerUid", "to_uid", "uid"]);
+    if conv_id.is_empty() && peer_uid.is_empty() {
+        return fail("缺少 conv_id / peer_uid（会话 id 形如 0:1:<peer_uid>:<my_uid>，或直接给对方 uid）");
+    }
+    // ★ 2026-11-29 实测（`_probe_friend_conv7.py`）：桌面端好友列表来自
+    // `/api/get_friend_online_status`，它的 `user_info.data[]` 里**根本没有 conv_id**
+    // （只有 sec_uid/uid/nickname…），所以前端 `conversationId` 恒为空、以前
+    // `handleTogglePin` 直接早退，网页端永远不同步。现在允许只传 `peer_uid`：
+    // 由后端走 `create_conversation`（幂等）拿回 conv_id + short_id 再发帧。
+    //
+    // 另外（`_probe_pin_call.py`）：前端偶尔传的是 19 位纯数字，也就是
+    // `conversation_short_id` 而不是 `0:<type>:<peer>:<mine>`。以前直接拿它当
+    // conv_id 发帧 → 服务端解析失败但仍回 200+OK，前后端都以为成功、网页端却不置顶。
+    let pure_digits = !conv_id.is_empty()
+        && !conv_id.contains(':')
+        && conv_id.chars().all(|c| c.is_ascii_digit());
+    let mut conv_short_id = int_of(&payload, "conv_short_id", 0).max(0) as u64;
+    if pure_digits {
+        if conv_short_id == 0 {
+            conv_short_id = conv_id.parse().unwrap_or(0);
+        }
+        conv_id.clear();
+        if peer_uid.is_empty() {
+            return fail(format!(
+                "conv_id 是 conversation_short_id（{conv_short_id}），需要同时提供 peer_uid 才能定位会话"
+            ));
+        }
+    }
+    let conv_type = int_of(&payload, "conv_type", 1).max(1) as u32;
+    let stick = payload
+        .get("stick")
+        .and_then(|v| v.as_bool())
+        .or_else(|| payload.get("pinned").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+
+    // ★ 2026-11-29 实测：`set_setting_info` 缺 conversation_short_id 时服务端回
+    // `invalid conversation parmas`，而前端会话对象只有 conversation_short_id 或
+    // conv_id（形如 `0:1:<peer_uid>:<my_uid>`）。两种情况都走
+    // `create_conversation`（幂等，只是拿回同一个会话）把 conv_id + short_id 补齐。
+    if conv_id.is_empty() || conv_short_id == 0 {
+        let lookup_uid = if !peer_uid.is_empty() {
+            peer_uid.clone()
+        } else {
+            conv_id.split(':').nth(2).unwrap_or("").to_string()
+        };
+        if lookup_uid.is_empty() {
+            return fail(format!("无法定位会话对方 uid：{conv_id}"));
+        }
+        let Some(client) = state.client().await else {
+            return fail("请先设置 Cookie");
+        };
+        let signer = {
+            let config = state.config.read().await;
+            im::resolve_signer(&config)
+        };
+        let Some(signer) = signer else {
+            return fail(im::missing_signer_message());
+        };
+        match im::create_conversation(&client, &signer, &lookup_uid).await {
+            Ok(conv) => {
+                if conv_short_id == 0 {
+                    conv_short_id = conv
+                        .get("conversation_short_id")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                }
+                if conv_id.is_empty() {
+                    conv_id = conv
+                        .get("conversation_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if conv_short_id == 0 || conv_id.is_empty() {
+                    return fail(format!("反查会话失败（缺少 id）：{conv}"));
+                }
+            }
+            Err(err) => return fail(format!("反查会话失败: {err}")),
+        }
+    }
+
+    let cookie = Config::load().cookie;
+    let page_fp = crate::page_proxy::page_fingerprint().await;
+    let headers = crate::im::im_common_headers(&cookie, page_fp.as_ref());
+    let frame = crate::im_proto::set_setting_info_frame(
+        &conv_id,
+        conv_short_id,
+        conv_type,
+        stick,
+        &headers,
+    );
+    let url = "https://imapi.douyin.com/v1/conversation/set_setting_info";
+    if !crate::action_api::ensure_action_proxy().await {
+        return fail("动作代理不可用：登录窗未运行（请先在桌面窗口完成登录）");
+    }
+    match crate::page_proxy::page_post_protobuf(url, &frame).await {
+        Ok(v) => {
+            let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            if text.contains("OK") {
+                ok(json!({
+                    "success": true,
+                    "stick": stick,
+                    "conv_id": conv_id,
+                    "len": v.get("len").cloned().unwrap_or(Value::Null),
+                }))
+            } else {
+                fail(format!("置顶请求返回异常: {text}"))
+            }
+        }
+        Err(err) => fail(format!("置顶失败: {err}")),
+    }
+}
+
+pub fn routes() -> Router<SharedState> {
+    let router = Router::new()
+        .route("/api/get_friend_online_status", post(friend_online_status))
+        .route("/api/get_share_friends", post(share_friends))
+        .route("/api/get_friend_message_history", post(friend_messages))
+        .route("/api/mark_friend_read", post(mark_friend_read))
+        .route("/api/pin_friend", post(pin_friend))
+        .route("/api/send_friend_message", post(send_friend_message))
+        .route("/api/send_friend_video_share", post(send_friend_video_share))
+        .route(
+            "/api/send_friend_image_message",
+            post(send_friend_image_message),
+        )
+        .route(
+            "/api/friend_chat_state",
+            get(get_chat_state).post(save_chat_state),
+        )
+        .route("/api/im_status", get(im_status));
+
+    if dev_routes_enabled() {
+        router.route("/api/dev/im_message", post(dev_im_message))
+    } else {
+        router
+    }
+}
+
+fn dev_routes_enabled() -> bool {
+    matches!(
+        std::env::var("BD_DEV").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}

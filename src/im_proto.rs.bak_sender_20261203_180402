@@ -1,0 +1,566 @@
+//! 抖音 IM 私信协议（手写 protobuf 编解码）。
+//!
+//! 抖音私信走的是 `imapi.douyin.com` 上的自定义 protobuf 帧，字段号与 Python 版
+//! `src/api/douyin_im_proto.py` 保持一致（同协议同字段，才能互通）。
+
+use base64::Engine;
+
+fn varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return out;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn key(field: u32, wire_type: u8) -> Vec<u8> {
+    varint(((field as u64) << 3) | wire_type as u64)
+}
+
+fn int_field(field: u32, value: u64) -> Vec<u8> {
+    let mut out = key(field, 0);
+    out.extend(varint(value));
+    out
+}
+
+fn bytes_field(field: u32, value: &[u8]) -> Vec<u8> {
+    let mut out = key(field, 2);
+    out.extend(varint(value.len() as u64));
+    out.extend_from_slice(value);
+    out
+}
+
+fn string_field(field: u32, value: &str) -> Vec<u8> {
+    bytes_field(field, value.as_bytes())
+}
+
+fn map_entry(field: u32, k: &str, v: &str) -> Vec<u8> {
+    let mut inner = string_field(1, k);
+    inner.extend(string_field(2, v));
+    bytes_field(field, &inner)
+}
+
+fn packed_ints_field(field: u32, values: &[u64]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    for value in values {
+        inner.extend(varint(*value));
+    }
+    bytes_field(field, &inner)
+}
+
+/// IM 请求帧。
+pub struct RequestParts<'a> {
+    pub cmd: u32,
+    pub sequence_id: u64,
+    pub token: &'a str,
+    pub ts_sign: &'a str,
+    pub sdk_cert_b64: &'a str,
+    pub request_sign: &'a str,
+    pub body: &'a [u8],
+    pub headers: &'a [(String, String)],
+    pub sdk_version: &'a str,
+    pub build_number: &'a str,
+}
+
+pub fn build_request(parts: &RequestParts<'_>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend(int_field(1, parts.cmd as u64));
+    payload.extend(int_field(2, parts.sequence_id));
+    payload.extend(string_field(3, parts.sdk_version));
+    payload.extend(string_field(4, parts.token));
+    payload.extend(int_field(5, 3));
+    payload.extend(int_field(6, 0));
+    payload.extend(string_field(7, parts.build_number));
+    payload.extend(bytes_field(8, parts.body));
+    payload.extend(string_field(9, "0"));
+    payload.extend(string_field(11, "douyin_pc"));
+    for (k, v) in parts.headers {
+        payload.extend(map_entry(15, k, v));
+    }
+    payload.extend(int_field(18, 4));
+    payload.extend(string_field(21, "douyin_web"));
+    payload.extend(string_field(22, "web_sdk"));
+    payload.extend(string_field(23, parts.ts_sign));
+    payload.extend(string_field(24, parts.sdk_cert_b64));
+    if !parts.request_sign.is_empty() {
+        payload.extend(string_field(25, parts.request_sign));
+    }
+    payload
+}
+
+/// `sdk_cert` 在帧里是 base64 文本再编码一次。
+pub fn encode_sdk_cert(client_cert: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(client_cert.as_bytes())
+}
+
+// ---------- body 构造 ----------
+
+pub fn create_conversation_body(to_uid: u64, my_uid: u64) -> Vec<u8> {
+    let mut inner = int_field(1, 1);
+    inner.extend(packed_ints_field(2, &[to_uid, my_uid]));
+    bytes_field(609, &inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_message_body(
+    conversation_id: &str,
+    conversation_short_id: u64,
+    ticket: &str,
+    content: &str,
+    client_message_id: &str,
+    now_ms: u64,
+    message_type: u32,
+) -> Vec<u8> {
+    let mut ext_client = string_field(1, "s:client_message_id");
+    ext_client.extend(string_field(2, client_message_id));
+    let mut ext_time = string_field(1, "s:stime");
+    ext_time.extend(string_field(2, &now_ms.to_string()));
+    let mut ext_mentions = string_field(1, "s:mentioned_users");
+    ext_mentions.extend(string_field(2, ""));
+
+    let mut inner = Vec::new();
+    inner.extend(string_field(1, conversation_id));
+    inner.extend(int_field(2, 1));
+    inner.extend(int_field(3, conversation_short_id));
+    inner.extend(string_field(4, content));
+    inner.extend(bytes_field(5, &ext_mentions));
+    inner.extend(bytes_field(5, &ext_client));
+    inner.extend(bytes_field(5, &ext_time));
+    inner.extend(int_field(6, message_type as u64));
+    inner.extend(string_field(7, ticket));
+    inner.extend(string_field(8, client_message_id));
+    bytes_field(100, &inner)
+}
+
+pub fn get_user_message_body(cursor: i64) -> Vec<u8> {
+    let mut cursor_inner = int_field(1, cursor.max(0) as u64);
+    cursor_inner.extend(int_field(3, 0));
+    let mut status = int_field(1, 0);
+    status.extend(int_field(2, 0));
+    cursor_inner.extend(bytes_field(4, &status));
+    bytes_field(128, &cursor_inner)
+}
+
+pub fn get_by_conversation_body(
+    conversation_id: &str,
+    conversation_short_id: u64,
+    conversation_type: u32,
+    cursor: i64,
+    count: u32,
+) -> Vec<u8> {
+    let mut inner = Vec::new();
+    inner.extend(string_field(1, conversation_id));
+    inner.extend(int_field(2, conversation_type as u64));
+    inner.extend(int_field(3, conversation_short_id));
+    inner.extend(int_field(4, 1));
+    if cursor > 0 {
+        inner.extend(int_field(5, cursor as u64));
+    }
+    inner.extend(int_field(6, count.clamp(1, 100) as u64));
+    bytes_field(301, &inner)
+}
+
+/// 置顶 / 取消置顶（cmd 921）的**完整帧**。
+///
+/// ★ 2026-11-29 实测：`v1/conversation/set_setting_info` 只收完整 IM 帧（cmd + 19 条
+/// header map 等），只发 body 时浏览器侧表现为 `TypeError: Failed to fetch`
+/// （服务端错误响应没有 CORS 头，页面拿不到原因）；同样帧带全 header 就回 `OK`。
+pub fn set_setting_info_frame(
+    conversation_id: &str,
+    conversation_short_id: u64,
+    conversation_type: u32,
+    stick_top: bool,
+    headers: &[(String, String)],
+) -> Vec<u8> {
+    let body = set_setting_info_body(
+        conversation_id,
+        conversation_short_id,
+        conversation_type,
+        stick_top,
+    );
+    let parts = RequestParts {
+        cmd: 921,
+        sequence_id: 10_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as u64)
+                .unwrap_or(0)
+                % 1000),
+        token: "",
+        ts_sign: "",
+        sdk_cert_b64: "",
+        request_sign: "",
+        body: &body,
+        headers,
+        sdk_version: "0.1.8",
+        build_number: "0d50935:feat/pc-im-group",
+    };
+    build_request(&parts)
+}
+
+/// 置顶 / 取消置顶会话（cmd 921）的 body。
+///
+/// ★ 2026-11-29 实测（`_probe_pin_flip.py`）：外层帧的 field 8 里还要再套一层
+/// `field 921`（与 cmd 号相同的包装层），否则服务端回
+/// `SetConversationCoreInfoBody is nil` 且置顶不生效。内层字段：
+/// `1 conversation_id`、`2 conversation_short_id`、`3 conversation_type`、
+/// `4 stick_top`（1 = 置顶，0 = 取消）。
+pub fn set_setting_info_body(
+    conversation_id: &str,
+    conversation_short_id: u64,
+    conversation_type: u32,
+    stick_top: bool,
+) -> Vec<u8> {
+    let mut inner = Vec::new();
+    inner.extend(string_field(1, conversation_id));
+    inner.extend(int_field(2, conversation_short_id));
+    inner.extend(int_field(3, conversation_type as u64));
+    inner.extend(int_field(4, if stick_top { 1 } else { 0 }));
+    bytes_field(921, &inner)
+}
+
+// ---------- 解析 ----------
+
+#[derive(Debug, Clone, Copy)]
+pub enum Field {
+    Varint(u64),
+    Bytes(usize, usize),
+}
+
+/// 解析出的字段表：字段号 -> 出现顺序的取值切片引用。
+pub struct Fields {
+    entries: Vec<(u32, Field)>,
+    buf: Vec<u8>,
+}
+
+impl Fields {
+    pub fn parse(data: &[u8]) -> Self {
+        let mut entries = Vec::new();
+        let mut index = 0usize;
+        while index < data.len() {
+            let (tag, next) = read_varint(data, index);
+            index = next;
+            let field = (tag >> 3) as u32;
+            let wire = (tag & 0x07) as u8;
+            match wire {
+                0 => {
+                    let (value, next) = read_varint(data, index);
+                    index = next;
+                    entries.push((field, Field::Varint(value)));
+                }
+                2 => {
+                    let (len, next) = read_varint(data, index);
+                    index = next;
+                    let end = index.saturating_add(len as usize).min(data.len());
+                    entries.push((field, Field::Bytes(index, end)));
+                    index = end;
+                }
+                _ => break,
+            }
+        }
+        Self {
+            entries,
+            buf: data.to_vec(),
+        }
+    }
+
+    pub fn first_int(&self, field: u32) -> u64 {
+        for (f, value) in &self.entries {
+            if *f == field {
+                if let Field::Varint(v) = value {
+                    return *v;
+                }
+            }
+        }
+        0
+    }
+
+    pub fn first_bytes(&self, field: u32) -> &[u8] {
+        for (f, value) in &self.entries {
+            if *f == field {
+                if let Field::Bytes(start, end) = value {
+                    return &self.buf[*start..*end];
+                }
+            }
+        }
+        &[]
+    }
+
+    pub fn first_string(&self, field: u32) -> String {
+        String::from_utf8_lossy(self.first_bytes(field)).into_owned()
+    }
+
+    pub fn all_bytes(&self, field: u32) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        for (f, value) in &self.entries {
+            if *f == field {
+                if let Field::Bytes(start, end) = value {
+                    out.push(&self.buf[*start..*end]);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn all_strings(&self, field: u32) -> Vec<String> {
+        self.all_bytes(field)
+            .into_iter()
+            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .collect()
+    }
+}
+
+fn read_varint(data: &[u8], mut index: usize) -> (u64, usize) {
+    let mut shift = 0u32;
+    let mut value = 0u64;
+    while index < data.len() {
+        let byte = data[index];
+        index += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte < 0x80 {
+            return (value, index);
+        }
+        shift += 7;
+        if shift > 63 {
+            break;
+        }
+    }
+    (value, index)
+}
+
+/// 一条私信消息。
+#[derive(Debug, Clone, Default)]
+pub struct ImMessage {
+    pub conversation_id: String,
+    pub conversation_short_id: u64,
+    pub conversation_type: u64,
+    pub server_message_id: u64,
+    pub index_in_conversation: u64,
+    pub sender: String,
+    pub content: String,
+    pub raw_content: String,
+    pub message_type: u64,
+    pub create_time: i64,
+}
+
+pub fn parse_message_body(data: &[u8]) -> ImMessage {
+    let fields = Fields::parse(data);
+    let mut ext: Vec<(String, String)> = Vec::new();
+    for field in [9u32, 15u32] {
+        for raw in fields.all_bytes(field) {
+            let entry = Fields::parse(raw);
+            let k = entry.first_string(1);
+            let v = entry.first_string(2);
+            if !k.is_empty() {
+                ext.push((k, v));
+            }
+        }
+    }
+    let mut create_time = fields.first_int(9) as i64;
+    if create_time == 0 {
+        for (k, v) in &ext {
+            if k == "s:server_message_create_time" || k == "server_message_create_time" {
+                create_time = v.parse::<i64>().unwrap_or(0);
+                break;
+            }
+        }
+    }
+    if create_time == 0 {
+        let version = fields.first_int(12) as i64;
+        if version > 0 && version < 10_000_000_000 {
+            create_time = version * 1000;
+        } else {
+            create_time = version;
+        }
+    }
+    ImMessage {
+        conversation_id: fields.first_string(1),
+        conversation_type: fields.first_int(2),
+        server_message_id: fields.first_int(3),
+        index_in_conversation: fields.first_int(4),
+        conversation_short_id: fields.first_int(5),
+        message_type: fields.first_int(6),
+        sender: fields.first_int(7).to_string(),
+        content: fields.first_string(8),
+        create_time,
+        raw_content: fields.first_string(8),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ConversationInfo {
+    pub conversation_id: String,
+    pub conversation_short_id: u64,
+    pub conversation_type: u64,
+    pub ticket: String,
+}
+
+fn parse_conversation_info(data: &[u8]) -> ConversationInfo {
+    let fields = Fields::parse(data);
+    ConversationInfo {
+        conversation_id: fields.first_string(1),
+        conversation_short_id: fields.first_int(2),
+        conversation_type: fields.first_int(3),
+        ticket: fields.first_string(4),
+    }
+}
+
+fn conversation_list(data: &[u8]) -> Vec<ConversationInfo> {
+    let fields = Fields::parse(data);
+    let mut out = Vec::new();
+    for raw in fields.all_bytes(1) {
+        let item = parse_conversation_info(raw);
+        if !item.conversation_id.is_empty() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// IM 响应帧。
+#[derive(Debug, Default)]
+pub struct ImResponse {
+    pub cmd: u64,
+    pub sequence_id: u64,
+    pub error_desc: String,
+    pub message: String,
+    pub messages: Vec<ImMessage>,
+    pub next_cursor: i64,
+    pub has_more: bool,
+    pub conversation: Option<ConversationInfo>,
+    pub ack_message: Option<ImMessage>,
+}
+
+impl ImResponse {
+    pub fn ok(&self) -> bool {
+        self.error_desc.is_empty()
+            && (self.message.is_empty()
+                || self.message.eq_ignore_ascii_case("ok")
+                || self.message.eq_ignore_ascii_case("success"))
+    }
+}
+
+pub fn parse_response(data: &[u8]) -> ImResponse {
+    let fields = Fields::parse(data);
+    let cmd = fields.first_int(1);
+    let mut out = ImResponse {
+        cmd,
+        sequence_id: fields.first_int(2),
+        error_desc: fields.first_string(3),
+        message: fields.first_string(4),
+        ..Default::default()
+    };
+
+    let body_raw = fields.first_bytes(6);
+    if body_raw.is_empty() {
+        return out;
+    }
+    let body = Fields::parse(body_raw);
+
+    if let Some(raw) = body.first_bytes_opt(301) {
+        let messages = Fields::parse(raw);
+        out.messages = messages
+            .all_bytes(1)
+            .into_iter()
+            .map(parse_message_body)
+            .collect();
+        out.next_cursor = messages.first_int(2) as i64;
+        if out.next_cursor == 0 {
+            out.next_cursor = messages.first_int(3) as i64;
+        }
+        out.has_more = messages.first_int(4) != 0 || messages.first_int(6) != 0;
+        return out;
+    }
+    if let Some(raw) = body.first_bytes_opt(128) {
+        let messages = Fields::parse(raw);
+        out.messages = messages
+            .all_bytes(1)
+            .into_iter()
+            .map(parse_message_body)
+            .collect();
+        out.next_cursor = messages.first_int(2) as i64;
+        out.has_more = messages.first_int(4) != 0;
+        return out;
+    }
+    if let Some(raw) = body.first_bytes_opt(500) {
+        let notify = Fields::parse(raw);
+        let message_raw = notify.first_bytes(5);
+        if !message_raw.is_empty() {
+            out.ack_message = Some(parse_message_body(message_raw));
+        }
+        return out;
+    }
+    if let Some(raw) = body.first_bytes_opt(609) {
+        let list = conversation_list(raw);
+        out.conversation = list.into_iter().next();
+        return out;
+    }
+    if cmd == 128 || cmd == 301 {
+        let messages = Fields::parse(body_raw);
+        out.messages = messages
+            .all_bytes(1)
+            .into_iter()
+            .map(parse_message_body)
+            .collect();
+    }
+    out
+}
+
+impl Fields {
+    fn first_bytes_opt(&self, field: u32) -> Option<&[u8]> {
+        for (f, value) in &self.entries {
+            if *f == field {
+                if let Field::Bytes(start, end) = value {
+                    return Some(&self.buf[*start..*end]);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrip() {
+        assert_eq!(varint(0), vec![0]);
+        assert_eq!(varint(127), vec![127]);
+        assert_eq!(varint(128), vec![0x80, 1]);
+        assert_eq!(varint(300), vec![0xac, 2]);
+    }
+
+    #[test]
+    fn create_conversation_body_has_field_609() {
+        let body = create_conversation_body(111, 222);
+        let fields = Fields::parse(&body);
+        assert!(!fields.first_bytes(609).is_empty());
+    }
+
+    #[test]
+    fn parse_message_reads_text_and_sender() {
+        let mut inner = Vec::new();
+        inner.extend(string_field(1, "conv-1"));
+        inner.extend(int_field(2, 1));
+        inner.extend(int_field(3, 42));
+        inner.extend(int_field(5, 777));
+        inner.extend(int_field(7, 12345));
+        inner.extend(string_field(8, "hello"));
+        inner.extend(int_field(9, 1700000000000));
+        let mut body = bytes_field(301, &bytes_field(1, &inner));
+        body.extend(int_field(2, 0));
+        let mut frame = int_field(1, 301);
+        frame.extend(bytes_field(6, &body));
+        let parsed = parse_response(&frame);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].content, "hello");
+        assert_eq!(parsed.messages[0].sender, "12345");
+        assert_eq!(parsed.messages[0].create_time, 1_700_000_000_000);
+    }
+}

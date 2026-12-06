@@ -1,0 +1,700 @@
+//! 抖音原始 JSON → 前端契约形状（对齐 Python 版 formatters / recommended_feed）。
+
+use serde_json::{json, Map, Value};
+
+/// 取第一个可用 URL（兼容 url_list / url / play_addr 等嵌套结构）。
+pub fn first_url(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Array(items) => {
+            for item in items {
+                let url = first_url(item);
+                if !url.is_empty() {
+                    return url;
+                }
+            }
+            String::new()
+        }
+        Value::Object(map) => {
+            if let Some(Value::Array(list)) = map.get("url_list") {
+                for item in list {
+                    if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() {
+                            return s.trim().to_string();
+                        }
+                    }
+                }
+            }
+            const KEYS: [&str; 12] = [
+                "url",
+                "main_url",
+                "backup_url",
+                "fallback_url",
+                "play_addr",
+                "play_url",
+                "download_addr",
+                "download_url",
+                "display_url",
+                "origin_url",
+                "large_url",
+                "uri",
+            ];
+            for key in KEYS {
+                if let Some(nested) = map.get(key) {
+                    let url = first_url(nested);
+                    if key == "uri" && !(url.starts_with("http://") || url.starts_with("https://")) {
+                        continue;
+                    }
+                    if !url.is_empty() {
+                        return url;
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 去掉 jpg/webp 等图片后缀参数上的空白；数字统一转成 i64。
+pub fn count_value(value: Option<&Value>) -> i64 {
+    let Some(value) = value else { return 0 };
+    match value {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Value::String(text) => {
+            let text = text.trim().replace(',', "");
+            if text.is_empty() {
+                return 0;
+            }
+            let (num_part, factor) = if let Some(rest) = text.strip_suffix('w').or_else(|| text.strip_suffix('万')) {
+                (rest, 10_000f64)
+            } else if let Some(rest) = text.strip_suffix('k').or_else(|| text.strip_suffix('千')) {
+                (rest, 1_000f64)
+            } else {
+                (text.as_str(), 1f64)
+            };
+            num_part
+                .trim()
+                .parse::<f64>()
+                .map(|f| (f * factor) as i64)
+                .unwrap_or(0)
+        }
+        Value::Bool(b) => *b as i64,
+        _ => 0,
+    }
+}
+
+fn avatar_url(user: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(node) = user.get(*key) {
+            let url = first_url(node);
+            if !url.is_empty() {
+                return url;
+            }
+        }
+    }
+    String::new()
+}
+
+/// `/api/search_user` 里的用户对象。
+pub fn search_user_payload(user_info: &Value, item: Option<&Value>) -> Value {
+    let user = user_info.get("user_info").unwrap_or(user_info);
+    let statistics = user.get("statistics").cloned().unwrap_or_else(|| json!({}));
+    let item = item.cloned().unwrap_or_else(|| json!({}));
+
+    json!({
+        "uid": user.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
+        "nickname": user.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
+        "unique_id": user.get("unique_id").and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| user.get("short_id").and_then(|v| v.as_str()))
+            .unwrap_or_default(),
+        "follower_count": count_value(statistics.get("follower_count")),
+        "following_count": count_value(statistics.get("following_count")),
+        "total_favorited": count_value(statistics.get("total_favorited")),
+        "aweme_count": count_value(statistics.get("aweme_count")),
+        "favoriting_count": count_value(statistics.get("favoriting_count")),
+        "signature": user.get("signature").and_then(|v| v.as_str()).unwrap_or_default(),
+        "sec_uid": user.get("sec_uid").and_then(|v| v.as_str()).unwrap_or_default(),
+        "avatar_thumb": avatar_url(user, &["avatar_thumb"]),
+        "avatar_medium": avatar_url(user, &["avatar_medium"]),
+        "avatar_larger": avatar_url(user, &["avatar_larger"]),
+        "is_follow": item.get("is_follow").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "follow_status": item.get("follow_status").and_then(|v| v.as_i64()).unwrap_or(0),
+        "verify_status": user.get("custom_verify").and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| user.get("enterprise_verify_reason").and_then(|v| v.as_str()))
+            .unwrap_or_default(),
+    })
+}
+
+pub fn user_detail_payload(user_info: &Value, fallback_sec_uid: &str, fallback_nickname: &str) -> Value {
+    let mut payload = search_user_payload(user_info, None);
+    if payload["sec_uid"].as_str().unwrap_or("").is_empty() {
+        payload["sec_uid"] = json!(fallback_sec_uid);
+    }
+    if payload["nickname"].as_str().unwrap_or("").is_empty() {
+        payload["nickname"] = json!(fallback_nickname);
+    }
+    payload
+}
+
+/// 视频 URL 候选：按 Python 版的优先级挑一个无水印可播地址。
+pub fn select_video_url(video: &Value) -> String {
+    // 1) play_addr（无水印，优先高码率）
+    let play_addr = video.get("play_addr");
+    if let Some(addr) = play_addr {
+        let url = first_url(addr);
+        if !url.is_empty() && !is_watermark_url(&url) {
+            return clean_video_download_url(&url);
+        }
+    }
+    // 2) bit_rate 里挑 h264 且分辨率最高的
+    if let Some(Value::Array(rates)) = video.get("bit_rate") {
+        let mut best: Option<(u64, String)> = None;
+        for rate in rates {
+            if rate.get("is_h265").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let url = first_url(&rate.get("play_addr").cloned().unwrap_or(Value::Null));
+            if url.is_empty() {
+                continue;
+            }
+            let height = rate.get("play_addr").and_then(|p| p.get("height")).and_then(|v| v.as_u64()).unwrap_or(0);
+            if best.as_ref().map(|(h, _)| height > *h).unwrap_or(true) {
+                best = Some((height, url));
+            }
+        }
+        if let Some((_, url)) = best {
+            return clean_video_download_url(&url);
+        }
+    }
+    // 3) 兜底
+    for key in ["play_addr_h264", "play_addr_lowbr", "download_addr"] {
+        let url = first_url(&video.get(key).cloned().unwrap_or(Value::Null));
+        if !url.is_empty() {
+            return clean_video_download_url(&url);
+        }
+    }
+    String::new()
+}
+
+pub fn is_watermark_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("playwm") || lower.contains("watermark=1") || lower.contains("/aweme/v1/playwm")
+}
+
+pub fn clean_video_download_url(url: &str) -> String {
+    url.trim().replace("watermark=1", "watermark=0").replace("playwm", "play")
+}
+
+fn dash_video_url(video: &Value) -> String {
+    if let Some(Value::Array(rates)) = video.get("bit_rate") {
+        for rate in rates {
+            if rate.get("format").and_then(|v| v.as_str()) != Some("dash") {
+                continue;
+            }
+            if rate.get("is_h265").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let play_addr = rate.get("play_addr").cloned().unwrap_or(Value::Null);
+            if let Some(Value::Array(list)) = play_addr.get("url_list") {
+                for item in list {
+                    if let Some(url) = item.as_str() {
+                        if url.contains("media-video") {
+                            return url.to_string();
+                        }
+                    }
+                }
+            }
+            let url = first_url(&play_addr);
+            if !url.is_empty() {
+                return url;
+            }
+        }
+    }
+    String::new()
+}
+
+fn dash_audio_url(video: &Value) -> String {
+    if let Some(Value::Array(rates)) = video.get("bit_rate_audio") {
+        for rate in rates {
+            let urls = rate.get("audio_meta").and_then(|m| m.get("url_list")).cloned().unwrap_or(Value::Null);
+            for key in ["main_url", "backup_url", "fallback_url"] {
+                if let Some(text) = urls.get(key).and_then(|v| v.as_str()) {
+                    if !text.trim().is_empty() {
+                        return text.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 推荐流单条视频（对齐 `/api/recommended_feed` 的 videos[]）。
+pub fn recommended_video(aweme: &Value) -> Option<Value> {
+    let aweme_id = aweme.get("aweme_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if aweme_id.is_empty() {
+        return None;
+    }
+    let video = aweme.get("video")?.clone();
+    let selected = select_video_url(&video);
+    if selected.is_empty() {
+        return None;
+    }
+    let cover = first_url(&video.get("cover").cloned().unwrap_or(Value::Null));
+    let author = aweme.get("author").cloned().unwrap_or_else(|| json!({}));
+    let statistics = aweme.get("statistics").cloned().unwrap_or_else(|| json!({}));
+    let music = aweme.get("music").cloned().unwrap_or_else(|| json!({}));
+    let bgm = first_url(&music.get("play_url").cloned().unwrap_or(Value::Null));
+
+    // ★ 2026-11-22：透传合集信息（合集徽章需求的输入）。
+    // 抖音 aweme 里的 `mix_info` 有两种形态：`{mix_id, mix_name, cover_url, ...}` 对象，
+    // 或 `mix_id`/`mix_name` 分离字段（部分接口）。都归一化成 `mix_info` 对象；
+    // 全空则 null（前端徽章逻辑在 mixId 为空时自动不渲染）。
+    let mut mix_info = json!({});
+    if let Some(obj) = aweme.get("mix_info").and_then(|v| v.as_object()) {
+        mix_info = json!({
+            "mix_id": mix_info_str(obj.get("mix_id")),
+            "mix_name": mix_info_str(obj.get("mix_name")),
+            "cover_url": first_url(&obj.get("cover_url").cloned().unwrap_or(Value::Null)),
+            "type": obj.get("type").cloned().unwrap_or(Value::Null),
+            "statistics": obj.get("statistics").cloned().unwrap_or(Value::Null),
+        });
+    } else {
+        mix_info = json!({
+            "mix_id": mix_info_str(aweme.get("mix_id")),
+            "mix_name": mix_info_str(aweme.get("mix_name")),
+            "cover_url": "",
+            "type": Value::Null,
+            "statistics": Value::Null,
+        });
+    }
+    let mix_has_content = {
+        mix_info.get("mix_id").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+            || mix_info.get("mix_name").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+    };
+
+    // ★ 2026-11-23：透传章节列表（进度条章节标记需求的输入）。
+    // 实测 aweme 顶层 `chapter_list` 是数组或 null，元素固定 5 个键
+    // `{desc, detail, points, timestamp, url}`：`timestamp` 是章节起点（毫秒），
+    // 上游不给单章时长 → `end_time_ms` 用下一章起点补，末章收到 video.duration。
+    // `chapter_bar_color` 实测恒为 null，仍原样透传以免上游以后下发。
+    let video_duration_ms = count_value(video.get("duration"));
+    let chapter_list = chapter_list_value(aweme, video_duration_ms);
+
+    // ★ 2026-11-23：透传「作者自主声明」（播放器左下角小字需求的输入）。
+    // 实测承载字段是 `risk_infos`（`{content, icon_url, risk_sink, type, vote, warn, warn_level}`）：
+    // `warn=true` 且 `content` 非空时 `content` 直接就是展示文案，
+    // 例：「作者声明：内容由 AI 生成」(type 44)、「作者声明：个人观点，仅供参考」(type 336)。
+    // 需求里提到的 `seal_application` 在 65 条 tab/feed + 3 条 detail 样本里全部是 undefined
+    // （web 接口不下发），仍保留一次兼容解析，字段真有值时优先用它。
+    let author_declaration = declaration_value(aweme);
+
+    Some(json!({
+        "aweme_id": aweme_id,
+        "desc": aweme.get("desc").and_then(|v| v.as_str()).unwrap_or_default(),
+        "create_time": count_value(aweme.get("create_time")),
+        "media_type": "video",
+        "raw_media_type": "video",
+        "media_urls": [{ "type": "video", "url": selected }],
+        "bgm_url": bgm,
+        "cover_url": cover,
+        "mix_info": if mix_has_content { mix_info } else { Value::Null },
+        "chapter_list": chapter_list,
+        "chapter_bar_color": aweme.get("chapter_bar_color").and_then(|v| v.as_str()).unwrap_or_default(),
+        "author_declaration": author_declaration,
+        "author": {
+            "uid": author.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
+            "nickname": author.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
+            "avatar_thumb": avatar_url(&author, &["avatar_thumb"]),
+            "sec_uid": author.get("sec_uid").and_then(|v| v.as_str()).unwrap_or_default(),
+        },
+        "statistics": {
+            "digg_count": count_value(statistics.get("digg_count")),
+            "comment_count": count_value(statistics.get("comment_count")),
+            "share_count": count_value(statistics.get("share_count")),
+            "play_count": count_value(statistics.get("play_count")),
+            "collect_count": count_value(statistics.get("collect_count")),
+        },
+        "status": aweme.get("status").cloned().unwrap_or_else(|| json!({})),
+        "video": {
+            "cover": cover,
+            "dynamic_cover": first_url(&video.get("dynamic_cover").cloned().unwrap_or(Value::Null)),
+            "origin_cover": first_url(&video.get("origin_cover").cloned().unwrap_or(Value::Null)),
+            "play_addr": selected,
+            "dash_addr": dash_video_url(&video),
+            "audio_addr": dash_audio_url(&video),
+            "preview_addr": first_url(&video.get("preview_addr").cloned().unwrap_or(Value::Null)),
+            "play_addr_h264": first_url(&video.get("play_addr_h264").cloned().unwrap_or(Value::Null)),
+            "play_addr_lowbr": first_url(&video.get("play_addr_lowbr").cloned().unwrap_or(Value::Null)),
+            "download_addr": first_url(&video.get("download_addr").cloned().unwrap_or(Value::Null)),
+            "width": count_value(video.get("width")),
+            "height": count_value(video.get("height")),
+            "duration": count_value(video.get("duration")),
+            "duration_unit": "milliseconds",
+            "ratio": video.get("ratio").and_then(|v| v.as_str()).unwrap_or_default(),
+            "bit_rate": video.get("bit_rate").cloned().unwrap_or_else(|| json!([])),
+        },
+        "music": {
+            "id": music.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
+            "title": music.get("title").and_then(|v| v.as_str()).unwrap_or_default(),
+            "author": music.get("author").and_then(|v| v.as_str()).unwrap_or_default(),
+            "cover": first_url(&music.get("cover_large").cloned().unwrap_or(Value::Null)),
+            "play_url": bgm,
+        },
+    }))
+}
+
+/// 视频详情（`/api/video_detail`、`/api/parse_link` 用）。
+pub fn video_detail(aweme: &Value) -> Option<Value> {
+    let base = recommended_video(aweme)?;
+    let statistics = aweme.get("statistics").cloned().unwrap_or_else(|| json!({}));
+    let video = aweme.get("video").cloned().unwrap_or_else(|| json!({}));
+    let author = aweme.get("author").cloned().unwrap_or_else(|| json!({}));
+
+    let mut detail = base.clone();
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert(
+            "duration".into(),
+            json!(count_value(video.get("duration"))),
+        );
+        obj.insert("duration_unit".into(), json!("milliseconds"));
+        obj.insert("digg_count".into(), json!(count_value(statistics.get("digg_count"))));
+        obj.insert("comment_count".into(), json!(count_value(statistics.get("comment_count"))));
+        obj.insert("share_count".into(), json!(count_value(statistics.get("share_count"))));
+        obj.insert(
+            "is_liked".into(),
+            json!(count_value(aweme.get("user_digged").or_else(|| aweme.get("is_liked"))) == 1),
+        );
+        obj.insert(
+            "is_collected".into(),
+            json!(count_value(aweme.get("is_collected").or_else(|| aweme.get("collect_stat"))) == 1),
+        );
+        obj.insert(
+            "author".into(),
+            json!({
+                "nickname": author.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
+                "unique_id": author.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
+                "sec_uid": author.get("sec_uid").and_then(|v| v.as_str()).unwrap_or_default(),
+                "avatar_thumb": avatar_url(&author, &["avatar_thumb"]),
+            }),
+        );
+        obj.insert("videos".into(), base["media_urls"].clone());
+        obj.insert("images".into(), aweme.get("images").cloned().unwrap_or(Value::Null));
+    }
+    Some(detail)
+}
+
+/// 从 aweme 的 mix 字段取字符串（数字存取字符串都认）。
+fn mix_info_str(value: Option<&Value>) -> String {
+    match value {
+        Some(v) if v.is_string() => v.as_str().unwrap_or_default().to_string(),
+        Some(v) => v.to_string(),
+        None => String::new(),
+    }
+}
+
+/// 取纯字符串（非字符串一律当空，避免把对象 `to_string()` 后当文案显示）。
+fn raw_str(value: Option<&Value>) -> String {
+    value
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 章节列表：上游 `chapter_list` → `[{title, start_time_ms, end_time_ms, ...}]`。
+///
+/// 实测结构（web tab/feed、aweme/detail 一致）：数组或 null，元素固定 5 键
+/// `{desc, detail, points, timestamp, url}`；`timestamp` 是毫秒起点，上游不给单章时长，
+/// 因此 `end_time_ms` = 下一章 `timestamp`，末章 = `video.duration`。
+/// 起点非 0 时（实测有 4500/122000 这种），前面那段不造伪章节，留给前端当「无章节区」。
+fn chapter_list_value(aweme: &Value, video_duration_ms: i64) -> Value {
+    let Some(items) = aweme.get("chapter_list").and_then(|v| v.as_array()) else {
+        return Value::Null;
+    };
+    let mut chapters: Vec<Value> = Vec::new();
+    for item in items {
+        if !item.is_object() {
+            continue;
+        }
+        let start = count_value(item.get("timestamp"));
+        let title = raw_str(item.get("desc"));
+        if title.is_empty() && start <= 0 {
+            continue;
+        }
+        chapters.push(json!({
+            "title": title,
+            "desc": title,
+            "detail": raw_str(item.get("detail")),
+            "start_time_ms": start,
+            // 下面统一补 end_time_ms
+            "end_time_ms": Value::Null,
+            "timestamp": start,
+            "points": item.get("points").cloned().unwrap_or(Value::Null),
+            "cover_url": raw_str(item.get("url")),
+            "url": raw_str(item.get("url")),
+        }));
+    }
+    if chapters.is_empty() {
+        return Value::Null;
+    }
+    // 按起点排序（上游本就升序，防御式再排一次）后补每章终点。
+    chapters.sort_by_key(|c| c.get("start_time_ms").and_then(|v| v.as_i64()).unwrap_or(0));
+    let total = chapters.len();
+    for index in 0..total {
+        let end = if index + 1 < total {
+            chapters[index + 1]
+                .get("start_time_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        } else if video_duration_ms > 0 {
+            video_duration_ms
+        } else {
+            0
+        };
+        if let Some(obj) = chapters[index].as_object_mut() {
+            obj.insert("end_time_ms".into(), json!(end));
+        }
+    }
+    Value::Array(chapters)
+}
+
+/// 从任意声明对象里挖一句可展示文案（上游不同链路字段名不统一，都试一遍）。
+fn declaration_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.trim().to_string();
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            let text = declaration_text(item);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        return String::new();
+    }
+    let Some(obj) = value.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "content",
+        "text",
+        "desc",
+        "title",
+        "label",
+        "declaration",
+        "declaration_text",
+        "statement",
+        "wording",
+    ] {
+        let text = raw_str(obj.get(key));
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    // 再探一层（`seal_application.info.text` 这类套娃）
+    for (_key, nested) in obj {
+        if nested.is_object() || nested.is_array() {
+            let text = declaration_text(nested);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 作者自主声明：优先 `seal_application`（web 接口实测不下发，留着兜底），
+/// 实际承载字段是 `risk_infos`（`warn=true` 且 `content` 非空）。
+fn declaration_value(aweme: &Value) -> Value {
+    if let Some(seal) = aweme.get("seal_application") {
+        if !seal.is_null() {
+            let text = declaration_text(seal);
+            if !text.is_empty() {
+                return json!({ "text": text, "source": "seal_application" });
+            }
+        }
+    }
+    if let Some(risk) = aweme.get("risk_infos").and_then(|v| v.as_object()) {
+        let text = raw_str(risk.get("content"));
+        if !text.is_empty() {
+            return json!({
+                "text": text,
+                "source": "risk_infos",
+                "type": count_value(risk.get("type")),
+                "icon_url": raw_str(risk.get("icon_url")),
+            });
+        }
+    }
+    Value::Null
+}
+
+/// 评论对象（`/api/get_comments` 的 comments[]）。
+pub fn comment_item(item: &Value) -> Value {
+    let user = item.get("user").cloned().unwrap_or_else(|| json!({}));
+    let sub_comments: Vec<Value> = item
+        .get("reply_comment")
+        .and_then(|v| v.as_array())
+        .map(|list| list.iter().map(comment_item).collect())
+        .unwrap_or_default();
+    let sticker = item.get("sticker").cloned().unwrap_or(Value::Null);
+
+    json!({
+        "cid": item.get("cid").and_then(|v| v.as_str()).unwrap_or_default(),
+        "text": item.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
+        "create_time": count_value(item.get("create_time")),
+        "user": {
+            "uid": user.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
+            "nickname": user.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
+            "avatar_thumb": avatar_url(&user, &["avatar_thumb"]),
+            "sec_uid": user.get("sec_uid").and_then(|v| v.as_str()).unwrap_or_default(),
+        },
+        "digg_count": count_value(item.get("digg_count")),
+        "user_digged": count_value(item.get("user_digged")) == 1,
+        "reply_comment_total": count_value(item.get("reply_comment_total")),
+        "sub_comments": if sub_comments.is_empty() { Value::Null } else { json!(sub_comments) },
+        "reply_id": item.get("reply_id").and_then(|v| v.as_str()).unwrap_or_default(),
+        "reply_to_reply_id": item.get("reply_to_reply_id").and_then(|v| v.as_str()).unwrap_or_default(),
+        "reply_to_user_id": item.get("reply_to_user_id").and_then(|v| v.as_str()).unwrap_or_default(),
+        "reply_to_user_name": item.get("reply_to_username").and_then(|v| v.as_str()).unwrap_or_default(),
+        "status": count_value(item.get("status")),
+        "ip_label": item.get("ip_label").and_then(|v| v.as_str()).unwrap_or_default(),
+        "sticker_url": if sticker.is_null() { String::new() } else { first_url(&sticker) },
+    })
+}
+
+/// 弹幕对象（`/api/get_danmaku` 的 danmaku[]）。
+pub fn danmaku_item(item: &Value) -> Value {
+    json!({
+        "danmaku_id": item.get("danmaku_id").and_then(|v| v.as_str()).unwrap_or_default(),
+        "text": item.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
+        "offset_time": count_value(item.get("offset_time")),
+        "user_id": item.get("user_id").and_then(|v| v.as_str()).unwrap_or_default(),
+        "digg_count": count_value(item.get("digg_count")),
+    })
+}
+
+/// 从对象里安全取字符串。
+pub fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(|v| v.as_str()).unwrap_or_default()
+}
+
+/// 若 value 是 object 就返回它，否则空对象。
+pub fn as_object(value: Option<&Value>) -> Map<String, Value> {
+    value
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_value_handles_suffixes() {
+        assert_eq!(count_value(Some(&json!(1234))), 1234);
+        assert_eq!(count_value(Some(&json!("1.2w"))), 12_000);
+        assert_eq!(count_value(Some(&json!("3.5k"))), 3_500);
+        assert_eq!(count_value(Some(&json!("1,234"))), 1234);
+        assert_eq!(count_value(None), 0);
+    }
+
+    #[test]
+    fn first_url_prefers_url_list() {
+        let value = json!({"url_list": ["https://a", "https://b"]});
+        assert_eq!(first_url(&value), "https://a");
+        let value = json!({"play_addr": {"url_list": ["https://c"]}});
+        assert_eq!(first_url(&value), "https://c");
+    }
+
+    #[test]
+    fn recommended_video_builds_contract() {
+        let aweme = json!({
+            "aweme_id": "123",
+            "desc": "hello",
+            "video": {
+                "play_addr": {"url_list": ["https://v/playwm/x.mp4"]},
+                "cover": {"url_list": ["https://img/cover.jpg"]},
+                "duration": 15000,
+                "width": 720,
+                "height": 1280
+            },
+            "author": {"uid": "9", "nickname": "n", "sec_uid": "s", "avatar_thumb": {"url_list": ["https://img/a.jpg"]}},
+            "statistics": {"digg_count": 10, "comment_count": 2, "share_count": 1}
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert_eq!(video["aweme_id"], "123");
+        assert_eq!(video["media_urls"][0]["type"], "video");
+        // playwm 会被替换成 play，且 watermark=1 → 0
+        assert!(video["media_urls"][0]["url"].as_str().unwrap().contains("/play/"));
+        assert_eq!(video["statistics"]["digg_count"], 10);
+    }
+
+    #[test]
+    fn chapter_list_derives_end_time_from_next_start() {
+        let aweme = json!({
+            "aweme_id": "123",
+            "video": {
+                "play_addr": {"url_list": ["https://v/play/x.mp4"]},
+                "duration": 100000
+            },
+            "chapter_list": [
+                {"desc": "引言", "detail": "", "points": null, "timestamp": 0, "url": "https://img/a.jpg"},
+                {"desc": "结语", "detail": "总结", "points": null, "timestamp": 60000, "url": ""}
+            ]
+        });
+        let video = recommended_video(&aweme).expect("video");
+        let chapters = video["chapter_list"].as_array().expect("chapters");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["title"], "引言");
+        assert_eq!(chapters[0]["start_time_ms"], 0);
+        assert_eq!(chapters[0]["end_time_ms"], 60000);
+        assert_eq!(chapters[1]["title"], "结语");
+        assert_eq!(chapters[1]["detail"], "总结");
+        // 末章收到视频总时长
+        assert_eq!(chapters[1]["end_time_ms"], 100000);
+    }
+
+    #[test]
+    fn chapter_list_null_stays_null() {
+        let aweme = json!({
+            "aweme_id": "123",
+            "video": {"play_addr": {"url_list": ["https://v/play/x.mp4"]}, "duration": 1000},
+            "chapter_list": null
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert!(video["chapter_list"].is_null());
+    }
+
+    #[test]
+    fn declaration_prefers_risk_infos_content() {
+        let aweme = json!({
+            "aweme_id": "123",
+            "video": {"play_addr": {"url_list": ["https://v/play/x.mp4"]}, "duration": 1000},
+            "risk_infos": {
+                "content": "作者声明：内容由 AI 生成",
+                "icon_url": "https://img/decl.png",
+                "type": 44,
+                "warn": true
+            }
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert_eq!(video["author_declaration"]["text"], "作者声明：内容由 AI 生成");
+        assert_eq!(video["author_declaration"]["source"], "risk_infos");
+        assert_eq!(video["author_declaration"]["type"], 44);
+    }
+
+    #[test]
+    fn declaration_absent_stays_null() {
+        let aweme = json!({
+            "aweme_id": "123",
+            "video": {"play_addr": {"url_list": ["https://v/play/x.mp4"]}, "duration": 1000},
+            "risk_infos": {"content": "", "risk_sink": false, "type": 0, "vote": false, "warn": false}
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert!(video["author_declaration"].is_null());
+    }
+}

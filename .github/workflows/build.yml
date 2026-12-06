@@ -1,0 +1,53 @@
+name: build
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: cargo check + test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache WebView2 loader
+        run: echo "skip"
+      - name: cargo check
+        run: cargo check --release
+      - name: cargo test
+        run: cargo test --release
+
+  release:
+    name: release build
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build
+        run: cargo build --release
+      - name: Stage artifact
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/better-douyin-rs.exe dist/ -Force
+          Copy-Item -Recurse web dist/web -Force
+          if (Test-Path config.json) { Copy-Item config.json dist/ -Force }
+          Compress-Archive -Path dist/* -DestinationPath better-douyin-rs-windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: better-douyin-rs-windows-x64
+          path: better-douyin-rs-windows-x64.zip
+          if-no-files-found: error
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: better-douyin-rs-windows-x64.zip

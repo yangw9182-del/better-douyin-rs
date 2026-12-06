@@ -1,0 +1,638 @@
+//! WebView2 桌面外壳：tao 窗口 + wry WebView，替代 Python 版的 pywebview。
+//!
+//! 前端（Python 版构建产物）通过 `window.pywebview.api.{minimize,toggle_maximize,close,open_external_url}`
+//! 调用窗口按钮，这里注入一个同名对象，把调用转发到 Rust 侧的 tao 窗口。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder},
+};
+use wry::{http::Request, WebViewBuilder};
+
+/// 从 WebView 发来的窗口指令。
+#[derive(Debug, Clone)]
+pub enum ShellCommand {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Drag,
+    OpenUrl(String),
+    /// 前端心跳上报：屏上是否还有已解码的媒体画面（**不是**「是否正在播放」）。
+    /// 只有它为 false 且静置几秒后，才会去回收 GPU 进程（见 gpu_reclaim.rs）。
+    /// 暂停但画面仍在时必须为 true —— 否则回收会把画面弄黑并让视频永久 err=3。
+    MediaActive(bool),
+}
+
+/// 注入到页面的桥：模拟 pywebview 的 `window.pywebview.api`。
+const BRIDGE_JS: &str = r#"
+(() => {
+  if (window.pywebview) return;
+  const send = (payload) => {
+    try { window.ipc.postMessage(JSON.stringify(payload)); } catch (e) {}
+  };
+  window.pywebview = {
+    api: {
+      minimize: () => send({ action: 'minimize' }),
+      toggle_maximize: () => send({ action: 'toggle_maximize' }),
+      close: () => send({ action: 'close' }),
+      open_external_url: (url) => send({ action: 'open_url', url: String(url || '') }),
+    },
+  };
+  // pywebview 靠 CSS 类名识别可拖拽区域，wry 需要在拖拽区按下时主动发起系统拖动。
+  document.addEventListener('mousedown', (event) => {
+    const target = event.target;
+    if (!target || !target.closest) return;
+    if (event.button !== 0) return;
+    if (target.closest('.pywebview-drag-region')) {
+      send({ action: 'drag' });
+    }
+  }, true);
+})();
+"#;
+
+/// 媒体播放状态心跳：告诉 Rust 侧「现在有没有视频/音频在播」。
+///
+/// Rust 侧据此判断能否安全回收 GPU 进程（见 gpu_reclaim.rs）：
+/// 播放中绝不动手，只有确认无播放且静置数秒后才会杀 GPU 进程让 Chromium 自愈。
+///
+/// 实现上用一个全局标记 + 500ms 轮询，而不是挂 play/pause 事件：
+///  - 视频节点会被 React 反复创建销毁，事件监听会丢；
+///  - 轮询读 `paused/ended/currentTime` 是可靠的事实来源（哪怕节点被换掉）。
+/// 只有状态翻转时才 postMessage，避免每秒两次的 IPC 噪音。
+///
+/// ⚠ 判据是「屏上还有没有已解码的媒体画面」，不是「是否正在播放」。
+/// 踩过的坑（实测）：视频**暂停但画面还在**时杀掉 GPU 进程，画面会立刻变黑
+/// （截图亮度 64.7 → 17.9，41% 像素改变），并且视频永久进入 `err=3` 解码错误，
+/// 再 play() 也无法恢复。所以只要还有节点持有 `currentSrc` 且 `readyState > 0`，
+/// 就必须当成「有画面」而禁止回收。只有播放器关闭、节点被卸载（`currentSrc` 为空）
+/// 之后才允许回收。
+const MEDIA_WATCH_JS: &str = r#"
+(() => {
+  if (window.__mediaWatch) return;
+  window.__mediaWatch = true;
+  let last = null;
+  // 判据是「屏上是否还有已解码、且占屏面积够大的画面」，而不是「是否在播放」：
+  //   - 只看播放态 → 暂停但画面还在屏上时杀掉 GPU 进程会让画面变黑（曾实测
+  //     lum 64.68→17.95、41% 像素改变），且视频永久 err:3 不可恢复；
+  //   - 只看 readyState>0 → 下载列表里的作品缩略图全是 <video>（72x96，paused
+  //     但 currentSrc 有值、readyState=4），会让回收永远不触发（实测关掉播放器
+  //     后 20 秒 priv 仍是 418MB，GPU 进程纹丝不动）。
+  // 所以：正在播放（video/audio）算活跃；暂停时按渲染面积判定，5% 屏面积以上
+  // 算「画面还在屏上」，缩略图（约 0.7%）不算。
+  const MIN_AREA_RATIO = 0.05;
+  const active = () => {
+    for (const n of document.querySelectorAll('video, audio')) {
+      if (!n.currentSrc || n.readyState <= 0) continue;
+      if (!n.paused && !n.ended) return true;
+      const r = n.getBoundingClientRect();
+      if (r.width * r.height >= MIN_AREA_RATIO * window.innerWidth * window.innerHeight) return true;
+    }
+    return false;
+  };
+  setInterval(() => {
+    const now = active();
+    if (now === last) return;
+    last = now;
+    try { window.ipc.postMessage(JSON.stringify({ action: 'media_active', active: now })); } catch (e) {}
+  }, 500);
+})();
+"#;
+
+fn parse_command(body: &str) -> Option<ShellCommand> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    match value.get("action")?.as_str()? {
+        "minimize" => Some(ShellCommand::Minimize),
+        "toggle_maximize" => Some(ShellCommand::ToggleMaximize),
+        "close" => Some(ShellCommand::Close),
+        "drag" => Some(ShellCommand::Drag),
+        "open_url" => Some(ShellCommand::OpenUrl(
+            value.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        )),
+        "media_active" => Some(ShellCommand::MediaActive(
+            value.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
+        )),
+        _ => None,
+    }
+}
+
+/// 从编译进二进制的 icon.ico 解出 tao 需要的 RGBA 图标。
+///
+/// 任务栏图标由窗口图标决定，所以必须在 WindowBuilder 上挂；只给 exe 加资源
+/// 图标（build.rs 里那份）在无边框窗口下并不生效。
+fn load_window_icon() -> Option<tao::window::Icon> {
+    const ICO: &[u8] = include_bytes!("../icon.ico");
+    let image = image::load_from_memory(ICO).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    tao::window::Icon::from_rgba(image.into_raw(), width, height).ok()
+}
+
+/// 启动桌面窗口，阻塞直到窗口关闭。
+pub fn run(url: String) -> wry::Result<()> {
+    let event_loop = EventLoopBuilder::<ShellCommand>::with_user_event().build();
+    let proxy: EventLoopProxy<ShellCommand> = event_loop.create_proxy();
+
+    let window: Window = WindowBuilder::new()
+        .with_title("抖音")
+        .with_window_icon(load_window_icon())
+        .with_inner_size(LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(LogicalSize::new(960.0, 600.0))
+        .with_decorations(false)
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("create window");
+
+    let data_dir = crate::config::Config::webview_data_dir();
+    let mut web_context = wry::WebContext::new(Some(data_dir));
+
+    let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(BRIDGE_JS)
+        .with_initialization_script(MEDIA_WATCH_JS)
+        .with_new_window_req_handler(|url, _features| {
+            // 站外链接交给系统浏览器，避免在内嵌窗口里打开无关页面。
+            let _ = open_in_browser(&url);
+            wry::NewWindowResponse::Deny
+        })
+        .with_ipc_handler(move |request: Request<String>| {
+            if let Some(cmd) = parse_command(request.body()) {
+                let _ = proxy.send_event(cmd);
+            }
+        });
+
+    // 内存优化：单渲染进程 + 关掉不必要的合成特性（上一轮 Python 版实测同参数省 100~150MB）。
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        // 默认参数说明（全部为实测结论，2026-11 压测数据见下）：
+        //  - 不要用 --single-process！实测它会 CPU 帧率从 27fps 掉到 1.5fps：
+        //    GPU 进程、合成器、渲染器挤在同一个进程里，1080p 解码和合成互相阻塞，
+        //    播放"非常卡"。省下的 200MB 换来完全不能看，不可接受。
+        //  - renderer-process-limit=1：只保留一个渲染进程（7 进程 → 7~8 进程但只有 1 个渲染器）；
+        //  - no-zygote：不再预留 zygote 常驻进程；
+        //  - enable-low-end-device-mode：实测掉内存约 75MB 且帧率不变（27fps），安全的省内存项；
+        //  - 关掉遮挡计算/翻译/前进后退缓存/媒体路由/优化提示等用不到的特性；
+        //  - 限制 JS 堆与磁盘/媒体缓存，避免长时播放把缓存堆到几百 MB。
+        // 实测对比（1080p 播放中 / 空闲，priv=私有提交字节数，这才是真实占用）：
+        //    single-process            1.5fps   680MB / 282MB
+        //    多进程 + low-end          29.3fps  399MB / 169MB   ← 当前默认（priv 口径）
+        //    多进程 无 low-end         25.1fps  818MB / 472MB（ws 口径，旧测量）
+        //    --disable-gpu            2.1fps   797MB / 384MB（禁用硬件解码，反而更慢）
+        // 注意：绝对不要加 --disable-gpu，那是软件解码，画面糊且掉到 2fps。
+        // 注意：ws（working set）会把共享页重复计数，比真实占用高 2~3 倍；
+        //      判断内存请用 priv（私有提交），或杀进程前后 available 差值。
+        // ★ 三档预设（环境变量 BD_PROFILE=quality|balanced|memory，默认 quality）
+        //
+        // 播放态内存的大头是 GPU 进程（解码帧 + 合成纹理，实测 242~359MB，
+        // 随视频内容波动），把它压下去的唯一手段是牺牲显示质量。所以提供三档，
+        // 默认仍是画质优先（用户明确要求"不能比网页端差"），其余两档由用户自选：
+        //
+        //   quality （默认）：不碰任何影响画面的开关，硬件解码 + GPU 合成全开
+        //                    实测 空闲 ~180~196MB / 播放 438~570MB，1080p 30fps 0 掉帧
+        //   balanced        ：只压 GPU 纹理预算到 128MB（可能轻微降采样），
+        //                    栅格化与 canvas 仍走 GPU
+        //   memory          ：压纹理预算到 64MB + 2D 栅格化/canvas 改 CPU
+        //                    （文字发虚、弹幕拖影），换 空闲 ~206MB / 播放 ~375~490MB
+        //
+        // 任何时候 BD_WEBVIEW2_FLAGS 显式给出时，完全以它为准（预设不生效）。
+        let profile = std::env::var("BD_PROFILE")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let profile_flags = match profile.as_str() {
+            "memory" => concat!(
+                " --force-gpu-mem-available-mb=64 --gpu-program-cache-size-kb=256",
+                " --disable-gpu-rasterization --disable-accelerated-2d-canvas"
+            ),
+            "balanced" => " --force-gpu-mem-available-mb=128 --gpu-program-cache-size-kb=512",
+            _ => "",
+        };
+        let low_end = std::env::var("BD_LOW_END").map(|v| v != "0").unwrap_or(true);
+        let extra = std::env::var("BD_WEBVIEW2_FLAGS").unwrap_or_else(|_| {
+            // ★ 画质优先原则（用户明确要求「画质不能降，不能比网页端差」）：
+            //   以下这些"省内存"参数实测确实能把播放态从 510MB 压到 375MB，
+            //   但它们都会降低显示质量，**一律不用**：
+            //     --disable-gpu-rasterization      页面 2D 改 CPU 栅格化，文字/图标发虚
+            //     --disable-accelerated-2d-canvas  弹幕等 canvas 走软件绘制，拖影
+            //     --force-gpu-mem-available-mb=64  强行压缩 GPU 纹理预算，视频可能被降采样
+            //     --enable-low-end-device-mode     低端设备模式，会降低动画与合成质量
+            //     --disable-gpu-compositing        实测直接掉到 3.8fps，完全不可用
+            //     --disable-accelerated-video-decode  软件解码，画面糊
+            //   → 只保留"对画质无影响"的那一类：JS 堆上限、后台网络、崩溃上报、磁盘缓存。
+            //   硬件解码（D3D11VA）与 GPU 合成全部保持默认开启，清晰度最高可到源文件上限。
+            let mut flags = String::from(concat!(
+                "--no-zygote --renderer-process-limit=1 ",
+                // JS 堆压到 64MB 够跑这个前端（不影响画面，只影响内存水位）。
+                "--js-flags=--max-old-space-size=64 --max-semi-space-size=2 ",
+                "--disable-features=CalculateNativeWinOcclusion,TranslateUI,",
+                "BackForwardCache,MediaRouter,OptimizationHints,",
+                // 这几个只是把辅助服务并进主进程，与画面无关。
+                "SpareRendererForSitePerProcess,StorageServiceOutOfProcess,",
+                "AudioServiceOutOfProcess,OptimizationGuideModelDownloading ",
+                // 关掉的无害后台能力：首次运行向导、后台网络、组件更新、崩溃上报。
+                "--no-first-run --disable-background-networking --disable-component-update ",
+                "--disable-breakpad --disable-crash-reporter ",
+                // 着色器磁盘缓存只影响二次启动速度，不影响画面。
+                "--disable-gpu-shader-disk-cache ",
+                "--disk-cache-size=33554432 --media-cache-size=16777216",
+            ));
+            flags.push_str(profile_flags);
+            let _ = low_end; // 旧开关保留，三档预设已取代它
+            flags
+        });
+        // 调试/自动化用：BD_CDP_PORT=9223 时开 CDP 端口。
+        // ★ 这段必须放在 BD_WEBVIEW2_FLAGS 分支之外：显式传 flags 时
+        //   unwrap_or_else 的闭包整个不执行，CDP 端口就会静默失效（曾踩过，
+        //   测试脚本因此不得不手工补 --remote-debugging-port）。
+        // 默认关闭，避免普通用户启动时白白多一个本地监听端口。
+        let mut extra = extra;
+        // ★ 必须无条件加上，且不能放进 BD_WEBVIEW2_FLAGS 的 default 闭包里。
+        //
+        // 踩坑（2026-11 实测）：Chromium 对 GPU 进程连续崩溃有内置上限（3 次）。
+        // 我们的 gpu_reclaim 就是靠「杀 GPU 子进程让它重建」来回收显存高水位的，
+        // 于是第三次回收之后 Chromium 判定「GPU 反复崩溃」，重建时直接带上
+        // `--use-gl=disabled` 并**永久**关闭硬件加速：
+        //   正常：WebGL = ANGLE/Intel HD 630 D3D11，dropped 0/1180，播放 33~54 core%
+        //   退化：WebGL = NO_WEBGL、MSE.hevc = false、dropped 870/9446，
+        //         播放 **166~176 core%**、priv 1058~1145MB（慢 3~5 倍）
+        // 且只有重启整个应用才能恢复。实测 `_probe_glcrash.py` 连杀 3 次必现。
+        // 这个开关就是让「崩溃次数」不再封顶，回收与硬件加速可以共存。
+        if !extra.contains("--disable-gpu-process-crash-limit") {
+            extra.push_str(" --disable-gpu-process-crash-limit");
+        }
+        if let Ok(port) = std::env::var("BD_CDP_PORT") {
+            let port = port.trim();
+            if !port.is_empty() && !extra.contains("--remote-debugging-port") {
+                extra.push_str(&format!(" --remote-debugging-port={port}"));
+            }
+        }
+        // 自己传 additional args 时 wry 不再补默认项，必须显式带上，否则自动播放会被拦。
+        builder = builder.with_additional_browser_args(format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+             --autoplay-policy=no-user-gesture-required {extra}"
+        ));
+    }
+
+    let webview = builder.build(&window)?;
+    #[cfg(target_os = "windows")]
+    allow_notification_permission(&webview, port_of(&url));
+    let window = Arc::new(window);
+    // webview 句柄要留到事件循环里：窗口最小化 / 不可见时用 `set_visible(false)`
+    // 停掉合成与呈现（实测播放态 GPU 的 3d 引擎占 19~22 % 整机，最小化后 CPU 完全不降）。
+    let webview = Arc::new(webview);
+
+    let window_for_event = window.clone();
+    let webview_for_event = webview.clone();
+    let mut shown = false;
+    // 当前 webview 是否因「窗口不可见」被我们主动隐藏了。只有状态真的变化时才调
+    // `set_visible`，否则每 tick 都调一次会让 WebView2 反复重建呈现树。
+    let mut webview_hidden = false;
+    let mut ticks: u64 = 0;
+    // GPU 进程空闲回收器：播放态内存大头是 GPU 进程的分配器高水位，
+    // 停播后 Chromium 不释放（实测 328MB 纹丝不动）。静置几秒后杀掉 GPU 子进程
+    // 让 Chromium 自愈重建，实测省 241MB 且画面逐像素完全一致。
+    // 内部自带监视线程，事件循环只管转发播放状态。
+    let reclaimer = crate::gpu_reclaim::GpuReclaimer::spawn();
+    // 「屏上没有媒体画面」持续多久之后把 WebView2 的内存目标降到 LOW。
+    // 停播瞬间就降档会在用户「暂停一下马上又播」时反复升降，白做功；
+    // 3 秒足够跨过切条与暂停的间隙，又能让真正闲置很快吃到收益。
+    const MEMORY_LOW_AFTER: Duration = Duration::from_secs(3);
+    // 开关：默认**关闭**。
+    //
+    // 实测（2026-11，4 轮交叉 A/B，每组都先杀干净 msedgewebview2 孤儿进程，
+    // 保证从同一冷启动状态出发，读数为「播放 30s → 关播放器 → 静置 120s」的
+    // gpu 进程 priv）：
+    //   OFF-A 163.0   LOW-A 159.0   LOW-B 220.7   OFF-B 176.9
+    // 即 LOW 有时省 4MB、有时反而多 44MB，**差异完全被噪声吞掉**，
+    // 拿不出可复现的收益。既然无法证明它有用，就不该默认打开去改浏览器行为
+    // （低档位会主动丢缓存，理论上还会让「暂停后立刻续播」重新拉流）。
+    // 保留实现，供内存吃紧的用户用 BD_MEMORY_LOW=1 自行开启。
+    let memory_low_enabled = std::env::var("BD_MEMORY_LOW").map(|v| v == "1").unwrap_or(false);
+    let mut media_active_now = true;
+    let mut idle_since: Option<Instant> = None;
+    let mut memory_low = false;
+    event_loop.run(move |event, _, control_flow| {
+        // 用 WaitUntil 而不是 Wait：tao 没有「窗口被遮挡」事件，最小化也只能靠轮询
+        // `is_minimized()` 发现，所以事件循环必须每 500ms 醒一次看一眼。
+        *control_flow = ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(500),
+        );
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(cmd) => match cmd {
+                ShellCommand::Minimize => window_for_event.set_minimized(true),
+                ShellCommand::ToggleMaximize => {
+                    let maximized = window_for_event.is_maximized();
+                    window_for_event.set_maximized(!maximized);
+                }
+                ShellCommand::Close => *control_flow = ControlFlow::Exit,
+                ShellCommand::Drag => {
+                    let _ = window_for_event.drag_window();
+                }
+                ShellCommand::OpenUrl(url) => {
+                    let _ = open_in_browser(&url);
+                }
+                ShellCommand::MediaActive(active) => {
+                    reclaimer.set_active(active);
+                    media_active_now = active;
+                    if active {
+                        // 一有画面就立刻恢复：宁可多一次调用，也不能让降档状态
+                        // 影响到正在播的内容（低档位会主动丢缓存，重播会重新拉流）。
+                        idle_since = None;
+                        if memory_low {
+                            memory_low = false;
+                            set_memory_usage_low(&webview_for_event, false);
+                        }
+                    } else if idle_since.is_none() {
+                        idle_since = Some(Instant::now());
+                    }
+                }
+            },
+            Event::MainEventsCleared => {
+                // 首帧就绪后再显示窗口，避免白屏闪烁。
+                if !shown {
+                    shown = true;
+                    if let Some(monitor) = window_for_event.current_monitor() {
+                        let size = monitor.size();
+                        let win = window_for_event.outer_size();
+                        let pos = PhysicalPosition::new(
+                            ((size.width.saturating_sub(win.width)) / 2) as i32,
+                            ((size.height.saturating_sub(win.height)) / 2) as i32,
+                        );
+                        window_for_event.set_outer_position(pos);
+                    }
+                    window_for_event.set_visible(true);
+                }
+            }
+            // 遮挡轮询必须放在 `NewEvents` 里，不能放 `MainEventsCleared`。
+            //
+            // 踩过的坑：WebView 被 SetIsVisible(false) 隐藏之后，`MainEventsCleared`
+            // 就不再触发（日志证实：最小化后只剩 `occluded=true` 那一行，之后还原
+            // 窗口再没有任何事件），于是还原永远检测不到，页面永久停在
+            // `document.hidden === true`、视频卡死。`NewEvents` 每轮迭代都会来，
+            // 即使进来了没有别的消息也能靠 WaitUntil 超时驱动。
+            Event::NewEvents(_) => {
+                // 窗口还没显示过就先别判断：首帧前 `is_visible()` 天然是 false，
+                // 在这里隐藏 webview 会白白闪一下。
+                if !shown {
+                    return;
+                }
+                // 窗口最小化 / 被隐藏时把 WebView2 的呈现也停掉。
+                //
+                // 最小化后 Chromium 仍会按 60fps 提交合成帧（只是没人看），gpu 进程
+                // 的 3d 引擎照旧烧 CPU —— 实测最小化播放时 CPU 5.2% 整机，和不最小化
+                // 的 4.9% 完全一样，等于白烧。隐藏 webview 可以让合成链路整体停下。
+                let occluded = window_for_event.is_minimized() || !window_for_event.is_visible();
+                if std::env::var("BD_OCCLUSION_LOG").ok().as_deref() == Some("1") {
+                    ticks += 1;
+                    if ticks % 4 == 0 {
+                        eprintln!(
+                            "[shell] tick={ticks} occluded={occluded} minimized={} visible={} hidden={webview_hidden}",
+                            window_for_event.is_minimized(),
+                            window_for_event.is_visible()
+                        );
+                    }
+                }
+                if occluded != webview_hidden {
+                    webview_hidden = occluded;
+                    eprintln!(
+                        "[shell] occlusion changed: occluded={occluded} minimized={} window_visible={}",
+                        window_for_event.is_minimized(),
+                        window_for_event.is_visible()
+                    );
+                    set_webview_visible(&webview_for_event, !occluded);
+                } else if !occluded {
+                    // 可见时每个 tick 都重申一次 `SetIsVisible(true)`。
+                    //
+                    // 踩过的坑：只调一次是不够的。`ShowWindow(SW_RESTORE)` 是异步生效
+                    // 的，我们这边可能在窗口真正还原之前就拿到 `is_minimized() == false`
+                    // 并发起调用，WebView2 会把这次调用丢掉，页面就永久停在
+                    // `document.hidden === true`、视频卡住 —— 实测 4 轮里 3 轮这样。
+                    // 限次数重试（12 次 ≈ 6s）仍然不够稳，干脆可见期间一直重申：
+                    // 这个调用幂等且开销可忽略，是唯一稳定的恢复方式。
+                    set_webview_visible(&webview_for_event, true);
+                }
+
+                // 闲置降档：屏上没有媒体画面满 3 秒，且窗口可见（被最小化时
+                // 合成本来已经停了，再降档没有额外收益，反而可能在还原瞬间
+                // 让首帧重新解码）。恢复由上面的 MediaActive(true) 负责。
+                if !memory_low && !media_active_now && !occluded && memory_low_enabled {
+                    if let Some(since) = idle_since {
+                        if since.elapsed() >= MEMORY_LOW_AFTER {
+                            memory_low = true;
+                            set_memory_usage_low(&webview_for_event, true);
+                            eprintln!(
+                                "[shell] memory target -> LOW (闲置 {}s)",
+                                since.elapsed().as_secs()
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    })
+}
+
+/// 切换 WebView2 的呈现开关。
+///
+/// 不能直接用 `wry::WebView::set_visible`：它在 Windows 上除了
+/// `controller.SetIsVisible` 之外还会对 WebView 子窗口调用 `ShowWindow(SW_HIDE)`，
+/// 而那条 ShowWindow 一旦打断子窗口的显示状态，之后再 `SW_SHOW` 也拉不回来 ——
+/// 实测连做几轮最小化/还原后，页面永久停在 `document.hidden === true`、视频暂停，
+/// 而 `controller.SetIsVisible(true)` 也无法恢复。
+///
+/// 这里只碰 controller 的 IsVisible：Chromium 会因此停止合成与呈现
+/// （最小化后 CPU 从 398 core% 掉到 1.1 core%），还原时也能干净地恢复。
+#[cfg(target_os = "windows")]
+fn set_webview_visible(webview: &wry::WebView, visible: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // 同一个失败只打一次。
+    //
+    // 这个函数在窗口可见期间每个 tick 都调一次（见上面 `NewEvents` 里的说明）。
+    // 一旦 WebView2 已经死掉（实测：GPU 进程被外力杀光后 controller 就永久返回
+    // `0x8007139F 组或资源的状态不是执行请求操作的正确状态`），每 16ms 打一行日志
+    // 会在几秒内刷出上百行，把真正有用的输出挤掉。
+    static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    use wry::WebViewExtWindows;
+    let controller = webview.controller();
+    match unsafe { controller.SetIsVisible(visible) } {
+        Ok(()) => FAIL_LOGGED.store(false, Ordering::Relaxed),
+        Err(err) => {
+            if !FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("[shell] SetIsVisible({visible}) failed: {err}（后续相同错误不再重复打印）");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_visible(_webview: &wry::WebView, _visible: bool) {}
+
+/// 切换 WebView2 的**内存目标档位**（官方 API，`ICoreWebView2_19`）。
+///
+/// 为什么需要它：停播之后 GPU 进程的分配器高水位不会自己退回去 ——
+/// 实测冷启动 gpu 进程 67MB，看过视频之后即使播放器关掉、静置 60s，
+/// 仍然停在 268MB 纹丝不动（前后打过 `Memory.simulatePressureNotification`、
+/// `HeapProfiler.collectGarbage` 都没用，只掉 26MB 且立刻反弹）。
+/// `SetMemoryUsageTargetLevel(LOW)` 是 WebView2 给「应用知道用户暂时不需要它」
+/// 时准备的正规开关，Chromium 会把可回收的缓存（媒体缓冲、解码帧池、
+/// 图片解码缓存、着色器）主动交还系统，而不是等系统内存压力。
+///
+/// **对画质零影响**：只在「没有媒体在播」时降档，一旦前端心跳报告又开始播放，
+/// 立即恢复 NORMAL。所以它压的是闲置水位，不会碰正在显示的画面。
+#[cfg(target_os = "windows")]
+fn set_memory_usage_low(webview: &wry::WebView, low: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    // 同一个错误只打一次（理由同 set_webview_visible：坏掉之后每 tick 都会失败）。
+    static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    unsafe {
+        let core = webview.webview();
+        let result = match core.cast::<ICoreWebView2_19>() {
+            Ok(wv19) => wv19.SetMemoryUsageTargetLevel(level).map_err(|e| e.to_string()),
+            // 老版本 WebView2 运行时没有 _19 接口：静默跳过，不影响任何功能。
+            Err(err) => Err(format!("ICoreWebView2_19 不可用: {err}")),
+        };
+        match result {
+            Ok(()) => FAIL_LOGGED.store(false, Ordering::Relaxed),
+            Err(msg) => {
+                if !FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!("[shell] SetMemoryUsageTargetLevel(low={low}) failed: {msg}（后续相同错误不再重复打印）");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_memory_usage_low(_webview: &wry::WebView, _low: bool) {}
+
+/// WebView2 默认把通知权限请求拒掉：wry 只在启用剪贴板时才装
+/// `PermissionRequested` 处理器，且里面只放行 `CLIPBOARD_READ`。
+/// 结果就是前端「系统通知」开关一调 `Notification.requestPermission()` 直接拿到
+/// `denied`，功能等于废掉。
+///
+/// 两件事都要做，缺一不可：
+/// 1. 处理器 —— 首次请求时放行（只对本站 origin）；
+/// 2. `SetPermissionState` —— 上一版留下的 `denied` 已经写进 profile，
+///    命中持久化记录时处理器根本不会触发，必须启动时把本站通知权限直接置为允许。
+#[cfg(target_os = "windows")]
+fn allow_notification_permission(webview: &wry::WebView, port: u16) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2_13, ICoreWebView2Profile4,
+    };
+    use webview2_com::{PermissionRequestedEventHandler, SetPermissionStateCompletedHandler};
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        let core = webview.webview();
+        let mut token = 0i64;
+        let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            args.PermissionKind(&mut kind)?;
+            if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                let mut raw = windows::core::PWSTR::null();
+                if args.Uri(&mut raw).is_ok() {
+                    let origin = webview2_com::take_pwstr(raw);
+                    if is_local_origin(&origin) {
+                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                    }
+                }
+            }
+            Ok(())
+        }));
+        if let Err(err) = core.add_PermissionRequested(&handler, &mut token) {
+            eprintln!("permission handler register failed: {err}");
+        }
+
+        // 兜底：把已经落盘的 denied 覆盖掉。拿不到 Profile4 的旧 Runtime 就跳过。
+        match core.cast::<ICoreWebView2_13>() {
+            Ok(v13) => match v13.Profile() {
+                Ok(profile) => match profile.cast::<ICoreWebView2Profile4>() {
+                    Ok(p4) => {
+                        let origin = windows::core::HSTRING::from(format!("http://127.0.0.1:{port}"));
+                        let done = SetPermissionStateCompletedHandler::create(Box::new(|hr| {
+                            if hr.is_err() {
+                                eprintln!("set permission state failed: hresult error");
+                            }
+                            Ok(())
+                        }));
+                        if let Err(err) = p4.SetPermissionState(
+                            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                            &origin,
+                            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                            &done,
+                        ) {
+                            eprintln!("set permission state call failed: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("profile4 unavailable: {err}"),
+                },
+                Err(err) => eprintln!("profile unavailable: {err}"),
+            },
+            Err(err) => eprintln!("core13 unavailable: {err}"),
+        }
+    }
+}
+
+/// 只认本应用自己的页面地址，避免把通知权限顺带放给页面里嵌的第三方 iframe。
+#[cfg(target_os = "windows")]
+fn is_local_origin(uri: &str) -> bool {
+    uri.starts_with("http://127.0.0.1") || uri.starts_with("http://localhost")
+}
+
+/// 从 `http://127.0.0.1:39143` 里取端口，用于给权限记录定位 origin。
+#[cfg(target_os = "windows")]
+fn port_of(url: &str) -> u16 {
+    url.rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(39143)
+}
+
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
+}

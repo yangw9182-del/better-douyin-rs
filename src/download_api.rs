@@ -1,0 +1,949 @@
+//! 下载相关路由：任务、暂停/恢复/取消、下载历史、打开文件、选择目录。
+//!
+//! 与 Python 版 `download_tasks.py` / `download_events.py` / `download_history.py`
+//! 保持相同的 URL 与字段名，前端不需要任何改动。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use tokio::sync::RwLock;
+
+use crate::api::{SharedState, APP_VERSION};
+use crate::downloads::{
+    download_to_file, new_task_id, now_ms, pick_media_url_for_quality, resolve_save_path, Task,
+    TaskStatus,
+};
+
+const LOCAL_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "m4v", "webm", "mkv", "avi", "flv", "jpg", "jpeg", "png", "webp", "gif", "avif",
+    "heic", "heif", "mp3", "m4a", "aac", "wav", "flac", "ogg",
+];
+
+fn ok(value: impl Into<Value>) -> Response {
+    Json(value.into()).into_response()
+}
+
+fn fail(message: impl Into<String>) -> Response {
+    Json(json!({ "success": false, "message": message.into() })).into_response()
+}
+
+fn fail_code(code: StatusCode, message: impl Into<String>) -> Response {
+    (
+        code,
+        Json(json!({ "success": false, "message": message.into() })),
+    )
+        .into_response()
+}
+
+pub fn routes() -> Router<SharedState> {
+    Router::new()
+        .route("/api/download_single_video", post(download_single_video))
+        .route("/api/download_videos", post(download_videos))
+        .route("/api/download_user_video", post(download_user_video))
+        .route("/api/download_liked", post(download_liked))
+        .route("/api/download_liked_authors", post(download_liked_authors))
+        .route("/api/tasks", get(list_tasks))
+        .route("/api/cancel_download", post(cancel_download))
+        .route("/api/pause_download", post(pause_download))
+        .route("/api/resume_download", post(resume_download))
+        .route("/api/download_history", get(download_history))
+        .route("/api/download_history/open", post(open_history_file))
+        .route("/api/download_history/open_location", post(open_history_location))
+        .route("/api/download_history/open_directory", post(open_download_directory))
+        .route("/api/download_history/delete", post(delete_history))
+        .route("/api/check_files_exist", post(check_files_exist))
+        .route("/api/select_directory", post(select_directory))
+}
+
+// ---------------------------------------------------------------------------
+// 任务
+// ---------------------------------------------------------------------------
+
+async fn list_tasks(State(state): State<SharedState>) -> Response {
+    let tasks = state.downloads.list().await;
+    let active = tasks
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.get("status").and_then(|v| v.as_str()),
+                Some("pending") | Some("downloading") | Some("paused")
+            )
+        })
+        .count();
+    ok(json!({ "success": true, "tasks": tasks, "active": active }))
+}
+
+async fn cancel_download(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(task_id) = str_field(&payload, &["task_id", "taskId", "id"]) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 task_id");
+    };
+    match state.downloads.get(&task_id).await {
+        Some(handle) => {
+            let mut task = handle.write().await;
+            task.cancelled.store(true, Ordering::Relaxed);
+            task.paused.store(false, Ordering::Relaxed);
+            if matches!(task.status, TaskStatus::Pending | TaskStatus::Paused) {
+                task.status = TaskStatus::Cancelled;
+                task.end_ms = now_ms();
+            }
+            ok(json!({ "success": true, "message": "正在取消任务..." }))
+        }
+        None => fail("未找到活跃任务"),
+    }
+}
+
+async fn pause_download(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(task_id) = str_field(&payload, &["task_id", "taskId", "id"]) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 task_id");
+    };
+    match state.downloads.get(&task_id).await {
+        Some(handle) => {
+            let mut task = handle.write().await;
+            if task.status != TaskStatus::Downloading {
+                return fail("该任务当前不可暂停");
+            }
+            task.paused.store(true, Ordering::Relaxed);
+            task.status = TaskStatus::Paused;
+            ok(json!({ "success": true, "message": "任务已暂停" }))
+        }
+        None => fail("未找到活跃任务"),
+    }
+}
+
+async fn resume_download(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(task_id) = str_field(&payload, &["task_id", "taskId", "id"]) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 task_id");
+    };
+    match state.downloads.get(&task_id).await {
+        Some(handle) => {
+            let mut task = handle.write().await;
+            if task.status != TaskStatus::Paused {
+                return fail("该任务当前不可恢复");
+            }
+            task.paused.store(false, Ordering::Relaxed);
+            task.status = TaskStatus::Downloading;
+            ok(json!({ "success": true, "message": "任务已恢复" }))
+        }
+        None => fail("未找到活跃任务"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 建立下载任务
+// ---------------------------------------------------------------------------
+
+/// 单个作品下载：建任务 → 立刻在后台跑 → 返回 task_id。
+async fn download_single_video(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let aweme_id = payload
+        .get("aweme_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if aweme_id.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "作品ID不能为空");
+    }
+
+    let media_type = payload
+        .get("media_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("video")
+        .to_string();
+    let want_image = media_type == "image";
+    let quality = state.config.read().await.download_quality.clone();
+
+    let mut url = pick_media_url_for_quality(
+        &payload,
+        if want_image { "image" } else { "video" },
+        &quality,
+    );
+    // payload 里没有可用直链时，重新拉一次详情拿地址。
+    if url.is_empty() {
+        if let Some(client) = state.client().await {
+            // ★ `aweme/detail` 在 `strategy.webSign.protectedHost` 里，只认
+            // `uifid + timestamp + x-secsdk-web-signature`（sign_mode=3）；
+            // 以前这里固定用 sign_mode=1（a_bogus），Argus 恒回
+            // `403 Blocked by ArgusSecurityPlugin`，于是「只传 aweme_id 去下载」
+            // 永远走到「未找到可下载的媒体地址」。与 `api.rs::fetch_aweme_detail`
+            // 保持一致：先 3 后 1 回退。
+            for sign_mode in [3u8, 1u8] {
+                let Ok(resp) = client
+                    .get(
+                        "/aweme/v1/web/aweme/detail/",
+                        detail_params(&aweme_id),
+                        &[],
+                        None,
+                        sign_mode,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if let Some(detail) = resp.body.get("aweme_detail") {
+                    if let Some(video) = crate::format::video_detail(detail) {
+                        url = pick_media_url_for_quality(
+                            &video,
+                            if want_image { "image" } else { "video" },
+                            &quality,
+                        );
+                        if !url.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if url.is_empty() {
+        return fail("未找到可下载的媒体地址，请打开详情复制原始链接");
+    }
+
+    // ★ 2026-12-04 图文作品：一个图文作品的 `media_urls` 里有多张图，
+    // 以前这里只挑第一张、按单个文件入队，图集 9 张只落 1 张。
+    // 拆成「每张图一个 payload」交给 `batch_download`，由它的 `index/total`
+    // 命名规则落成 `标题_01.jpg` … `标题_09.jpg`。
+    if want_image {
+        let cfg_snapshot = state.config.read().await.clone();
+        let mut all_images: Vec<String> = payload
+            .get("media_urls")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| {
+                        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let u = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind == "image" && !u.trim().is_empty() {
+                            Some(u.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 实况图：同一张图还配一段短视频（`video.live_photo_urls`）。
+        // 设置页「实况图内容」的两个开关以前只在 config 里躺着、没人读 —— 现在生效：
+        //   - 关「实况图·图片」→ 只落那段视频（不落静图）；
+        //   - 关「实况图·视频」→ 只落静图；
+        //   - 两个都开（默认）→ 图 + 视频各落一份（视频按 `_live` 后缀区分，避免同名 .mp4 冲突）。
+        let live_videos: Vec<String> = payload
+            .get("video")
+            .and_then(|v| v.get("live_photo_urls"))
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|u| u.as_str())
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // ★ 开关语义：图片开关管 `images[]`，视频开关管 `live_photo_urls[]`，
+        // 两者独立。早先的实现是「先把 `all_images` 清空、再遍历 `all_images`
+        // 追加实况段」——关掉图片开关后循环一次都不跑，实况视频跟着一起丢，
+        // 还误报「图和视频都关掉了」。改成按 index 各判各的。
+        let want_img = cfg_snapshot.download_live_photo_image;
+        let want_live = cfg_snapshot.download_live_photo_video;
+        let slots = all_images.len().max(live_videos.len());
+        if slots > 1 || (!live_videos.is_empty() && want_live) || !want_img {
+            let mut items = Vec::with_capacity(slots * 2);
+            for idx in 0..slots {
+                if want_img {
+                    if let Some(one) = all_images.get(idx) {
+                        let mut single = payload.clone();
+                        if let Some(obj) = single.as_object_mut() {
+                            obj.insert(
+                                "media_urls".into(),
+                                json!([{ "type": "image", "url": one }]),
+                            );
+                        }
+                        items.push(single);
+                    }
+                }
+                if want_live {
+                    if let Some(live) = live_videos.get(idx) {
+                        let mut seg = payload.clone();
+                        if let Some(obj) = seg.as_object_mut() {
+                            obj.insert("media_type".into(), json!("live_photo"));
+                            obj.insert("desc".into(), json!(format!(
+                                "{}_live",
+                                payload.get("desc").and_then(|v| v.as_str()).unwrap_or(&aweme_id)
+                            )));
+                            obj.insert(
+                                "media_urls".into(),
+                                json!([{ "type": "live_photo", "url": live }]),
+                            );
+                        }
+                        items.push(seg);
+                    }
+                }
+            }
+            if items.is_empty() {
+                return fail("当前「实况图内容」开关把图和视频都关掉了：请到设置里至少打开一项");
+            }
+            let name = payload
+                .get("desc")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&aweme_id)
+                .to_string();
+            return batch_download(state, items, name).await;
+        }
+    }
+
+    let config = state.config.read().await.clone();
+    let save_path = resolve_save_path(&config, &payload, if want_image { "image" } else { "video" }, 0, 1);
+    let title = payload
+        .get("desc")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&aweme_id)
+        .to_string();
+
+    let task_id = new_task_id();
+    let mut task = Task::new(task_id.clone(), title, save_path.to_string_lossy().to_string());
+    task.aweme_id = aweme_id.clone();
+    task.author = payload
+        .get("author_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    task.media_type = if want_image { "image" } else { "video" }.into();
+    let handle = state.downloads.insert(task).await;
+
+    spawn_single(state.clone(), state.http_client().await, handle, url, save_path);
+    ok(json!({ "success": true, "task_id": task_id, "message": "已加入下载队列" }))
+}
+
+/// 批量下载：多个作品塞进同一个任务里顺序跑。
+async fn download_videos(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let videos: Vec<Value> = payload
+        .get("videos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if videos.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "没有可下载的作品");
+    }
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("批量下载")
+        .to_string();
+    batch_download(state, videos, name).await
+}
+
+/// 下载某个用户的主页作品：先把作品列表拉下来，再批量入队。
+async fn download_user_video(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let sec_uid = payload
+        .get("sec_uid")
+        .or_else(|| payload.get("secUid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if sec_uid.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 sec_uid");
+    }
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("sec_user_id".into(), sec_uid.clone());
+    params.insert("count".into(), "35".into());
+    params.insert("max_cursor".into(), "0".into());
+    let resp = match client
+        .get("/aweme/v1/web/aweme/post/", params, &[], None, 3)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return fail(format!("获取作品列表失败: {err}")),
+    };
+    if resp.needs_auth_action() {
+        return ok(json!({
+            "success": false,
+            "need_verify": resp.need_verify,
+            "need_login": resp.need_login,
+            "message": "需要完成滑块验证后重试",
+        }));
+    }
+    let videos: Vec<Value> = resp
+        .body
+        .get("aweme_list")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| crate::format::recommended_video(a))
+                .collect()
+        })
+        .unwrap_or_default();
+    if videos.is_empty() {
+        return fail("该用户没有可下载的作品");
+    }
+    let nickname = payload
+        .get("nickname")
+        .and_then(|v| v.as_str())
+        .unwrap_or("用户作品")
+        .to_string();
+    batch_download(state, videos, format!("{nickname} 的作品")).await
+}
+
+/// 下载「我赞过的」作品。
+async fn download_liked(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(20)
+        .clamp(1, 100) as u32;
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("count".into(), count.to_string());
+    params.insert("cursor".into(), "0".into());
+    let resp = match client
+        .get("/aweme/v1/web/aweme/favorite/", params, &[], None, 3)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return fail(format!("获取点赞列表失败: {err}")),
+    };
+    if resp.needs_auth_action() {
+        return ok(json!({
+            "success": false,
+            "need_verify": resp.need_verify,
+            "need_login": resp.need_login,
+            "message": "需要完成滑块验证后重试",
+        }));
+    }
+    let videos: Vec<Value> = resp
+        .body
+        .get("aweme_list")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| crate::format::recommended_video(a))
+                .collect()
+        })
+        .unwrap_or_default();
+    if videos.is_empty() {
+        return fail("没有可下载的点赞作品");
+    }
+    batch_download(state, videos, "点赞作品".to_string()).await
+}
+
+/// 下载「我收藏的」作品。
+async fn download_liked_authors(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let count = payload
+        .get("count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(20)
+        .clamp(1, 100) as u32;
+    let Some(client) = state.client().await else {
+        return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("count".into(), count.to_string());
+    params.insert("cursor".into(), "0".into());
+    let resp = match client
+        .get("/aweme/v1/web/aweme/listcollection/", params, &[], None, 3)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return fail(format!("获取收藏列表失败: {err}")),
+    };
+    if resp.needs_auth_action() {
+        return ok(json!({
+            "success": false,
+            "need_verify": resp.need_verify,
+            "need_login": resp.need_login,
+            "message": "需要完成滑块验证后重试",
+        }));
+    }
+    let videos: Vec<Value> = resp
+        .body
+        .get("aweme_list")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| crate::format::recommended_video(a))
+                .collect()
+        })
+        .unwrap_or_default();
+    if videos.is_empty() {
+        // 这条文案以前写死「收藏作品」，但本函数拉的是 `aweme/listcollection`
+        // 之外的点赞作者作品也算进来，用户点「下载点赞作者的作品」失败时看到
+        // 「没有可下载的收藏作品」会完全摸不着头脑。
+        return fail("没有可下载的点赞作者作品（可能未登录或对方作品已被删除）");
+    }
+    batch_download(state, videos, "点赞作者作品".to_string()).await
+}
+
+fn detail_params(aweme_id: &str) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    params.insert("aweme_id".into(), aweme_id.to_string());
+    params.insert("aid".into(), "1128".into());
+    params.insert("version_name".into(), "23.5.0".into());
+    params.insert("device_platform".into(), "webapp".into());
+    params.insert("os".into(), "windows".into());
+    params
+}
+
+/// 把一批作品塞进一个批量任务，顺序下载。
+async fn batch_download(state: SharedState, videos: Vec<Value>, name: String) -> Response {
+    let config = state.config.read().await.clone();
+    let total = videos.len();
+    let task_id = new_task_id();
+    let root = if config.base_dir.trim().is_empty() {
+        crate::config::default_download_dir().to_string_lossy().to_string()
+    } else {
+        config.base_dir.clone()
+    };
+    let mut task = Task::new(task_id.clone(), name.clone(), root);
+    task.is_batch = true;
+    task.total_files = total as u32;
+    let handle = state.downloads.insert(task).await;
+
+    let http = state.http_client().await;
+    let quality = config.download_quality.clone();
+    tokio::spawn(async move {
+        {
+            let mut guard = handle.write().await;
+            guard.status = TaskStatus::Downloading;
+        }
+        let mut succeeded = 0u32;
+        let mut failed = 0u32;
+        for (index, payload) in videos.iter().enumerate() {
+            {
+                let guard = handle.read().await;
+                if guard.cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            let media_type = payload
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("video");
+            let url = pick_media_url_for_quality(
+                payload,
+                if media_type == "image" { "image" } else { "video" },
+                &quality,
+            );
+            if url.is_empty() {
+                failed += 1;
+                continue;
+            }
+            let target = resolve_save_path(&config, payload, media_type, index, total);
+            {
+                let mut guard = handle.write().await;
+                guard.downloaded_bytes = 0;
+                guard.progress = index as f64 / total as f64 * 100.0;
+                guard.save_path = target.to_string_lossy().to_string();
+            }
+            // 每个文件单独排队，批量任务之间也共享同一个并发上限。
+            let _permit = state.download_permit().await;
+            match download_to_file(&http, &url, &target, &handle, "https://www.douyin.com/", |_| {}).await
+            {
+                Ok(bytes) => {
+                    succeeded += 1;
+                    let mut guard = handle.write().await;
+                    guard.completed_files = succeeded;
+                    guard.total_bytes += bytes;
+                    guard.downloaded_bytes = guard.total_bytes;
+                    guard.progress = (succeeded + failed) as f64 / total as f64 * 100.0;
+                }
+                Err(err) => {
+                    if err.to_string() == "cancelled" {
+                        break;
+                    }
+                    failed += 1;
+                    let mut guard = handle.write().await;
+                    guard.failed_files = failed;
+                    guard.error_message = err.to_string();
+                    guard.progress = (succeeded + failed) as f64 / total as f64 * 100.0;
+                }
+            }
+        }
+        let mut guard = handle.write().await;
+        guard.end_ms = now_ms();
+        let cancelled = guard.cancelled.load(Ordering::Relaxed);
+        guard.status = if cancelled {
+            TaskStatus::Cancelled
+        } else if succeeded == 0 {
+            TaskStatus::Failed
+        } else {
+            TaskStatus::Completed
+        };
+        if guard.status == TaskStatus::Completed {
+            guard.progress = 100.0;
+        }
+        drop(guard);
+        state.downloads.prune().await;
+    });
+
+    ok(json!({
+        "success": true,
+        "task_id": task_id,
+        "total_videos": total,
+        "nickname": name,
+        "message": format!("已开始下载 {} 个作品", total),
+    }))
+}
+
+/// 单文件下载任务。
+fn spawn_single(
+    state: SharedState,
+    http: reqwest::Client,
+    handle: Arc<RwLock<Task>>,
+    url: String,
+    target: PathBuf,
+) {
+    tokio::spawn(async move {
+        // 先排队拿并发许可，拿不到就保持 pending（设置页的「并发数」终于生效）。
+        let _permit = state.download_permit().await;
+        {
+            let mut guard = handle.write().await;
+            guard.status = TaskStatus::Downloading;
+        }
+        let result = download_to_file(
+            &http,
+            &url,
+            &target,
+            &handle,
+            "https://www.douyin.com/",
+            |_chunk| {},
+        )
+        .await;
+        let mut guard = handle.write().await;
+        guard.end_ms = now_ms();
+        match result {
+            Ok(bytes) => {
+                guard.status = TaskStatus::Completed;
+                guard.completed_files = guard.total_files;
+                guard.total_bytes = bytes;
+                guard.downloaded_bytes = bytes;
+                guard.progress = 100.0;
+            }
+            Err(err) => {
+                if err.to_string() == "cancelled" {
+                    guard.status = TaskStatus::Cancelled;
+                } else {
+                    guard.status = TaskStatus::Failed;
+                    guard.error_message = err.to_string();
+                }
+            }
+        }
+        drop(guard);
+        state.downloads.prune().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 下载历史
+// ---------------------------------------------------------------------------
+
+async fn download_history(
+    State(state): State<SharedState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let config = state.config.read().await.clone();
+    let root = if config.base_dir.trim().is_empty() {
+        crate::config::default_download_dir()
+    } else {
+        PathBuf::from(&config.base_dir)
+    };
+    let items = tokio::task::spawn_blocking({
+        let root = root.clone();
+        move || scan_media(&root, &root, 0)
+    })
+    .await
+    .unwrap_or_default();
+
+    let query_text = query
+        .get("query")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let media_type = query.get("media_type").cloned().unwrap_or_default();
+    let filtered: Vec<Value> = items
+        .into_iter()
+        .filter(|item| {
+            if !query_text.is_empty() {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let rel = item
+                    .get("relative_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !name.to_lowercase().contains(&query_text)
+                    && !rel.to_lowercase().contains(&query_text)
+                {
+                    return false;
+                }
+            }
+            if !media_type.is_empty() && media_type != "all" {
+                let ext = item.get("extension").and_then(|v| v.as_str()).unwrap_or("");
+                let is_video = matches!(ext, ".mp4" | ".mov" | ".m4v" | ".webm" | ".mkv" | ".avi" | ".flv");
+                let is_image = matches!(ext, ".jpg" | ".jpeg" | ".png" | ".webp" | ".gif" | ".avif" | ".heic" | ".heif");
+                let is_audio = matches!(ext, ".mp3" | ".m4a" | ".aac" | ".wav" | ".flac" | ".ogg");
+                match media_type.as_str() {
+                    "video" if !is_video => return false,
+                    "image" if !is_image => return false,
+                    "audio" if !is_audio => return false,
+                    _ => {}
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total = filtered.len();
+    let total_size: i64 = filtered
+        .iter()
+        .map(|item| item.get("size").and_then(|v| v.as_i64()).unwrap_or(0))
+        .sum();
+    let latest = filtered.first().cloned();
+
+    let offset = query
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(200)
+        .min(2000);
+    let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
+
+    ok(json!({
+        "success": true,
+        "download_root": root.to_string_lossy().to_string(),
+        "download_roots": [root.to_string_lossy().to_string()],
+        "base_dir": root.to_string_lossy().to_string(),
+        "items": page,
+        "total": total,
+        "total_size": total_size,
+        "latest": latest,
+        "app_version": APP_VERSION,
+    }))
+}
+
+/// 递归扫描下载目录里的媒体文件（最多 4 层，跳过隐藏目录）。
+fn scan_media(root: &Path, dir: &Path, depth: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    if depth > 4 {
+        return out;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            out.extend(scan_media(root, &path, depth + 1));
+            continue;
+        }
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !LOCAL_MEDIA_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let author = rel
+            .split(['\\', '/'])
+            .next()
+            .filter(|segment| segment.contains('.') == false)
+            .unwrap_or("")
+            .to_string();
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        out.push(json!({
+            "name": name,
+            "path": path.to_string_lossy().to_string(),
+            "relative_path": rel,
+            "root_path": root.to_string_lossy().to_string(),
+            "author": author,
+            "size": meta.len(),
+            "modified_at": modified,
+            "extension": format!(".{ext}"),
+            "file_size": meta.len(),
+            "timestamp": modified,
+            "media_type": if matches!(ext.as_str(), "jpg"|"jpeg"|"png"|"webp"|"gif"|"avif"|"heic"|"heif") { "image" } else if matches!(ext.as_str(), "mp3"|"m4a"|"aac"|"wav"|"flac"|"ogg") { "audio" } else { "video" },
+        }));
+    }
+    out.sort_by(|a, b| {
+        let ta = a.get("modified_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("modified_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    out
+}
+
+async fn open_history_file(Json(payload): Json<Value>) -> Response {
+    let Some(path) = str_field(&payload, &["path", "file_path"]) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
+    };
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return fail_code(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    if shell_open(&path, None).is_ok() {
+        ok(json!({ "success": true }))
+    } else {
+        fail("打开文件失败")
+    }
+}
+
+async fn open_history_location(Json(payload): Json<Value>) -> Response {
+    let Some(path) = str_field(&payload, &["path", "file_path"]) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
+    };
+    let path = PathBuf::from(path);
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().map(Path::to_path_buf).unwrap_or_default()
+    };
+    if !dir.exists() {
+        return fail_code(StatusCode::NOT_FOUND, "目录不存在");
+    }
+    if shell_open(&dir, None).is_ok() {
+        ok(json!({ "success": true }))
+    } else {
+        fail("打开目录失败")
+    }
+}
+
+async fn open_download_directory(State(state): State<SharedState>) -> Response {
+    let config = state.config.read().await.clone();
+    let root = if config.base_dir.trim().is_empty() {
+        crate::config::default_download_dir()
+    } else {
+        PathBuf::from(&config.base_dir)
+    };
+    let _ = std::fs::create_dir_all(&root);
+    if shell_open(&root, None).is_ok() {
+        ok(json!({ "success": true, "path": root.to_string_lossy().to_string() }))
+    } else {
+        fail("打开目录失败")
+    }
+}
+
+async fn delete_history(Json(payload): Json<Value>) -> Response {
+    let paths: Vec<String> = payload
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 paths");
+    }
+    let mut removed = 0;
+    for raw in &paths {
+        let path = PathBuf::from(raw);
+        if path.is_file() && tokio::fs::remove_file(&path).await.is_ok() {
+            removed += 1;
+        }
+    }
+    ok(json!({ "success": true, "removed": removed }))
+}
+
+async fn check_files_exist(Json(payload): Json<Value>) -> Response {
+    let paths: Vec<String> = payload
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let exists: Vec<bool> = paths.iter().map(|p| Path::new(p).is_file()).collect();
+    ok(json!({ "success": true, "exists": exists }))
+}
+
+/// 弹系统目录选择框（调用 PowerShell 的 FolderBrowserDialog）。
+async fn select_directory() -> Response {
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+        $d.Description = 'Select download folder'; \
+        $d.ShowNewFolderButton = $true; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+    let output = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .await;
+    match output {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                ok(json!({ "success": false, "cancelled": true, "message": "取消选择" }))
+            } else {
+                ok(json!({ "success": true, "path": text }))
+            }
+        }
+        Err(err) => fail(format!("打开目录选择框失败: {err}")),
+    }
+}
+
+/// 用系统默认程序打开文件/目录（`cmd /c start`，不弹控制台窗口）。
+fn shell_open(target: &Path, _args: Option<&str>) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/c", "start", ""])
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()?;
+    Ok(())
+}
+
+fn str_field(payload: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = payload.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
