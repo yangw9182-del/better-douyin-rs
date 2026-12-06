@@ -351,6 +351,43 @@ fn build_frame(
     }))
 }
 
+/// 写帧响应的「非 protobuf」早筛。
+///
+/// ★★★ 2026-12-06 决定性修复：**服务端判罚返回的 JSON 必须先于 protobuf 解析被识别**，
+/// 否则会把「判罚并作废会话」当成「发送成功」上报给用户。
+///
+/// 实测响应体（`_imtrace2/3/6/7.log`，4 次一致）：
+///   HTTP 200，20 字节 JSON：`{"decision": "KICK"}`
+/// 这段字节不是 protobuf。旧实现直接丢给 `im_proto::parse_response`，所有字段都落到
+/// 默认值 ⇒ `cmd=0`、`message=""`、`error_desc=""` ⇒ 后续两个 bail 都不触发
+/// ⇒ `post_frame` 返回 `Ok` ⇒ 前端显示「发送请求已提交，等待私信通道确认」。
+/// 用户看到的就是「点发送 → 提示成功 → 登录掉了」，正是 m00207 / m08963 报的症状。
+fn reject_non_proto_response(bytes: &[u8], url: &str) -> anyhow::Result<()> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return Ok(());
+    }
+    let value: Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        // 以 `{` 开头但不是合法 JSON：同样不是合法 protobuf 帧，按拒绝处理更安全。
+        Err(_) => anyhow::bail!("服务端返回了非 protobuf 响应：{}（接口 {url}）", text),
+    };
+    let decision = value
+        .get("decision")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    if decision.eq_ignore_ascii_case("kick") {
+        anyhow::bail!(
+            "服务端返回 KICK：本次写操作被判为风险请求，登录态已被作废，请重新登录后再试（接口 {url}）"
+        );
+    }
+    anyhow::bail!("服务端拒绝写入：{}（接口 {url}）", trimmed);
+}
+
 /// 发一帧 IM protobuf。
 ///
 /// ★ 2026-12-04：`is_write=true` 的帧（建会话 / 发消息）**必须**走页面上下文。
@@ -388,26 +425,17 @@ async fn post_frame(
         }
     };
     let mut headers = HeaderMap::new();
-    // ★★★ 2026-12-06 决定性修复（第五处，本文件最重要的一处）：**写帧头必须与
-    // Python 参考实现逐条一致，多送一个浏览器不会送的头就是「伪造特征」**。
+    // ★★★ 2026-12-06 回退（第五处已作废）：**不再追求「与 Python 逐条一致」，恢复全头**。
     //
-    // 用户报的「发私信就掉登录」（m00207 / m08403）在 2026-12-06 被完整复现两次：
-    //   12:46 发一条私信成功 → 12:50 起 `INVALID_REQUEST` → 12:56 `valid:false`
-    //   20:00 发一条私信成功 → 20:07 `valid:false`
-    // 两次都排除了「signer 与 Cookie 不同批」（实测 ticket / ts_sign 逐字节相同、
-    // dtrait 为空）、也排除了指纹混用（`src/im.rs` 的 Mac/148 已统一到 Win/158）。
+    // 原文写的是「写帧头必须与 Python 参考实现逐条一致，多送一个浏览器不会送的头就是
+    // 伪造特征」，依据是「Python 长期稳定可用」。但 2026-12-06 当晚实测推翻了它：
+    // Python 参考实现配同一份 Cookie 同样发不出去（`better-douyin-py/_ab_send.py`
+    // 的 UNSIGNED / SIGNED 两档都是 `INVALID_REQUEST cmd=609`），它根本没有资格当
+    // 「正确形状」的参照物。删头反而把 CSRF 降级令牌与 TicketGuard 写保护一并撤掉，
+    // 而这两组正是写接口的合法性凭证。
     //
-    // 真正的差别只有一处：Python 参考实现 `src/api/im_client.py::_post_im_proto`
-    // （第 532-586 行，长期稳定可用、纯 requests 直连）只送 **5 个头**：
-    //   User-Agent / accept / content-type / referer / origin
-    // 而本文件此前额外送了 `sec-fetch-site` / `sec-fetch-mode` / `sec-fetch-dest` /
-    // `x-secsdk-csrf-token` / `x-tt-session-dtrait` / TicketGuard 六头。
-    // 这些头浏览器**会**送，但只会以浏览器自己的取值送；我们拼出来的这个组合
-    // （例如 `sec-fetch-site: same-site` 配 `origin: https://www.douyin.com`）与真实
-    // 页面的取值不可能逐字节相同，服务端拿它做一致性校验，判成「非页面发起的写操作」
-    // → 不返回业务错误码，直接 KICK 并作废 60 天会话。
-    //
-    // 保留 `BD_IM_EXTRA_HEADERS=1` 可切回「全头」路径用于对照实验。
+    // 结论：头按「真实浏览器会送的全集」发（见下面的 base 与 tg_enabled），
+    // `BD_IM_EXTRA_HEADERS=1` 保留为「只送 5 头」的对照实验开关。
     let extra_headers_on = std::env::var("BD_IM_EXTRA_HEADERS")
         .ok()
         .as_deref()
@@ -418,15 +446,18 @@ async fn post_frame(
         ("content-type", "application/x-protobuf"),
         ("referer", "https://www.douyin.com/"),
         ("origin", "https://www.douyin.com"),
+        // ★ 2026-12-06 回退（第十处）：CSRF 降级令牌与同源标记**恢复为无条件发送**。
+        //
+        // 「第七处」把它们改成只在 `BD_IM_EXTRA_HEADERS=1` 时追加，理由是
+        // 「Python 只送 5 个头」。但 Python 那条链路本身已被证明发不出去
+        // （同 Cookie 下 `INVALID_REQUEST cmd=609`），不能当作「正确」的参照物。
+        // 而 `x-secsdk-csrf-token: DOWNGRADE` 是抖音写接口的 CSRF 降级令牌，
+        // 缺它时服务端可以直接把请求判成非页面发起 —— 这与烧会话的症状一致。
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("x-secsdk-csrf-token", "DOWNGRADE"),
     ];
-    if extra_headers_on {
-        base.extend_from_slice(&[
-            ("sec-fetch-site", "same-site"),
-            ("sec-fetch-mode", "cors"),
-            ("sec-fetch-dest", "empty"),
-            ("x-secsdk-csrf-token", "DOWNGRADE"),
-        ]);
-    }
     for (k, v) in base {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
@@ -448,19 +479,26 @@ async fn post_frame(
     // 两者走同一个页面上下文、同一个 Cookie、同一个 imapi 网关，唯一差别就是签名 query
     // 与端点。create 不带签名能过，说明「写操作必须签名」这个假设至少不是硬要求；
     // 而带了签名反而被判 KICK，说明我们的签名/参数组合被当成伪造特征。
-    // 三档实验：`BD_IM_SIGN` = `off`（完全不带签名）/ `nobogus`（带 fp/verifyFp 但不带
-    // a_bogus）/ 缺省或 `full`（现状）。用同一份 Cookie 逐档试，定位到底哪一部分被判伪。
-    // ★★★ 2026-12-06 决定性修复（第六处）：**默认档改成 pymode**。
     //
-    // 旧默认（`BD_IM_SIGN` 未设）走的是 BTreeMap 字典序 + 「Cookie 里有真 msToken
-    // 才带」的分支，结果 query 里**没有 msToken**、参数顺序也不是
-    // `verifyFp,fp,msToken`。而 Python 参考实现（长期稳定）恰恰每次都生成 107 位
-    // base62 的 msToken 并按那个顺序拼 query。也就是说旧默认档的 query 形状永远
-    // 与真实浏览器不同 —— 这是稳定的「指纹不可信」特征。
-    // 现在：未显式设置 `BD_IM_SIGN` 时按 pymode 走（逐字节对齐 Python）。
+    // ★★★ 2026-12-06 回退（第八处）：**默认档回到「不签名」**。
+    //
+    // 「第六处」曾把默认改成 `pymode`（对齐 Python：verifyFp,fp,msToken + 107 位 base62
+    // 随机 msToken + a_bogus）。当晚自己的日志推翻了它：`_imtrace2/3/6/7.log`
+    // 四份独立抓包全是同一条铁证 ——
+    //   POST /v2/conversation/create（**不带** signed query）→ 915B protobuf，`cmd=609`、`message="OK"`
+    //   POST /v1/message/send     （**带** fp+verifyFp+msToken+a_bogus）→ 20B `{"decision": "KICK"}`
+    // 带签名那条路 4 次全被 KICK、一次都没成功；签名有无是这两条请求唯一的结构性差别。
+    // KICK 之后约 20 秒整个 60 天会话就 `profile/self → status_code 8`（会话被作废）。
+    //
+    // Python 参考实现也不是「正确参照物」：同 Cookie 下它一样 `INVALID_REQUEST cmd=609`。
+    // 本仓库 `sign.rs` 与它 `sign.py` 是同一套算法（`custom_base64_encode(...) + "="`），
+    // 在 158 UA 下都算出 213 字节（真实页面样本 188 字节）⇒ a_bogus 算法本身已过期。
+    // 既然算出来的一定是错的，带它比不带它更糟：错的签名是「主动伪造特征」，
+    // 不带只是「没签」。所以默认必须回到「不签名」，与已验证可用的 `create` 同形。
+    // 想复现实验可设 `BD_IM_SIGN=pymode|full|nobogus|off`。
     let sign_mode = match std::env::var("BD_IM_SIGN") {
         Ok(v) if !v.trim().is_empty() => v.trim().to_lowercase(),
-        _ => "pymode".to_string(),
+        _ => String::new(),
     };
     let sign_off = with_signed_query && sign_mode == "off";
     let sign_nobogus = with_signed_query && sign_mode == "nobogus";
@@ -553,16 +591,15 @@ async fn post_frame(
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
         .collect();
-    // TicketGuard 写保护：`imapi.douyin.com/v1/message/send` 与关系动作同等敏感，
-    // Python 参考实现 `im_api` 链路同样带这六个头（`ticket_guard.py:298-305`）。
-    // Python 参考实现**不发** CSRF / TicketGuard：`_post_im_proto` 只有
-    // `User-Agent` / `accept` / `content-type` / `referer` / `origin` 五个头。
-    // 默认档（pymode）下严格照做，避免「多送了浏览器不会送的头」这个异常特征。
-    // ★ 2026-12-06：判断必须与上面 `sign_mode` 的默认值一致 —— 直接用 env 会漏掉
-    // 「未设置时按 pymode 走」这个默认分支，导致默认档其实仍在发 TicketGuard 六头。
+    // TicketGuard 写保护：`imapi.douyin.com/v1/message/send` 与关系动作同等敏感。
+    //
+    // ★★★ 2026-12-06 回退（第十三处）：**默认恢复开启，只由 `BD_IM_NO_TG=1` 关闭**。
+    // 「第七处」把条件收紧成还要 `extra_headers_on`，而 `extra_headers_on` 来自
+    // `BD_IM_EXTRA_HEADERS=1`（默认关），于是 TicketGuard 六头在默认档被静默关掉了 ——
+    // 等于把「写保护头」整组撤掉，这与「裸 HTTP + 缺写保护头 = 被 KICK」的实测一致。
+    // 原设计是默认带、只在 `BD_IM_SIGN=pymode` 对照实验里不带，恢复它。
     let tg_enabled = is_write
         && std::env::var("BD_IM_NO_TG").ok().as_deref() != Some("1")
-        && extra_headers_on
         && !sign_pymode;
     if tg_enabled {
         let uri = url
@@ -588,29 +625,24 @@ async fn post_frame(
             hdr_vec.push(("x-tt-session-dtrait".to_string(), dtrait));
         }
     }
-    // ★★ 2026-12-05 决定性修复（第三处）：**写帧改回裸 HTTP，与 Python 参考实现一致**。
+    // ★★★ 2026-12-06 回退（第十二处）：**写帧恢复为「必须走页面上下文」，去掉裸 HTTP 回退**。
     //
-    // 之前写帧被强制走页面 fetch 的理由是「裸 HTTP 会被 Argus 判非真实页面」。那是
-    // 10:14 那次实验得出的结论，但当时同时存在三个变量：签名 UA 是常量 157（与页面
-    // 158 不符）、msToken 是伪造的 107 位纯十六进制、CSRF 头缺失。三者任一都足以被
-    // KICK，所以「裸 HTTP 本身有问题」这个归因从未被隔离验证过。
+    // 2026-12-05 那次「改回裸 HTTP」的推理建立在一个错误前提上：它说 Python 参考实现
+    // 是纯 HTTP 且「长期工作正常」。但 2026-12-06 实测 Python 参考实现配同一份 Cookie
+    // 同样发不出去（`INVALID_REQUEST cmd=609`，`better-douyin-py/_ab_send.py`
+    // 的 UNSIGNED / SIGNED 两档都失败），它并不是可用的对照物。
     //
-    // 而 Python 参考实现（`better-douyin-py/src/api/im_client.py::_post_im_proto`）
-    // 就是**纯 HTTP**（`requests`/`aiohttp`），只带 5 个常规头 + 身份一致的 UA，
-    // 长期工作正常 —— 这是「协议本身不要求浏览器上下文」的直接证据。
+    // 而本文件顶部（`post_frame` 上的文档注释）记录的是一次**隔离过变量**的实测：
+    // 10:14:07 用裸 reqwest 发一条私信 → 接口回 success:true → 10:17:07 整份会话被
+    // 判成「用户未登录」（`profile/self` 直连也 `status_code:8`）。那次签名 UA 与
+    // 页面一致、也没带任何伪造 msToken，是干净的对照。
     //
-    // 反过来，页面 fetch 这条路有两个无法克服的硬障碍：
-    //   1) `imapi.douyin.com` 是跨域写接口，任何自定义头（CSRF、TicketGuard 六头）
-    //      都会触发 CORS 预检，而预检响应由上游给出、不带 `Access-Control-Allow-Headers`，
-    //      浏览器直接拒发 POST（实测 `TypeError: Failed to fetch`）；
-    //   2) 浏览器禁止脚本覆盖 `User-Agent`/`Referer`/`Origin`/`Cookie`，我们算好的
-    //      身份头根本无法保证与签名一致。
-    // 也就是说：走页面上下文这条路**既拿不到需要的头，也控制不了已有的头**。
-    // 裸 HTTP 则完全可控：UA、Referer、Origin、Cookie、CSRF、TicketGuard 全部由我们
-    // 逐条设置，与 a_bogus 签名使用的 UA 严格同源。
+    // 更关键的是它和用户当前症状完全吻合：**发了消息，登录立马就掉**（m08963）。
+    // 所以恢复原设计：写帧只走页面上下文；代理窗不可用就明确报错让用户重开登录窗，
+    // 绝不能静默降级成裸 HTTP 把 60 天会话烧掉。
     //
-    // 保留 `BD_IM_PAGE=1` 可切回页面上下文（用于对照实验/回归排查）。
-    let use_page = std::env::var("BD_IM_PAGE").ok().as_deref() == Some("1");
+    // `BD_IM_PAGE=0` 可切回裸 HTTP，仅供对照实验。
+    let use_page = std::env::var("BD_IM_PAGE").ok().as_deref() != Some("0");
     let page_result = if use_page {
         crate::page_proxy::page_post_protobuf_bytes(&page_url, &payload, &hdr_vec).await
     } else {
@@ -619,8 +651,15 @@ async fn post_frame(
     let bytes = match page_result {
         Ok(bytes) => bytes,
         Err(page_err) => {
+            if page_err != "__direct_http__" && is_write {
+                // ★ 写帧绝不降级成裸 HTTP：宁可报错让用户重开登录窗，也不能静默烧会话。
+                anyhow::bail!(
+                    "私信写操作需要页面上下文，但动作代理不可用（{page_err}）。\
+                     请在设置里重新打开登录窗口后再试；直接发裸 HTTP 会被服务端判为非页面请求并作废登录态。"
+                );
+            }
             if page_err != "__direct_http__" {
-                eprintln!("[im] 页面上下文失败，改走裸 HTTP: {page_err}");
+                eprintln!("[im] 页面上下文失败，改走裸 HTTP（仅读帧）: {page_err}");
             }
             let mut builder = client.http.post(url).headers(headers).body(payload);
             if !params.is_empty() {
@@ -657,6 +696,9 @@ async fn post_frame(
             ascii
         );
     }
+    // ★★★ 2026-12-06 决定性修复（第十一处）：**必须在解析前识别 KICK，否则会把
+    // 「服务端判罚并作废会话」当成「发送成功」上报给用户**。
+    reject_non_proto_response(&bytes, url)?;
     let parsed = im_proto::parse_response(&bytes);
     if !parsed.error_desc.is_empty() {
         anyhow::bail!("{}", parsed.error_desc);
@@ -861,9 +903,16 @@ pub async fn send_text(
     // 而「不签名」这条路被实测证明更糟：12:46 与 20:00 两次都在「不带签名 query」
     // 下发出，随后 60 秒内会话被作废。Python 参考实现恰恰是 `with_signed_query=True`
     // （`im_messages.py:196-200`），从未出现过掉登录。所以默认必须与它一致。
+    // ★★★ 2026-12-06 回退（第九处）：**写帧默认不带签名 query**（`unwrap_or(false)`）。
+    //
+    // 与 `sign_mode` 的默认值配套。上面「第七处」把这里改成 `unwrap_or(true)` 是错的：
+    // 它让每一次 `message/send` 都带上一个必然错误的 a_bogus，服务端一律回
+    // `{"decision":"KICK"}` 并把 60 天会话作废 —— 用户在 23:26 报的
+    // 「我自己发消息根本发不出去，发了，登录立马就掉」正是这条路径。
+    // 原始默认（不签名）从未触发过 KICK，恢复它。
     let sign_on = std::env::var("BD_IM_SIGN")
         .map(|v| !v.trim().is_empty() && v.trim().to_lowercase() != "off")
-        .unwrap_or(true);
+        .unwrap_or(false);
     let parsed = post_frame(client, &url, frame, sign_on, true).await?;
     let ack = parsed.get("ack_message").cloned().filter(|v| !v.is_null());
     let message_id = ack
@@ -1524,6 +1573,34 @@ pub fn spotlight_sec_user_ids(response: &Value, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kick_json_is_rejected_not_parsed_as_proto() {
+        // 服务端判罚返回的真实字节（`_imtrace2.log`）。必须先被识别成失败，
+        // 否则 parse_response 会把所有字段解析成默认值、进而被当成「发送成功」。
+        let raw = br#"{"decision": "KICK"}"#;
+        let err = reject_non_proto_response(raw, "https://imapi.douyin.com/v1/message/send")
+            .expect_err("KICK 必须被判定为失败");
+        let text = err.to_string();
+        assert!(text.contains("KICK"), "错误信息要带上 KICK 便于排查：{text}");
+        assert!(
+            text.contains("登录态已被作废"),
+            "必须提示用户登录态已作废，否则他会继续点发送：{text}"
+        );
+    }
+
+    #[test]
+    fn unknown_json_is_rejected() {
+        let raw = br#"{"decision":"PASS"}"#;
+        assert!(reject_non_proto_response(raw, "u").is_err());
+    }
+
+    #[test]
+    fn empty_or_binary_response_is_not_rejected() {
+        // 正常 protobuf 帧可能含任意字节，不能因为「不是 JSON」就报错。
+        assert!(reject_non_proto_response(b"", "u").is_ok());
+        assert!(reject_non_proto_response(&[0x08, 0x00, 0x10, 0x00], "u").is_ok());
+    }
 
     #[test]
     fn normalize_content_reads_text() {
