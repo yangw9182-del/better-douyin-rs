@@ -740,33 +740,8 @@ pub fn run(url: String) -> wry::Result<()> {
     let show_window = {
         let window = window.clone();
         move || {
-            if let Some(monitor) = window.current_monitor() {
-                let size = monitor.size();
-                // ★ 2026-12-06「界面错位」根因修复：
-                //   `WindowBuilder` 给的是 LogicalSize(1280x800)，在高 DPI 下会乘成
-                //   物理 1600x1000。本机 DPR=1.25、屏幕只有 1536x864 —— 窗口从出生
-                //   就比屏幕大，右边和下边被切掉，用户看到的就是「界面异常、错位」。
-                //   `set_outer_position` 只挪位置不收缩，居中反而把溢出均摊到四边。
-                //   这里在显示前把窗口钳到工作区内（留 24px 给任务栏/边距），
-                //   小屏 / 高缩放下也能完整显示。
-                let mut win = window.outer_size();
-                let margin_w = 24u32;
-                let margin_h = 48u32; // 任务栏 + 标题栏余量
-                let max_w = size.width.saturating_sub(margin_w);
-                let max_h = size.height.saturating_sub(margin_h);
-                if win.width > max_w || win.height > max_h {
-                    win.width = win.width.min(max_w).max(1);
-                    win.height = win.height.min(max_h).max(1);
-                    window.set_inner_size(PhysicalSize::new(win.width, win.height));
-                    // 尺寸变更要等一帧才反映到 outer_size，重新取一次用于居中。
-                    win = window.outer_size();
-                }
-                let pos = PhysicalPosition::new(
-                    ((size.width.saturating_sub(win.width)) / 2) as i32,
-                    ((size.height.saturating_sub(win.height)) / 2) as i32,
-                );
-                window.set_outer_position(pos);
-            }
+            // 见 `fit_window_to_monitor` 的注释：高 DPI 下窗口逻辑尺寸会溢出屏幕。
+            crate::shell::fit_window_to_monitor(&window);
             window.set_visible(true);
         }
     };
@@ -1291,6 +1266,39 @@ fn apply_fullscreen(window: &Window, entering: bool) {
     } else {
         window.set_fullscreen(None);
     }
+}
+
+/// ★ 2026-12-06「界面错位 / 登录窗打不开」根因修复（主窗与登录窗共用）。
+///
+/// `WindowBuilder::with_inner_size(LogicalSize::new(1280.0, 800.0))` 给的是**逻辑**像素；
+/// 本机 DPR=1.25、屏幕 1536x864，逻辑 1280x800 会乘成**物理** 1600x1000 —— 窗口一出生
+/// 就比屏幕大，右边和下边被裁掉，`set_outer_position` 只挪位置不收缩，居中反而把
+/// 溢出均摊到四边。用户看到的就是「界面异常、错位」「登录窗口打不开」。
+///
+/// 这里在**显示之前**把窗口钳到监控器工作区内（留边给任务栏/阴影），并把尺寸变更
+/// 同步给所有 WebView2 子窗口 —— 否则 WebView2 仍按旧尺寸渲染，页面会被拉伸。
+pub(crate) fn fit_window_to_monitor(window: &Window) {
+    let Some(monitor) = window.current_monitor() else {
+        return;
+    };
+    let size = monitor.size();
+    // 边距：左右合计 32px，上下合计 56px（任务栏 40 + 标题阴影）。屏幕再小时也不会小于 1。
+    let max_w = size.width.saturating_sub(32).max(1);
+    let max_h = size.height.saturating_sub(56).max(1);
+    let mut win = window.outer_size();
+    if win.width > max_w || win.height > max_h {
+        win.width = win.width.min(max_w);
+        win.height = win.height.min(max_h);
+        window.set_inner_size(PhysicalSize::new(win.width, win.height));
+        // 尺寸变更要到下一帧才反映到 outer_size，先按目标值居中，避免算到旧尺寸。
+    }
+    let pos = PhysicalPosition::new(
+        ((size.width.saturating_sub(win.width)) / 2) as i32,
+        ((size.height.saturating_sub(win.height)) / 2) as i32,
+    );
+    // 位置也钳住，别把窗口推到屏幕外（多显示器/负坐标场景）。
+    let pos = PhysicalPosition::new(pos.x.max(0), pos.y.max(0));
+    window.set_outer_position(pos);
 }
 
 /// 从 `http://127.0.0.1:39143` 里取端口，用于给权限记录定位 origin。

@@ -468,6 +468,12 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
     let window = window_builder
         .build(&event_loop)
         .expect("create login window");
+    // ★ 2026-12-06：与主窗同一根因 —— LogicalSize(1280x820) 在 DPR 1.25 下是物理
+    //   1600x1025，超过本机屏幕 1536x864，窗口右侧/底部（含扫码区）被裁到屏幕外，
+    //   用户表现为「登录窗口打不开」。代理窗是隐藏窗，不需要也不该被挪动。
+    if !is_action_proxy {
+        crate::shell::fit_window_to_monitor(&window);
+    }
 
     // ★ 2026-11-20：BD_LOGIN_NO_SEED=1 时不再把 config 里旧的（可能已死的）Cookie
     // 种进窗口 —— 拿死会话 seed 会让窗口页面显示「已登录」，用户以为不用扫码，
@@ -830,6 +836,9 @@ pub fn run_verify_window(port: u16, target_url: String, timeout_secs: u64) -> wr
         .with_min_inner_size(LogicalSize::new(640.0, 520.0))
         .build(&event_loop)
         .expect("create verify window");
+    // ★ 2026-12-06：同 `fit_window_to_monitor` 注释 —— 高 DPI 下 1100x780 逻辑像素
+    //   会变成 1375x975 物理像素，超过 1536x864 屏幕高度，验证滑块会被裁到屏幕外。
+    crate::shell::fit_window_to_monitor(&window);
 
     let existing_cookie = crate::config::Config::load().cookie;
     // 验证窗口必须带上**当前登录态**（哪怕已失效），否则抖音不会弹滑块，用户无从验证。
