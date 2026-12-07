@@ -118,10 +118,24 @@ impl Config {
             Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_default(),
             Err(_) => Config::default(),
         };
-        if cfg.sanitize_auth_tickets() {
+        if Self::purge_auth_tickets_enabled() && cfg.sanitize_auth_tickets() {
             let _ = cfg.save();
         }
         cfg
+    }
+
+    /// 是否允许启动时清票：`BD_PURGE_AUTH_TICKETS=1` 才开。
+    ///
+    /// ★ 2026-12-07：默认关闭。`sanitize_auth_tickets` 会**永久删除** config 里的
+    /// `bd_ticket_guard_*` / `bd-web-sign-*`。这些票是登录窗口当场采到的、与
+    /// `sessionid` **同批**的凭证；删掉之后如果登录窗没有立刻重新采到（用户已登录、
+    /// 不会再打开登录窗），这份 Cookie 就永远缺票，服务端对每个请求都回
+    /// `status_code=8 用户未登录` —— 用户看到的就是「登录了连点赞都点不了」。
+    ///
+    /// 「旧票不能跨批」这条约束的正确落点是 `merge_device_cookies`（唯一把上一批
+    /// 配置往新会话里灌的入口），不该在每次启动时对用户数据做破坏性清理。
+    fn purge_auth_tickets_enabled() -> bool {
+        matches!(std::env::var("BD_PURGE_AUTH_TICKETS").ok().as_deref(), Some("1"))
     }
 
     /// 启动自愈（2026-12-06）：把混在 Cookie 里的**旧批认证票**清掉。

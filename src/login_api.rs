@@ -63,13 +63,16 @@ const AUTH_TICKET_COOKIE_PREFIXES: [&str; 4] = [
 /// 它和 `bd_ticket_guard_server_data` 一样是「这一批会话的产物」，旧值绝不能被续传给新会话。
 /// 之前前缀表没有覆盖它，于是这条旧票在重登时被原样带进新会话 —— 服务端拿到
 /// 「新 sessionid + 旧 web 签名票」组合，判重放并作废会话。
+/// ★ 2026-12-07 修正：`d_ticket` **不是**批次票，它是登录凭证本身（与 `sessionid`
+/// 同批签发、同批失效）。把它列进批次票名单是我在 12-06 引入的回归 —— 结果
+/// `serialize_cookie_header` 把它从每一个发出去的请求里剔掉，读接口一律被判
+/// 「用户未登录」，用户登录后连点赞都点不了。批次票只认 ticket-guard / web-sign 两族。
 pub fn is_auth_ticket_cookie(name: &str) -> bool {
     let name = name.trim();
     AUTH_TICKET_COOKIE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
         || name == "bd_ticket_guide_tool"
-        || name == "d_ticket"
 }
 
 /// 当前登录子进程（用于 cancel）。
@@ -173,17 +176,23 @@ fn serialize_cookie_header_unfiltered(entries: &[CookieEntry]) -> String {
 }
 
 /// 拼 Cookie 头：只保留对 www.douyin.com 生效的项，并剔除两个自定义 Cookie。
+///
+/// ★ 2026-12-07 修正：这里**不再**剔除认证票。原注释说「宁可少一项，不可带旧票」，
+/// 但本函数拼的是**登录窗口当场采到的** `entries`（`status_sync` 的入参），
+/// 它们与 `sessionid` 同批、同源、同时采，不存在「旧票」问题；反过来剔掉它们，
+/// TicketGuard / web-sign 这些票永远发不出去，服务端只看到 sessionid，
+/// 于是每个请求都被判「用户未登录」（实测：登录成功后 `profile/self` 仍 sc=8，
+/// 点赞回 `status_code=8 用户未登录`）。
+///
+/// 「旧票不能跨批」这条铁律由 `merge_device_cookies` 负责 —— 那里才是
+/// 「上一批 config 的票要往新会话里灌」的唯一入口，过滤必须放在那里。
 fn serialize_cookie_header(entries: &[CookieEntry]) -> String {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for entry in entries {
         if entry.name == SIGNER_COOKIE || entry.name == PROFILE_COOKIE {
             continue;
         }
-        // ★ 2026-12-06：认证票必须来自本批登录窗口。旧票（上一批会话签发）混进新
-        // 会话会被服务端判成重放，直接作废 60 天会话。宁可少一项，不可带旧票。
-        if is_auth_ticket_cookie(&entry.name) {
-            continue;
-        }
+        // 认证票要发：它们是由本批登录窗口当场采到的（见函数头注释）。
         let domain = entry.domain.trim_start_matches('.').to_lowercase();
         let applies = domain.is_empty()
             || domain == "www.douyin.com"
@@ -838,9 +847,13 @@ mod tests {
         assert!(!merged.contains("STALE_TICKET"), "旧认证票不得续传：{merged}");
     }
 
-    /// 已经在本批 Cookie 里的认证票也要丢（它可能来自旧配置）。
+    /// ★ 2026-12-07：本批采到的认证票**必须原样发出去**。
+    ///
+    /// 这里曾经断言「认证票必须丢弃」，那个断言本身就是缺陷：`serialize_cookie_header`
+    /// 的入参是登录窗口当场采到的条目，票与 `sessionid` 同批，丢了就变成
+    /// 「有 sessionid 无票」——服务端对每个请求回 `status_code=8 用户未登录`。
     #[test]
-    fn serialize_drops_auth_tickets() {
+    fn serialize_keeps_auth_tickets_from_this_batch() {
         let entries = vec![
             CookieEntry {
                 name: "sessionid".into(),
@@ -849,7 +862,12 @@ mod tests {
             },
             CookieEntry {
                 name: "bd_ticket_guard_server_data".into(),
-                value: "STALE".into(),
+                value: "FRESH".into(),
+                domain: ".douyin.com".into(),
+            },
+            CookieEntry {
+                name: "d_ticket".into(),
+                value: "DT".into(),
                 domain: ".douyin.com".into(),
             },
             CookieEntry {
@@ -866,7 +884,16 @@ mod tests {
         let header = serialize_cookie_header(&entries);
         assert!(header.contains("sessionid=S"), "{header}");
         assert!(header.contains("ttwid=T"), "{header}");
-        assert!(!header.contains("STALE"), "认证票必须丢弃：{header}");
+        assert!(header.contains("bd_ticket_guard_server_data=FRESH"), "本批票必须发出：{header}");
+        assert!(header.contains("d_ticket=DT"), "d_ticket 是登录凭证，必须发出：{header}");
         assert!(!header.contains("dy_relation_signer"), "自定义 Cookie 必须丢弃：{header}");
+    }
+
+    /// `d_ticket` 是登录凭证，不是批次票 —— 把它当旧票丢掉会让登录态失效。
+    #[test]
+    fn d_ticket_is_not_a_batch_ticket() {
+        assert!(!is_auth_ticket_cookie("d_ticket"), "d_ticket 属登录凭证，不得判为旧票");
+        assert!(!is_auth_ticket_cookie("passport_auth_status"));
+        assert!(!is_auth_ticket_cookie("passport_auth_status_ss"));
     }
 }
