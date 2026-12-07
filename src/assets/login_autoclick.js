@@ -32,6 +32,51 @@
     };
 
     // 找「登录」入口：优先 data-e2e，其次文本正好是「登录」的最小可见元素。
+    //
+    // ★ 2026-12-07 实测补充：抖音新版 `/jingxuan` 精选页的顶栏**已经没有「登录」按钮**
+    //   （只有 精选/推荐/AI抖音/关注/朋友/我的/直播/放映厅/短剧/小游戏 + 搜索/客户端），
+    //   `[data-e2e="login-button"]`、`a[href*="login"]`、文本恰为「登录」全部返回 null。
+    //   旧实现在这种情况下 `tryOpen()` 永远返回 false → 弹层永远打不开 → 用户对着一屏
+    //   信息流发呆。现在的兜底顺序：
+    //     a) 上面两条老判据（登录按钮还在的机型/版本）
+    //     b) 「我的」入口 —— 未登录时点它抖音会直接弹登录面板
+    //     c) 页面里任何触发登录的元素：`[class*="login"]`、文本含「登录」但很短
+    const clickableAt = (el) => {
+        try {
+            el.click();
+        } catch (error) {}
+        try {
+            ["mousedown", "mouseup", "pointerdown", "pointerup"].forEach((type) => {
+                el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+            });
+        } catch (error) {}
+    };
+
+    const findLoginTriggers = () => {
+        const out = [];
+        // b) 「我的」
+        const mine = document.querySelector(
+            '[data-e2e="nav-profile"], [data-e2e="user-tab"], a[href*="/user/"], a[href*="/profile"]'
+        );
+        if (mine && visible(mine)) out.push(mine);
+        // c) 扫描短文本「登录」/「我的」（不要求恰好等于）
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+        let node = walker.currentNode;
+        let guard = 0;
+        while (node && guard < 4000) {
+            guard += 1;
+            const raw = (node.innerText || "").trim();
+            if (raw.length > 0 && raw.length <= 6 && visible(node) && node.children.length <= 2) {
+                if (raw === "我的" || raw.indexOf("登录") >= 0) {
+                    out.push(node);
+                    if (out.length >= 6) break;
+                }
+            }
+            node = walker.nextNode();
+        }
+        return out;
+    };
+
     const findLoginEntry = () => {
         const byE2E = document.querySelector(
             '[data-e2e="login-button"], [data-e2e="login"], [data-e2e="nav-login"], a[href*="login"]'
@@ -170,11 +215,30 @@
         stripKeep = null;
     };
 
+    // ★ 2026-12-07 修复「登录窗口全白，什么都没有」（用户实测报障）：
+    //   旧的恢复条件只判 `!stripKeep.isConnected` —— 但弹层被关掉时 React 往往只是
+    //   把它 `display:none` / 移出渲染，DOM 引用**仍然 isConnected**，于是
+    //   `stripDone` 永远为真、那 165 个被隐藏的 body 直接子元素**永久不可见**。
+    //   此时整个页面只剩一个不可见的弹层 => 纯白窗口，用户完全无从下手。
+    //   实测复现：人工把弹层容器 display:none 后，stripCount 恒 165、
+    //   body.innerText 从 80 字掉到 0 字、visibleKids 恒 4 但可见面积仅 1296px²，
+    //   而且等了 7 秒也不恢复。
+    //   现在改为按「弹层是否仍然可见」判断，不可见就立刻恢复整页。
+    const stripKeepVisible = () => {
+        if (!stripKeep || !stripKeep.isConnected) return false;
+        const r = stripKeep.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        const cs = getComputedStyle(stripKeep);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        return true;
+    };
+
     const ensureStrip = () => {
-        // 已 strip：只做轻量维护 —— 弹层容器被 React 卸载重建（!isConnected）
-        // 说明页面结构变了，恢复后下一轮重新按新结构 strip。
+        // 已 strip：只做轻量维护 —— 弹层容器被 React 卸载（!isConnected）或
+        // 被隐藏（display:none / 尺寸归零）说明它已经不在界面上，必须恢复整页，
+        // 否则用户看到的就是一屏纯白。
         if (stripDone) {
-            if (stripKeep && !stripKeep.isConnected) restoreStrip();
+            if (!stripKeepVisible()) restoreStrip();
             return;
         }
         const keep = loginDialogRoot();
@@ -203,21 +267,30 @@
             return true;
         }
         if (openedOnce || reopenBudget <= 0) return true; // 已经开过，不再动
+
+        // 第一优先：老的「登录」按钮判据（部分机型/版本还有）。
         const entry = findLoginEntry();
-        if (!entry) return false;
-        try {
-            entry.click();
-        } catch (error) {}
-        // 有些实现监听 mousedown/pointerdown，补一发。
-        try {
-            ["mousedown", "mouseup", "pointerdown", "pointerup"].forEach((type) => {
-                entry.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-            });
-        } catch (error) {}
-        // 点完立刻复判：开了就锁定，不再重复点。
-        if (popupOpened()) {
-            openedOnce = true;
-            return true;
+        if (entry) {
+            clickableAt(entry);
+            if (popupOpened()) {
+                openedOnce = true;
+                return true;
+            }
+            return false;
+        }
+
+        // ★ 2026-12-07：新版精选页顶栏没有「登录」按钮，`findLoginEntry()` 恒 null。
+        //   兜底依次点「我的」等入口 —— 未登录时点它们抖音会直接弹登录面板。
+        const triggers = findLoginTriggers();
+        for (let i = 0; i < triggers.length; i += 1) {
+            clickableAt(triggers[i]);
+            // 弹层是异步渲染的，给它一点时间（本函数每 1.5s 才被调一次，
+            // 这里不能再 sleep，改为点完就返回，靠下一轮 tick 复判）。
+            if (popupOpened()) {
+                openedOnce = true;
+                restoreStrip();
+                return true;
+            }
         }
         return false;
     };
@@ -248,12 +321,21 @@
         if (confirmClicks < 3 && confirmOneKeyLogin()) {
             confirmClicks += 1;
         } else if (openedOnce) {
-            // 弹层已开过：只在它**消失**（用户手动关了）时给一次重开机会。
-            if (!popupOpened() && reopenBudget > 0 && !loggedIn()) {
+            // 弹层已开过：它一旦消失（用户手动关了 / React 卸载了）就必须做两件事，
+            // 且**两件事都必须无条件执行**：
+            //   1) 立刻 restoreStrip() —— 否则那 165 个被 display:none 的 body
+            //      直接子元素永久不可见，整窗纯白（2026-12-07 用户实测报障）；
+            //   2) reopenBudget 还有余额就重开一次弹层。
+            // ★ 旧实现在 (1) 上也带了 `reopenBudget > 0` 的条件，而 reopenBudget
+            //   只有 1 —— 一旦弹层第二次消失（余额已耗尽），恢复逻辑再也不执行，
+            //   用户就是对着纯白窗口。现在把「恢复页面」和「重开弹层」彻底解耦。
+            if (!popupOpened() && !loggedIn()) {
                 restoreStrip();
-                reopenBudget -= 1;
-                openedOnce = false;
-                attempts = Math.max(0, attempts - 20); // 给回一点重试次数
+                if (reopenBudget > 0) {
+                    reopenBudget -= 1;
+                    openedOnce = false;
+                    attempts = Math.max(0, attempts - 20); // 给回一点重试次数
+                }
             }
         } else {
             tryOpen();
