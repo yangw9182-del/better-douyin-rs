@@ -855,6 +855,32 @@ pub async fn page_fingerprint() -> Option<PageFingerprint> {
     Some(fp)
 }
 
+/// 写操作门禁的判定：`Ok(())` = 已登录，`Err(原因)` = 未登录。
+///
+/// 判据必须是**严格**的：`profile/self` 回 `status_code == 0` **且** `user` 非空。
+/// 不用 `query/user` 的 `user_uid` 作回落 —— 那是设备级端点，只认
+/// `ttwid`+`odin_tt`，完全不读 `sessionid`（实测见 `_probe/p9_queryuser.py`：
+/// 仅带设备 Cookie、不含 sessionid 时它照样回 `uid`）。把它当门禁会产生假阳性，
+/// 让「会话已失效」伪装成「已登录」，写请求随后被服务端回 `status_code:8`。
+fn gate_verdict(st: i64, has_user: bool, probe: &Value) -> Result<(), String> {
+    if st == 0 && has_user {
+        return Ok(());
+    }
+    let msg = probe
+        .get("status_msg")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    Err(if msg.is_empty() {
+        format!(
+            "status_code={st}, user={}",
+            if has_user { "有" } else { "null" }
+        )
+    } else {
+        format!("status_code={st}「{msg}」")
+    })
+}
+
 /// 在页面里执行一次写操作 fetch，返回解析后的 `{http_status, body|error}`。
 ///
 /// ★ 安全门禁（2026-11-20 实测教训）：自动拉起的新窗口可能还在初始化（Cookie 注入
@@ -874,31 +900,54 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
 
     // 门禁：页面上下文得先确认已登录。
     //
-    // ★★★ 2026-12-07（第十五处）：原来只认 `profile/self` 的 `status_code == 0`。
-    // 实测（`_t_ps.py`/`_t_ps3.py`/`_t_lg.py`）：`profile/self` 在多种正常情况下也会
-    // 返回 `status_code:8`「用户未登录」—— 抖音对这个接口做了额外的严格校验，
-    // 而同一份 Cookie 打 `query/user` 却是 `status_code:0` 且带 `user_uid`。
-    // 只认 self 会让「页面其实已登录」被误判成未登录，写操作全部被门禁拒掉，
-    // 用户看到的就是「登录了还是发不出去」。
+    // ★★★ 2026-12-09 重测纠偏（推翻 2026-12-07 的「第十五处」改动）。
     //
-    // 改成两级判据：self 的 `status_code == 0` **或** `query/user` 拿到非空
-    // `user_uid`（且不为 "0"）都算已登录。两者都不成立才算真的未登录。
+    // 2026-12-07 曾把判据放宽成「`profile/self` 的 `status_code == 0` **或**
+    // `query/user` 拿到非空 `user_uid`」，理由是同批 Cookie 打 `profile/self`
+    // 会回 `status_code:8`、打 `query/user` 却是 `status_code:0`。
+    //
+    // 那个理由是把**设备级端点**当成了会话判据。实测（`_probe/p9_queryuser.py`）：
+    //
+    // | Cookie 组合                        | query/user                  |
+    // |------------------------------------|-----------------------------|
+    // | 原始 ttwid + 原始 odin_tt          | sc=0, uid=1091189360050631  |
+    // | 随机 ttwid + 原始 odin_tt          | sc=12「DeviceId 异常」      |
+    // | 完全无 Cookie                      | sc=12「DeviceId 异常」      |
+    // | 仅原始 ttwid+odin_tt（无 sessionid）| sc=0, uid=1091189360050631  |
+    //
+    // 第四行是决定性的：**`query/user` 根本不读 `sessionid`**。它只认
+    // `ttwid`+`odin_tt` 这一对设备标识，返回的 `user_uid` 是「这台设备历史上
+    // 登录过的账号」，不代表当前会话有效。
+    //
+    // 用它当写操作门禁的后果是**假阳性**：会话已经失效，但设备 Cookie 还在，
+    // 门禁必然放行，随后写请求被服务端回 `status_code:8`。用户看到的就是
+    // 「登录了、头像正常，但点赞和私信全部失败」——这比直接报「未登录」更坏，
+    // 因为它会把用户引向反复重试，而不是去重新登录。
+    //
+    // 参照实现（`better-douyin-py`）的语义也是严格的：
+    // `src/web/cookie_login.py:218` 与 `src/api/comment_actions.py:86` 在
+    // 校验登录/写操作前一律 `get_current_user(strict_profile=True)`；
+    // 回落到 `query/user` 的宽松模式只用于「取用户信息」这类非判定场景。
+    //
+    // 所以这里恢复严格判据：`status_code == 0` **且** `user` 非空才算已登录。
+    // 注意 `profile/self` 在会话失效、以及会话有效但被服务端要求额外校验时
+    // 都会回 8；两种情况对门禁而言都应拒绝——继续发写请求只会拿到 8 并把
+    // 界面状态搅乱，让用户重新扫码才是正确出路。
     let probe_js = "(async () => { \
         try { \
             const r = await fetch('https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web', { method: 'GET', credentials: 'include' }); \
             const t = await r.text(); \
-            const m = t.match(/\\\"status_code\\\":(\\d+)/); \
-            const st = m ? parseInt(m[1]) : -1; \
-            let uid = ''; \
-            if (st !== 0) { \
-                try { \
-                    const r2 = await fetch('https://www.douyin.com/aweme/v1/web/query/user?device_platform=webapp&aid=6383&channel=channel_pc_web&publish_video_strategy_type=2', { method: 'GET', credentials: 'include' }); \
-                    const j2 = await r2.json(); \
-                    uid = String(j2 && j2.user_uid || ''); \
-                    if (uid === '0') uid = ''; \
-                } catch (e2) {} \
+            let st = -1, hasUser = false; \
+            try { \
+                const j = JSON.parse(t); \
+                st = typeof j.status_code === 'number' ? j.status_code : -1; \
+                hasUser = !!(j && j.user && typeof j.user === 'object'); \
+            } catch (e) { \
+                const m = t.match(/\\\"status_code\\\":(\\d+)/); \
+                st = m ? parseInt(m[1]) : -1; \
             } \
-            return JSON.stringify({ http_status: r.status, st: st, uid: uid, body: t.slice(0, 120) }); \
+            const sm = (t.match(/\\\"status_msg\\\":\\\"([^\\\"]*)\\\"/) || [, ''])[1]; \
+            return JSON.stringify({ http_status: r.status, st: st, has_user: hasUser, status_msg: sm, body: t.slice(0, 160) }); \
         } catch (e) { \
             return JSON.stringify({ error: String(e) }); \
         } \
@@ -914,10 +963,10 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
         return Err(format!("页面上下文异常: {err}"));
     }
     let probe_st = probe.get("st").and_then(|x| x.as_i64()).unwrap_or(-1);
-    let probe_uid = probe.get("uid").and_then(|x| x.as_str()).unwrap_or("").trim();
-    if probe_st != 0 && probe_uid.is_empty() {
+    let probe_has_user = probe.get("has_user").and_then(|x| x.as_bool()).unwrap_or(false);
+    if let Err(detail) = gate_verdict(probe_st, probe_has_user, &probe) {
         return Err(format!(
-            "动作代理页面未登录（self status_code={probe_st}）：请等待窗口登录或重新扫码"
+            "动作代理页面未登录（{detail}）：请在登录窗口重新扫码，并点掉「一键登录」确认"
         ));
     }
 
@@ -1526,4 +1575,59 @@ pub async fn comment_publish(
     let body = form_body(&pairs);
     parse_result(&page_fetch(&url, &body).await?)
         .map(|parsed| json!({ "success": true, "message": "评论已发布", "detail": parsed }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 回归锁：门禁只认 `profile/self` 的 `status_code == 0` 且 `user` 非空。
+    ///
+    /// 2026-12-09 重测确认的事实（`_probe/p9_queryuser.py`）：
+    /// `query/user` 只认 `ttwid`+`odin_tt` 设备对，**不含 sessionid 也照样返回
+    /// user_uid**。所以「`query/user` 有 uid」不能作为「会话有效」的证据，
+    /// 曾经用它做回落判据导致「登录了却点不了赞」的假阳性。
+    ///
+    /// 这条测试锁死：任何 `status_code != 0` 或 `user` 缺失的情况都必须拒绝，
+    /// 不许再加任何「设备级端点」的旁路。
+    #[test]
+    fn gate_rejects_when_profile_self_says_not_logged_in() {
+        // 会话失效（实测真值）
+        let probe = json!({"st": 8, "has_user": false, "status_msg": "用户未登录"});
+        assert!(gate_verdict(8, false, &probe).is_err());
+
+        // 即便调用方误传 has_user，只要 status_code 非 0 也必须拒绝
+        assert!(gate_verdict(8, true, &probe).is_err());
+
+        // 设备 Cookie 齐全、query/user 能回 uid 的场合，取值依然是 8 —— 必须拒绝
+        assert!(gate_verdict(8, false, &json!({"st": 8, "status_msg": "用户未登录"})).is_err());
+    }
+
+    #[test]
+    fn gate_rejects_when_user_object_missing() {
+        // status_code 为 0 但没有 user 对象：不是有效登录态
+        let probe = json!({"st": 0, "has_user": false, "status_msg": ""});
+        assert!(gate_verdict(0, false, &probe).is_err());
+    }
+
+    #[test]
+    fn gate_accepts_only_full_success() {
+        let probe = json!({"st": 0, "has_user": true, "status_msg": ""});
+        assert!(gate_verdict(0, true, &probe).is_ok());
+    }
+
+    #[test]
+    fn gate_detail_message_includes_server_text() {
+        let probe = json!({"st": 8, "has_user": false, "status_msg": "用户未登录"});
+        let msg = gate_verdict(8, false, &probe).unwrap_err();
+        assert!(msg.contains("8"), "应带 status_code：{msg}");
+        assert!(msg.contains("用户未登录"), "应带服务端原文：{msg}");
+    }
+
+    #[test]
+    fn gate_detail_message_survives_missing_status_msg() {
+        let msg = gate_verdict(-1, false, &json!({})).unwrap_err();
+        assert!(msg.contains("-1"), "应带 status_code：{msg}");
+        assert!(msg.contains("null"), "应说明 user 缺失：{msg}");
+    }
 }
