@@ -881,6 +881,30 @@ fn gate_verdict(st: i64, has_user: bool, probe: &Value) -> Result<(), String> {
     })
 }
 
+/// 代理页是否具备「页面级签名能力」（`securitySDK.cryptoSDK` + Argus）。
+///
+/// 缺失时的两种语义完全不同，调用方要能区分：
+/// - **静态停放页**（`robots.txt`、错误页）：`contentType` 不是 `text/html`，
+///   SDK 永远不会有 —— 必须换页，重试无意义；
+/// - **首页加载中**：`readyState` 还是 `loading`/`interactive`，SDK 会稍后注入 ——
+///   应当重试而不是判死（实测见 `page_fetch` 里的采样表）。
+///
+/// 返回 `Err((href, detail))`，`detail` 里带上 `ready`/`ctype` 方便定位。
+fn proxy_page_signs(p: &Value) -> Result<(), (String, String)> {
+    let has_sdk = p.get("has_sdk").and_then(|x| x.as_bool()).unwrap_or(false);
+    let has_argus = p.get("has_argus").and_then(|x| x.as_bool()).unwrap_or(false);
+    if has_sdk && has_argus {
+        return Ok(());
+    }
+    let href = p.get("href").and_then(|x| x.as_str()).unwrap_or("?");
+    let ready = p.get("ready").and_then(|x| x.as_str()).unwrap_or("?");
+    let ctype = p.get("ctype").and_then(|x| x.as_str()).unwrap_or("-");
+    Err((
+        href.to_string(),
+        format!("sdk={has_sdk} argus={has_argus} ready={ready} type={ctype}"),
+    ))
+}
+
 /// 在页面里执行一次写操作 fetch，返回解析后的 `{http_status, body|error}`。
 ///
 /// ★ 安全门禁（2026-11-20 实测教训）：自动拉起的新窗口可能还在初始化（Cookie 注入
@@ -947,7 +971,9 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
                 st = m ? parseInt(m[1]) : -1; \
             } \
             const sm = (t.match(/\\\"status_msg\\\":\\\"([^\\\"]*)\\\"/) || [, ''])[1]; \
-            return JSON.stringify({ http_status: r.status, st: st, has_user: hasUser, status_msg: sm, body: t.slice(0, 160) }); \
+            const hasSdk = !!(window.securitySDK && window.securitySDK.cryptoSDK); \
+            const hasArgus = !!(window.byted_acrawler || window.bytedAcrawler); \
+            return JSON.stringify({ http_status: r.status, st: st, has_user: hasUser, status_msg: sm, has_sdk: hasSdk, has_argus: hasArgus, href: location.href, ready: document.readyState, ctype: document.contentType, body: t.slice(0, 160) }); \
         } catch (e) { \
             return JSON.stringify({ error: String(e) }); \
         } \
@@ -968,6 +994,49 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
         return Err(format!(
             "动作代理页面未登录（{detail}）：请在登录窗口重新扫码，并点掉「一键登录」确认"
         ));
+    }
+    // ★ 2026-12-09：页面必须是「真实抖音页面」，否则写请求注定被 Argus 拒。
+    //
+    // 机制：`page_fetch` 只加 `Content-Type` 与 CSRF 令牌，`a_bogus` 是**页面里的
+    // Argus SDK 劫持 fetch/XHR 时自己补的**。如果代理窗停在静态页（曾经是
+    // `robots.txt`），`window.byted_acrawler` 与 `securitySDK.cryptoSDK` 都不存在
+    // （实测 `_probe/q10_probe_sdk.py`：contentType=text/plain、hasCryptoSDK=false），
+    // 于是请求退化成裸 HTTP，服务端直接回 `403 Blocked by ArgusSecurityPlugin`。
+    // 这种失败以前会和「未登录」混在一起报，用户完全无从判断。
+    // 现在提前拦下并给出可执行的原因，同时暴露实际 href 方便定位。
+    //
+    // ★ 但**不能单次采样就判死**。实测（`_probe/q11_home_sdk.py`，同一个代理窗
+    // 从 `robots.txt` 导航到首页，逐 3 秒采样）：
+    //
+    //   t+ 3s  readyState=interactive  cryptoSDK=true
+    //   t+ 6s  readyState=loading      cryptoSDK=**false**   ← 加载中瞬时缺失
+    //   t+ 9s  readyState=interactive  cryptoSDK=true
+    //   t+18s  readyState=complete     cryptoSDK=true, SSR_RENDER_DATA=object
+    //
+    // 冷启首页要 7~8 秒，所以「加载中就判死」会把合法的写请求全挡掉——
+    // 那是比原来的 403 更坏的回归。这里给一次 1.5s 后的重采样，
+    // 仍在`complete`状态下缺 SDK 才认定页面真的不对。
+    if let Err((href, detail)) = proxy_page_signs(&probe) {
+        let recheck_js = "JSON.stringify({ \
+            has_sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK), \
+            has_argus: !!(window.byted_acrawler || window.bytedAcrawler), \
+            href: location.href, ready: document.readyState, ctype: document.contentType })";
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let mut settled = probe.clone();
+        if let Ok(v) = eval_in_page(&ws, recheck_js).await {
+            if let Some(txt) = v.get("result").and_then(|x| x.get("value")).and_then(|x| x.as_str()) {
+                if let Ok(pv) = serde_json::from_str::<Value>(txt) {
+                    settled = pv;
+                }
+            }
+        }
+        if let Err((href, detail)) = proxy_page_signs(&settled) {
+            eprintln!("[page_proxy] 代理页缺少安全 SDK：{detail} href={href}");
+            return Err(format!(
+                "动作代理页面停在非真实抖音页面（{href}），缺少安全 SDK（{detail}），\
+                 写请求会被判为伪造。请关闭代理窗后重试，让它重新加载首页"
+            ));
+        }
     }
 
     let js = format!(
@@ -1629,5 +1698,50 @@ mod tests {
         let msg = gate_verdict(-1, false, &json!({})).unwrap_err();
         assert!(msg.contains("-1"), "应带 status_code：{msg}");
         assert!(msg.contains("null"), "应说明 user 缺失：{msg}");
+    }
+
+    /// 回归锁：代理页必须同时具备 `securitySDK.cryptoSDK` 与 Argus 才算可写。
+    ///
+    /// 实测取值（`_probe/q10_probe_sdk.py` / `q11_home_sdk.py`）：
+    /// - `robots.txt` 停放页：`sdk=false argus=false ctype=text/plain` → 必须拒绝
+    /// - 真实首页加载完成：`sdk=true argus=true ctype=text/html` → 放行
+    #[test]
+    fn proxy_page_signs_rejects_parked_text_page() {
+        let parked = json!({
+            "has_sdk": false, "has_argus": false,
+            "href": "https://www.douyin.com/robots.txt",
+            "ready": "complete", "ctype": "text/plain"
+        });
+        let (href, detail) = proxy_page_signs(&parked).unwrap_err();
+        assert_eq!(href, "https://www.douyin.com/robots.txt");
+        assert!(detail.contains("sdk=false"), "应带 sdk 状态：{detail}");
+        assert!(detail.contains("text/plain"), "应带 contentType：{detail}");
+    }
+
+    #[test]
+    fn proxy_page_signs_accepts_real_homepage() {
+        let home = json!({
+            "has_sdk": true, "has_argus": true,
+            "href": "https://www.douyin.com/jingxuan",
+            "ready": "complete", "ctype": "text/html"
+        });
+        assert!(proxy_page_signs(&home).is_ok());
+    }
+
+    /// 只有一半能力也不行：`securitySDK` 在但 Argus 不在，页面内 fetch 不会被补
+    /// `a_bogus`，写请求仍会被 `403 Blocked by ArgusSecurityPlugin` 拒掉。
+    #[test]
+    fn proxy_page_signs_requires_both_sdk_and_argus() {
+        let half = json!({
+            "has_sdk": true, "has_argus": false,
+            "href": "https://www.douyin.com/", "ready": "complete", "ctype": "text/html"
+        });
+        assert!(proxy_page_signs(&half).is_err());
+
+        let half2 = json!({
+            "has_sdk": false, "has_argus": true,
+            "href": "https://www.douyin.com/", "ready": "loading", "ctype": "text/html"
+        });
+        assert!(proxy_page_signs(&half2).is_err());
     }
 }

@@ -33,17 +33,40 @@ const LOGIN_AUTOCLICK_JS: &str = include_str!("assets/login_autoclick.js");
 
 const LOGIN_URL: &str = "https://www.douyin.com/";
 
-/// 动作代理窗的首屏地址：**故意不用首页**。
+/// 动作代理窗的首屏地址。
 ///
-/// ★ 2026-11-29 内存实测（同一时刻 `/api/history/write` 冷启后的整树占用）：
-///   - 首屏 `https://www.douyin.com/`（推荐流 SPA）：**1130 MB**，起来就吃满内存，
-///     之后 `location.replace` 到轻量页也只能把 renderer 压到 263~317MB（SPA 对象没释放）；
-///   - 首屏直接 `robots.txt`（纯文本、同源、仍带登录 Cookie）：**372 MB**，且页面内
-///     `fetch` 打 douyin 接口照样带 `Origin: https://www.douyin.com` 与登录态。
-/// 代理窗只负责「在页面上下文里 fetch 写接口」，从不渲染 UI，所以没必要加载首页 SPA。
-/// 必须留在 `www.douyin.com` 域内（`favicon.ico` 会 302 跳到 CDN 域，那会让
-/// `page_target_ws` 找不到 target，代理链路断掉）。
-const ACTION_PROXY_URL: &str = "https://www.douyin.com/robots.txt";
+/// ★★★ 2026-12-09 纠偏：**必须加载真实页面，不能用 `robots.txt` 停放。**
+///
+/// 2026-11-29 为了省内存把首屏换成了 `https://www.douyin.com/robots.txt`
+/// （纯文本，372MB vs 首页 SPA 1130MB）。当时的前提是「代理窗只负责在页面上下文里
+/// fetch，不需要 SDK」——这个前提是**错的**，实测把代理窗整条链路打残了：
+///
+/// ```text
+/// 在 9233 代理窗里 Runtime.evaluate（_probe/q10_probe_sdk.py）：
+///   location.href      = https://www.douyin.com/robots.txt
+///   document.contentType = "text/plain"
+///   window.securitySDK.cryptoSDK = false   ← 私信/关系签名全靠它
+///   window.byted_acrawler        = false   ← a_bogus 由它注入
+///   window.SSR_RENDER_DATA       = undefined
+/// ```
+///
+/// 由此产生三个连锁故障：
+///  1. `login_probe.js` 的 `syncLoop` 永远拿不到 `cryptoSDK` → `dy_relation_signer`
+///     一次都写不出来（登录窗日志实测 `signer=false` 无限循环）→ 写请求只能拿旧
+///     签名，或被 `status_sync` 的「同批」校验挡在门外。
+///  2. 页面内的 `fetch` 不再被 Argus SDK 劫持补 `a_bogus` —— `page_fetch` 只加
+///     `Content-Type` 与 CSRF 令牌，签名本来指望页面自己加。没有 SDK 就是裸请求，
+///     服务端回 `403 Blocked by ArgusSecurityPlugin`。
+///  3. 没有 `SSR_RENDER_DATA` → `myUid()` 为空 → signer 即使拿到也因缺 uid 不写。
+///
+/// 现在改回首页。内存代价由「空闲回收」兜住：`PROXY_IDLE_TIMEOUT=300s`，
+/// 只有真正在写操作时才常驻，冷启 7~8 秒（见 `page_proxy` 的回收注释）。
+/// 正确性优先于内存：代理窗存在的**唯一目的**就是带着页面上下文与签名能力发写请求，
+/// 一个没有 SDK 的停放页等于把它变成纯 HTTP 裸请求 —— 那正是它要避免的形态。
+///
+/// 必须留在 `www.douyin.com` 域内（`favicon.ico` 会 302 跳到 CDN 域，
+/// 那会让 `page_target_ws` 找不到 target，代理链路断掉）。
+const ACTION_PROXY_URL: &str = "https://www.douyin.com/";
 
 /// 当前是动作代理窗吗（`BD_LOGIN_ACTION_PROXY=1`）。
 fn action_proxy_mode() -> bool {
