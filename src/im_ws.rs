@@ -197,6 +197,12 @@ async fn connect_once(state: SharedState) -> anyhow::Result<()> {
         {
             let mut cfg = state.config.write().await;
             cfg.cookie = primed.clone();
+            // ★ 2026-12-09：这是全仓库第三个会改写 `cfg.cookie` 的地方。补的是
+            // `ttwid`/`odin_tt` 一类**设备** Cookie，认证票批次不变，所以这里正常
+            // 什么也不会改。但「每个 cookie 写入点都回来对账」这条不变量必须守住 ——
+            // 一旦 `prime_device_cookies` 哪天连票据一起换了，这里就是下一处
+            // 「旧签名给新会话背书」的来源。宁可多调一次。
+            crate::login_api::reconcile_relation_signer(&mut cfg, None);
             let _ = cfg.save();
         }
         // 补齐 Cookie 后重建客户端：signer 必须一起带过去。

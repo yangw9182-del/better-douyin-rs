@@ -882,6 +882,19 @@ pub fn run_verify_window(port: u16, target_url: String, timeout_secs: u64) -> wr
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(crate::shell::AUDIO_GUARD_JS)
         .with_initialization_script(&seed)
+        // ★★★ 2026-12-09：验证窗**也要**注入关系签名探针。
+        //
+        // 这是 3.27 漏掉的另一半。滑块验证通过后，服务端会换发一批新的
+        // `bd_ticket_guard_ticket` / `bd_ticket_guard_tssign`，但验证窗此前从不产出
+        // `dy_relation_signer`，于是回传的 Cookie 是「新票 + 旧签名」。
+        // 修复前 `verify_status_sync` 也不对账，旧签名就这么留在 config 里，
+        // 下一次写请求拿旧票签新会话 → 服务端判伪造 → 会话被吊销（8 分钟就死）。
+        // 修复后 `verify_status_sync` 会清掉不同批的签名，所以「不再伪造」是成立的，
+        // 但代价是私信/点赞一时没有签名可用。注入探针能让它当场就产出一份同批签名。
+        //
+        // 探针只写本地 Cookie（`dy_relation_signer` / `dy_current_user_profile`），
+        // 不发任何请求，验证窗的 CookieManager 回传会自动把它一起带走。
+        .with_initialization_script(LOGIN_PROBE_JS)
         .with_new_window_req_handler(|_url, _features| {
             // 让抖音自己的 helper 页在新窗口打开，不要吞掉。
             wry::NewWindowResponse::Allow

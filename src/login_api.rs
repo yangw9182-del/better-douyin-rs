@@ -267,10 +267,12 @@ fn merge_device_cookies(cookie: &str, previous: &str) -> String {
 /// - 票不一致 → **只在**本轮的 signer 校验通过（同批）时替换，否则**清空**，
 ///   宁可暂时没有签名，也绝不拿旧签名给新会话背书。
 ///
-/// 调用点必须覆盖所有会改动 `cfg.cookie` 的路径。目前有两处：扫码登录
-/// （`status_sync`）与滑块验证回传（`verify_status_sync`）。后者此前漏了这一步，
-/// 正是「登录了，点赞返回 403 / 会话立刻失效」的实际成因。
-fn reconcile_relation_signer(cfg: &mut crate::config::Config, fresh: Option<&Value>) {
+/// 调用点必须覆盖**所有**会改动 `cfg.cookie` 的路径。目前有三处：扫码登录
+/// （`status_sync`）、滑块验证回传（`verify_status_sync`）、私信链路补设备
+/// Cookie（`im_ws::connect_once`）。第二处此前漏了这一步，正是「登录了，点赞
+/// 返回 403 / 会话立刻失效」的实际成因；第三处只会补 `ttwid`/`odin_tt` 一类设备
+/// Cookie，认证票不变，调用它是为了守住「每个 cookie 写入点都回来对账」这条不变量。
+pub(crate) fn reconcile_relation_signer(cfg: &mut crate::config::Config, fresh: Option<&Value>) {
     let cookie_ticket = cookie_ticket_of(&cfg.cookie);
     let current_ticket = cfg
         .relation_signer
