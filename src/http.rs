@@ -769,6 +769,22 @@ impl DouyinClient {
             (Some((t, _)), false) => *t == signer_ticket,
             _ => false,
         };
+        // ★★ 硬护栏：Cookie 里有票、且与 signer 票不同批 → **一个头都不发**。
+        //
+        // 理由见下面 signer 分支的注释：混签会被服务端判伪造并作废会话，比不带签名
+        // 危险得多（不带只会被判「需要验证」，不会掉登录）。这里必须先于 client_data
+        // 回显分支判定，因为回显分支只在本批 client_data 存在时才安全 —— 而
+        // `same_ticket == false` 恰恰说明 Cookie 里那份 client_data（若有）也是别的批。
+        if let (Some((cookie_ticket, _)), false) = (&cookie_guard, signer_ticket.is_empty()) {
+            if cookie_ticket != &signer_ticket {
+                eprintln!(
+                    "[http] ticket_guard({uri}): 跳过 —— Cookie 票 {} 与 signer 票 {} 不同批，拒绝混签",
+                    cookie_ticket.chars().take(14).collect::<String>(),
+                    signer_ticket.chars().take(14).collect::<String>(),
+                );
+                return Vec::new();
+            }
+        }
         if !same_ticket {
             // 票不一致（signer 过期 / 没有 signer）：走网页版在「signer 未就绪」时
             // 的同一条路径 —— 把 Cookie 里 `bd_ticket_guard_client_data` 解出来的
@@ -811,12 +827,18 @@ impl DouyinClient {
                 .unwrap_or("")
                 .to_string()
         };
-        // 票优先用 Cookie 里那份新的（与会话同源），拿不到才退回 signer。
-        let ticket = cookie_guard
-            .as_ref()
-            .map(|(t, _)| t.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| field("ticket"));
+        // ★★★ 2026-12-09：这里**禁止**把 Cookie 的票和 signer 的密钥混用。
+        //
+        // 旧实现是「票优先用 Cookie 里那份新的，密钥/ts_sign 用 signer 的」，理由是
+        // 「票要与会话同源」。但票据和密钥是一对：服务端拿 `ree-public-key` +
+        // `ecdh_key` 验 `req_sign`，再拿 `ts_sign` 对票。混用等于用**上一批的密钥**
+        // 给**这一批的票**背书 —— 验签必失败，服务端判请求伪造，并把这个会话作废。
+        // 用户看到的就是「登录后点一次赞/发一条私信，登录直接掉了」。
+        //
+        // 参照实现（`better-douyin-py/src/api/ticket_guard.py:277-284`）从不混用：
+        // signer 四要素整体使用，缺一个就整体放弃（返回空 = 一个头都不发）。
+        // 全部取自 signer，保证 ticket/ts_sign/ecdh_key/public_key 必然同批。
+        let ticket = field("ticket");
         let public_key = field("public_key");
         if ticket.is_empty() || public_key.is_empty() {
             return Vec::new();
@@ -839,11 +861,12 @@ impl DouyinClient {
         };
         mac.update(sign_data.as_bytes());
         let req_sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-        let ts_sign_value = cookie_guard
-            .as_ref()
-            .map(|(_, ts)| ts.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| field("ts_sign"));
+        // ts_sign 也必须与 ticket/ecdh_key 同一批 —— 同样只认 signer，不回落到 Cookie。
+        // 三者来自同一份 signer 时，服务端才能验出「这张票 + 这个签名 + 这把密钥」自洽。
+        let ts_sign_value = field("ts_sign");
+        if ts_sign_value.is_empty() {
+            return Vec::new();
+        }
         let client_data = serde_json::json!({
             "ts_sign": ts_sign_value,
             "req_content": "ticket,path,timestamp",
@@ -1198,5 +1221,67 @@ mod tests {
             Some(action_version().as_str()),
             "common_params 的 browser_version 必须与签名 UA 同源"
         );
+    }
+
+    // ── ticket_guard_headers 不得混签（2026-12-09）────────────────────
+    //
+    // 根因锁：signer 的票与 Cookie 的票不同批时，旧实现会把「Cookie 的新票」和
+    // 「signer 的旧 ecdh_key / 旧 ts_sign」拼成一份签名错误的凭证发出去。服务端
+    // 验签失败 → 判伪造 → 作废会话（用户看到「登录了点个赞就掉线」）。
+    // 正确语义（对齐 better-douyin-py/src/api/ticket_guard.py）：四要素必须同批，
+    // 不同批时**一个头都不发**（不发只会被判「需要验证」，不会掉登录）。
+
+    fn client_with(cookie: &str, signer: serde_json::Value) -> DouyinClient {
+        let mut c = DouyinClient::new(cookie).expect("client");
+        c.relation_signer = Some(signer);
+        c
+    }
+
+    /// 票不同批 → 必须返回空，绝不能混签。
+    #[test]
+    fn ticket_guard_refuses_to_mix_batches() {
+        let cookie = "bd_ticket_guard_ticket=hash.NEW_TICKET;                       bd_ticket_guard_tssign=%7B%22value%22%3A%22ts.2.NEW%22%7D";
+        let signer = serde_json::json!({
+            "ticket": "hash.OLD_TICKET",
+            "ts_sign": "ts.2.OLD",
+            "public_key": "PK",
+            "ecdh_key": "0000000000000000000000000000000000000000000000000000000000000000",
+        });
+        let c = client_with(cookie, signer);
+        let headers = c.ticket_guard_headers("/aweme/v1/web/commit/item/digg/");
+        assert!(
+            headers.is_empty(),
+            "票不同批时必须一个头都不发，实际发了 {} 个：{:?}",
+            headers.len(),
+            headers.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 票同批 → 正常签发，且 ts_sign 取自 signer（不是 Cookie）。
+    #[test]
+    fn ticket_guard_signs_when_batch_matches() {
+        let cookie = "bd_ticket_guard_ticket=hash.SAME;                       bd_ticket_guard_tssign=%7B%22value%22%3A%22ts.2.SAME%22%7D";
+        let signer = serde_json::json!({
+            "ticket": "hash.SAME",
+            "ts_sign": "ts.2.SAME",
+            "public_key": "PK",
+            "ecdh_key": "0000000000000000000000000000000000000000000000000000000000000000",
+        });
+        let c = client_with(cookie, signer);
+        let headers = c.ticket_guard_headers("/aweme/v1/web/commit/item/digg/");
+        assert!(!headers.is_empty(), "同批时必须签发");
+        let map: std::collections::BTreeMap<_, _> = headers.into_iter().collect();
+        assert_eq!(
+            map.get("bd-ticket-guard-ree-public-key").map(String::as_str),
+            Some("PK")
+        );
+        assert!(map.contains_key("bd-ticket-guard-client-data"));
+    }
+
+    /// 没有 signer → 空（不复用 Cookie 票冒充签名）。
+    #[test]
+    fn ticket_guard_without_signer_is_empty() {
+        let c = DouyinClient::new("bd_ticket_guard_ticket=hash.X").expect("client");
+        assert!(c.ticket_guard_headers("/x").is_empty());
     }
 }

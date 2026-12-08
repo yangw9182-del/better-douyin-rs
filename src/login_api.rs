@@ -247,6 +247,77 @@ fn merge_device_cookies(cookie: &str, previous: &str) -> String {
     format!("{cookie}; {}", extra.join("; "))
 }
 
+/// 把 `relation_signer` 校正到与 Cookie 里的登录票**同一批**。
+///
+/// 为什么必须做：`bd-ticket-guard-*` 写保护头是「票据 + 本批 ts_sign + ECDH 密钥」
+/// 三者一起被服务端验的。`relation_signer`（Cookie `dy_relation_signer`）只在
+/// **关系链服务被调用过**时才刷新，而每次登录都会换一批新票 —— 两者的生命周期
+/// 本来就不同步。
+///
+/// 一旦它们不同批，`http.rs::ticket_guard_headers()` 会走进 signer 分支，拼出
+/// 「**Cookie 的新票 + signer 的旧 ts_sign/旧 ecdh_key**」这种混批签名。那不是
+/// 「少带一个头」，而是**主动出示一份签名错误的凭证**，服务端会判请求伪造并作废
+/// 该会话 —— 用户看到的就是「登录后点一次赞 / 发一条私信，登录就直接掉了」。
+///
+/// 参照实现（`better-douyin-py/src/api/ticket_guard.py:267-305`）从不混用：signer
+/// 四要素作为一个整体使用，缺一个就整体降级（先退回 Cookie 里的
+/// `bd_ticket_guard_client_data` 回显，再没有就一个头都不发）。本函数取同样的语义：
+///
+/// - 票一致 → 用本轮采到的 signer（有就用，没有保留旧的，因为旧票此时仍同批）；
+/// - 票不一致 → **只在**本轮的 signer 校验通过（同批）时替换，否则**清空**，
+///   宁可暂时没有签名，也绝不拿旧签名给新会话背书。
+///
+/// 调用点必须覆盖所有会改动 `cfg.cookie` 的路径。目前有两处：扫码登录
+/// （`status_sync`）与滑块验证回传（`verify_status_sync`）。后者此前漏了这一步，
+/// 正是「登录了，点赞返回 403 / 会话立刻失效」的实际成因。
+fn reconcile_relation_signer(cfg: &mut crate::config::Config, fresh: Option<&Value>) {
+    let cookie_ticket = cookie_ticket_of(&cfg.cookie);
+    let current_ticket = cfg
+        .relation_signer
+        .as_ref()
+        .and_then(|v| v.get("ticket"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 本轮 signer 只有票与 Cookie 同批才可信。
+    let fresh_ticket = fresh
+        .and_then(|v| v.get("ticket"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let fresh_same_batch = !fresh_ticket.is_empty()
+        && cookie_ticket.as_deref().is_some_and(|t| t == fresh_ticket);
+
+    match &cookie_ticket {
+        Some(t) if t == &current_ticket => {
+            // 现有 signer 与新 Cookie 同批：本轮若采到更完整的就升级，否则保留。
+            if fresh_same_batch {
+                cfg.relation_signer = fresh.cloned();
+            }
+        }
+        Some(_) => {
+            // 不同批：绝不能留旧签名。
+            if fresh_same_batch {
+                eprintln!("[login] 关系签名已更新到与 Cookie 同批（ticket={}）", &fresh_ticket);
+                cfg.relation_signer = fresh.cloned();
+            } else {
+                eprintln!(
+                    "[login] 关系签名与 Cookie 不同批且本轮未采到同批签名，清空旧签名（宁缺勿混）"
+                );
+                cfg.relation_signer = None;
+            }
+        }
+        None => {
+            // Cookie 里没有票（老结构或未登录）：无从比对，沿用本轮采到的。
+            if let Some(fresh) = fresh {
+                cfg.relation_signer = Some(fresh.clone());
+            }
+        }
+    }
+}
+
 /// 从 Cookie 里取 ticket-guard 的 `ticket`。
 ///
 /// 抖音有两种写法：旧结构 `bd_ticket_guard_server_data`（值 = b64(JSON{ticket,…})），
@@ -446,38 +517,9 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
                 }
             }
         }
-        // 关系签名（ticket/ts_sign/ecdh_key）必须和 Cookie 里的登录票同一批，
-        // 否则动作接口（点赞/收藏/关注/评论）会被服务端判为「票不对」：先回
-        // 「需要完成滑块验证」，紧接着把整个会话降级成未登录 —— 实测点一次赞
-        // 就把刚登录的会话踢掉（m29030）。
-        //
-        // 以前这里只在「拿到新 signer」时才覆盖，拿不到就保留上一轮的旧票，
-        // 于是新会话配旧票，必然复现上面那个现象。现在改成：Cookie 里那份
-        // `bd_ticket_guard_server_data.ticket` 和现存 signer 的 ticket 不一致，
-        // 就把 signer 换成本轮拿到的（拿不到就清空），宁可暂时没有签名，
-        // 也不能拿旧票去签新会话。
-        let cookie_ticket = cookie_ticket_of(&cfg.cookie);
-        let current_ticket = cfg
-            .relation_signer
-            .as_ref()
-            .and_then(|v| v.get("ticket"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let stale = match (&cookie_ticket, current_ticket.is_empty()) {
-            (Some(t), _) => t != &current_ticket,
-            (None, _) => false,
-        };
-        if stale {
-            eprintln!(
-                "[login] 关系签名与 Cookie 不同批（cookie_ticket={} current_ticket={}），丢弃旧签名",
-                cookie_ticket.as_deref().unwrap_or("-"),
-                if current_ticket.is_empty() { "-" } else { &current_ticket }
-            );
-            cfg.relation_signer = signer.clone();
-        } else if let Some(signer) = signer.as_ref() {
-            cfg.relation_signer = Some(signer.clone());
-        }
+        // 关系签名（ticket/ts_sign/ecdh_key）必须和 Cookie 里的登录票同一批。
+        // 详见 `reconcile_relation_signer` 的文档注释。
+        reconcile_relation_signer(&mut cfg, signer.as_ref());
         let cookie_for_account = cfg.cookie.clone();
         crate::api::upsert_account_pub(&mut cfg, &sec_uid, &nickname, &avatar, &cookie_for_account, true);
         let _ = cfg.save();
@@ -688,6 +730,18 @@ async fn verify_status_sync(State(state): State<SharedState>, Json(body): Json<V
     };
     let mut cfg = state.config.write().await;
     cfg.cookie = cookie;
+    // ★ 2026-12-09：滑块验证回传同样换了一批票，必须校正关系签名。
+    //
+    // 这里漏了这一步就是「登录了，点赞返回 403」的实际成因：验证窗把新会话写进
+    // `cfg.cookie`，`relation_signer` 却原封不动留着上一批（实测：Cookie 票是
+    // 04:26 签发的 `hash.kNCHh+jj…`，signer 票还是 11-29 的 `hash.nSuETzDONX…`）。
+    // 之后任何走 Rust HTTP 的写请求（私信 send/history）都会用新票配旧 ts_sign /
+    // 旧 ecdh_key 混签，被服务端判伪造并作废这个刚拿到的 60 天会话。
+    //
+    // 验证窗回传的 `entries` 里通常带 `dy_relation_signer`（探针脚本在页面里写的），
+    // 能同批就用它；拿不到就清空，绝不混签。
+    let fresh_signer = signer_from_entries(&entries);
+    reconcile_relation_signer(&mut cfg, fresh_signer.as_ref());
     if let Some(user) = user.as_ref() {
         cfg.current_user_profile = user.clone();
         let sec_uid = crate::format::str_at(user, "sec_uid").to_string();
@@ -895,5 +949,67 @@ mod tests {
         assert!(!is_auth_ticket_cookie("d_ticket"), "d_ticket 属登录凭证，不得判为旧票");
         assert!(!is_auth_ticket_cookie("passport_auth_status"));
         assert!(!is_auth_ticket_cookie("passport_auth_status_ss"));
+    }
+
+    // ── reconcile_relation_signer 回归 ────────────────────────────────
+    //
+    // 这一组测试锁住「登录了，点赞返回 403 / 会话立刻失效」的根因：
+    // 新 Cookie 配旧 relation_signer 时，绝不能让两者同时留下。
+
+    fn cfg_with(cookie: &str, signer_ticket: Option<&str>) -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.cookie = cookie.to_string();
+        cfg.relation_signer = signer_ticket
+            .map(|t| serde_json::json!({ "ticket": t, "ts_sign": "OLD_TS" }));
+        cfg
+    }
+
+    /// 票换了、本轮也没采到同批签名 → 必须清空，而不是留着旧签名。
+    /// 旧签名留着就会被 `http.rs` 拿去签新会话，服务端判伪造并作废会话。
+    #[test]
+    fn stale_signer_is_dropped_when_no_fresh_batch() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=NEW_TICKET", Some("OLD_TICKET"));
+        reconcile_relation_signer(&mut cfg, None);
+        assert!(
+            cfg.relation_signer.is_none(),
+            "Cookie 票与 signer 票不同批时必须清空，实际：{:?}",
+            cfg.relation_signer
+        );
+    }
+
+    /// 票换了、本轮采到同批签名 → 换成新的。
+    #[test]
+    fn stale_signer_is_replaced_by_fresh_same_batch() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=NEW_TICKET", Some("OLD_TICKET"));
+        let fresh = serde_json::json!({ "ticket": "NEW_TICKET", "ts_sign": "NEW_TS" });
+        reconcile_relation_signer(&mut cfg, Some(&fresh));
+        let got = cfg.relation_signer.expect("应换成新签名");
+        assert_eq!(got.get("ts_sign").and_then(|v| v.as_str()), Some("NEW_TS"));
+    }
+
+    /// 本轮采到的签名与 Cookie 不同批 → 不可信，仍然要清空。
+    #[test]
+    fn fresh_but_mismatched_signer_is_rejected() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=NEW_TICKET", Some("OLD_TICKET"));
+        let fresh = serde_json::json!({ "ticket": "THIRD_TICKET", "ts_sign": "X" });
+        reconcile_relation_signer(&mut cfg, Some(&fresh));
+        assert!(cfg.relation_signer.is_none(), "不同批的新签名也不可信");
+    }
+
+    /// 票本来就同批 → 保留（本轮没有更新时不能误清）。
+    #[test]
+    fn matching_signer_is_kept() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=SAME", Some("SAME"));
+        reconcile_relation_signer(&mut cfg, None);
+        assert!(cfg.relation_signer.is_some(), "同批签名不该被清掉");
+    }
+
+    /// Cookie 里没有票（老结构）→ 无从比对，沿用本轮采到的签名。
+    #[test]
+    fn signer_adopted_when_cookie_has_no_ticket() {
+        let mut cfg = cfg_with("sessionid=abc", None);
+        let fresh = serde_json::json!({ "ticket": "ANY", "ts_sign": "T" });
+        reconcile_relation_signer(&mut cfg, Some(&fresh));
+        assert!(cfg.relation_signer.is_some());
     }
 }
