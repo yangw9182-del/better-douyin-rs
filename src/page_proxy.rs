@@ -1231,8 +1231,11 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     // `TypeError: Failed to fetch` —— 它作为 `{error}` 回来，被直接判成
     // `页面上下文异常`，一次就废掉整轮。冷启时第二轮 `Page.navigate` 恰好会制造
     // 这个窗口，于是每次重试都撞在导航上。
-    // 这里给门禁探测自己的重试循环：只在瞬态错误上退避重发（最多 8 次 ≈ 5.6s），
-    // 其它错误（未登录、HTTP 异常）立刻返回，不放大请求。
+    // 这里给门禁探测自己的重试循环：只在瞬态错误上退避重发（最多 20 次 ≈ 20s，
+    // 覆盖冷启首页 7~8s + 偶发慢加载），其它错误（未登录、HTTP 异常）立刻返回，
+    // 不放大请求。
+    const PROBE_RETRIES: u32 = 20;
+    const PROBE_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
     let probe: Value;
     let mut probe_tries = 0u32;
     loop {
@@ -1240,9 +1243,9 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
         let probe_result = match eval_in_page_retry(&ws, probe_js, 5).await {
             Ok(v) => v,
             Err(e) => {
-                if is_transient_page_error(&e) && probe_tries < 8 {
+                if is_transient_page_error(&e) && probe_tries < PROBE_RETRIES {
                     probe_tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    tokio::time::sleep(PROBE_RETRY_WAIT).await;
                     continue;
                 }
                 return Err(e);
@@ -1260,9 +1263,9 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
             serde_json::from_str(&probe_text).map_err(|e| format!("门禁响应解析失败: {e}"))?;
         // 页面脚本自身抛错：只有瞬态（导航中 fetch 失败）才重试。
         if let Some(err) = parsed.get("error").and_then(|x| x.as_str()) {
-            if is_transient_page_error(err) && probe_tries < 8 {
+            if is_transient_page_error(err) && probe_tries < PROBE_RETRIES {
                 probe_tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                tokio::time::sleep(PROBE_RETRY_WAIT).await;
                 continue;
             }
             return Err(format!("页面上下文异常: {err}"));
