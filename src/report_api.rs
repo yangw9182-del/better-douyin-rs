@@ -104,8 +104,23 @@ async fn read_handler(Query(query): Query<HashMap<String, String>>) -> Response 
          &channel=channel_pc_web&count={limit}&cursor=0"
     );
     let _ = HISTORY_READ;
-    // ★ 2026-12-09：自查读接口不再主动冷启代理窗（用户要求「有需求才起」：
-    // 这条路径是排查用的，不该为了它常驻/冷启一个 20s 的窗）。窗在跑就复用。
+    // ★ 2026-12-09：自查读接口**不冷启**代理窗（用户要求「有需求才起」：这条路径
+    // 是排查用的，不该为它吃一次 20s 冷启）。
+    //
+    // ★★ 实测纠偏：原来的注释这么写，但代码走的是 `page_fetch_get` → `ws_or_spawn`
+    // → `ensure_action_proxy`，**照样会冷启**。实测（9233 空闲时 GET）：
+    // 第一次回 `{"count":0,"success":true}`（冷启中页面还没就绪，空列表），
+    // 紧接着 9233 就 LISTENING 了。两个问题：①说好的不冷启没做到；
+    // ②冷启期失败被上报成 success:true count:0，会让人误判「上报没生效」。
+    // 现在先显式检查代理窗，没跑就明确回「跳过」，不再拉窗。
+    if page_proxy::page_target_ws_blocking().is_none() {
+        return Json(json!({
+            "success": false,
+            "skipped": true,
+            "message": "代理窗未运行（自查读接口跳过，避免为它冷启）",
+        }))
+        .into_response();
+    }
     match page_proxy::page_fetch_get(&url).await {
         Ok(parsed) => {
             // ★ `page_fetch_get` 回的是 `{http_status, body: "<原始 JSON 字符串>"}`（body 是
