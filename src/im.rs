@@ -350,6 +350,12 @@ async fn identity_security_headers() -> Vec<(String, String)> {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[im] identity token 页面请求失败：{e}");
+            // ★ 2026-12-10：这里失败意味着「页面里的 GET 没送出去/被中断」，
+            // 不是服务端给的风控结论。原来返回空 Vec 后 send_text 只能读成
+            // `http_0` 并提示「换网络」，属于误诊 —— 实测冷启首次会抛
+            // `TypeError: Failed to fetch`，同一个窗口紧接着重跑就 200。
+            // 现在单独成类，文案要能让用户「重试一次」而不是去关代理。
+            IDENTITY_FAIL.with(|cell| *cell.borrow_mut() = "page_unavailable".to_string());
             return Vec::new();
         }
     };
@@ -1036,6 +1042,12 @@ pub async fn send_text(
                 "抖音要求先完成一次安全验证。请点「重新登录」在登录窗口里完成滑块验证后再发送。"
             }
             "zt_err" => "抖音风控系统繁忙，请稍等一分钟再试。",
+            // 页面里的 GET 根本没送出去（冷启竞态 / 软导航中断）。这是本地瞬态，
+            // 与网络出口无关，重试一次即可 —— 不能沿用「换网络」的文案。
+            "page_unavailable" => {
+                "动作代理页当时还没稳住，取私信身份令牌的请求没发出去（本地瞬态，\
+                 与网络出口无关）。请直接再发一次。"
+            }
             other => {
                 return Err(anyhow::anyhow!(
                     "无法获取私信身份令牌（{other}）。直接发送会被服务端判为风险请求\

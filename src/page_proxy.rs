@@ -2141,7 +2141,7 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
     };
     ensure_session(&ws).await;
     // ★ 2026-12-10：冷启时首页还在加载，页面内 fetch 会抛 `TypeError: Failed to fetch`
-    // （读接口同样中招，实测私信读冷启第一条就失败）。等页面就绪再发，只等不重发。
+    // （读接口同样中招，实测私信读冷启第一条就失败）。等页面就绪再发。
     if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
@@ -2165,13 +2165,77 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
        }})()",
         url_lit = url_lit
     );
-    let result = eval_in_page(&ws, &js).await?;
-    let text = result
-        .get("result")
-        .and_then(|v| v.get("value"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "CDP 未返回值".to_string())?;
-    serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))
+    // ★★ 2026-12-10 关键修复：页面脚本抛 `TypeError: Failed to fetch` 时，原来
+    // 这里**原样把 {error:...} 当成功返回**，于是 `identity_security_headers`
+    // 读到 `http_status` 缺省 0、body 空，把「页面 fetch 被中断」误判成
+    // `http_0` 这种没有语义的终态，直接放弃发送 —— 用户看到的是
+    // 「无法获取私信身份令牌（http_0）」，重试一次反而能成功。
+    //
+    // 实测（冷启 20s 时首页还是 about:blank 的那一瞬间）：
+    //   about:blank 上 fetch https://www.douyin.com/... ⇒ TypeError: Failed to fetch
+    //   页面真正落到 douyin.com 后同一请求 ⇒ 200 / 16027 字节
+    // 这是**纯瞬态**：`wait_page_ready` 的自测探测先过了，紧接着页面又发生一次
+    // 软导航/重定向（passport 端点还会 302 到 passport.douyin.com，跨域后被
+    // CORS 拦成 Failed to fetch）。GET 幂等，重发不会产生副作用，所以这里
+    // 只对这类瞬态错误重跑，并把真正的失败原因原样抛给调用方。
+    const ATTEMPTS: u32 = 3;
+    let mut last = String::new();
+    for attempt in 0..ATTEMPTS {
+        let result = eval_in_page(&ws, &js).await;
+        let parsed = match result {
+            Ok(v) => {
+                let text = v
+                    .get("result")
+                    .and_then(|x| x.get("value"))
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "CDP 未返回值".to_string())?;
+                serde_json::from_str::<Value>(text)
+                    .map_err(|e| format!("页面返回解析失败: {e}"))?
+            }
+            Err(e) => {
+                if !is_transient_cdp_error(&e) || attempt + 1 >= ATTEMPTS {
+                    return Err(e);
+                }
+                last = e;
+                tokio::time::sleep(std::time::Duration::from_millis(500 + 500 * u64::from(attempt)))
+                    .await;
+                let _ = wait_page_ready(&ws, std::time::Duration::from_secs(20)).await;
+                continue;
+            }
+        };
+        let page_err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let status = parsed.get("http_status").and_then(|v| v.as_u64()).unwrap_or(0);
+        if !page_err.is_empty() || status == 0 {
+            let why = if page_err.is_empty() {
+                "页面请求没有拿到响应（http_status=0）".to_string()
+            } else {
+                page_err.clone()
+            };
+            let transient = is_transient_page_error(&why);
+            if !transient || attempt + 1 >= ATTEMPTS {
+                return Err(why);
+            }
+            eprintln!(
+                "[page_proxy] 页面 GET 被中断（{why}），等页面就绪后重跑第 {} 次",
+                attempt + 1
+            );
+            last = why;
+            tokio::time::sleep(std::time::Duration::from_millis(600 + 600 * u64::from(attempt)))
+                .await;
+            let _ = wait_page_ready(&ws, std::time::Duration::from_secs(20)).await;
+            continue;
+        }
+        return Ok(parsed);
+    }
+    Err(if last.is_empty() {
+        "页面 GET 连续失败（重跑预算耗尽）".to_string()
+    } else {
+        last
+    })
 }
 
 /// 页面上下文 GET 读接口（不强制 self 门禁；读接口不烧会话，且天然带页面指纹
