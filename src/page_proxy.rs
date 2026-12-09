@@ -101,11 +101,46 @@ fn find_target_ws(list: &[Value]) -> Option<String> {
     None
 }
 
+/// 从动作代理页的 Cookie 里读回页面自己写下的 `dy_relation_signer`。
+///
+/// 为什么可信：`LOGIN_PROBE_JS` 在这个窗口（与登录窗同一个 `login_data_dir()`）
+/// 里每 1.5s 调一次 `cryptoSDK.getKeysInfoWithOrigin`，票一变就重写这份 Cookie；
+/// 而票绑定在 profile 的设备私钥上，所以这份签名天然与「同一 profile 登录时拿到的
+/// Cookie」同批。验证窗（独立 profile）产出的签名则不可能同批 —— 调用方必须
+/// 用 `reconcile_relation_signer` 校验票，不能直接采信。
+///
+/// 读不到（窗口没跑 / 探针还没写入）返回 `None`。
+pub async fn read_relation_signer() -> Option<Value> {
+    use base64::Engine as _;
+    let ws = page_target_ws().await?;
+    let js = "(() => { \
+        const m = document.cookie.match(/(?:^|;\\s*)dy_relation_signer=([^;]*)/); \
+        return m ? m[1] : ''; \
+    })()";
+    let result = eval_in_page(&ws, js).await.ok()?;
+    let raw = result
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = urlencoding::decode(&raw)
+        .map(|v| v.into_owned())
+        .unwrap_or(raw);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(decoded.trim().as_bytes())
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// 向 CDP 页面依次发多条命令（每条独立 id），返回与输入同序的 result 列表。
 ///
 /// 用于「不重开连接就能读 Cookie / 写 Cookie / 发请求」的组合动作。
-async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
-    use futures_util::{SinkExt, StreamExt};
+async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {    use futures_util::{SinkExt, StreamExt};
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("CDP 连接失败: {e}"))?;
@@ -1016,7 +1051,7 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     // 冷启首页要 7~8 秒，所以「加载中就判死」会把合法的写请求全挡掉——
     // 那是比原来的 403 更坏的回归。这里给一次 1.5s 后的重采样，
     // 仍在`complete`状态下缺 SDK 才认定页面真的不对。
-    if let Err((href, detail)) = proxy_page_signs(&probe) {
+    if let Err((href0, detail0)) = proxy_page_signs(&probe) {
         let recheck_js = "JSON.stringify({ \
             has_sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK), \
             has_argus: !!(window.byted_acrawler || window.bytedAcrawler), \
@@ -1037,6 +1072,10 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
                  写请求会被判为伪造。请关闭代理窗后重试，让它重新加载首页"
             ));
         }
+        // 首次采样缺 SDK、1.5s 后恢复：只记一行，方便确认「冷启瞬时缺失」而不是换页。
+        eprintln!(
+            "[page_proxy] 代理页 SDK 冷启瞬时缺失（{detail0} href={href0}），1.5s 后已恢复"
+        );
     }
 
     let js = format!(

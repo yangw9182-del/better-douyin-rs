@@ -327,7 +327,7 @@ pub(crate) fn reconcile_relation_signer(cfg: &mut crate::config::Config, fresh: 
 /// 新会话只带新结构时，旧实现取不到票 → `stale` 恒为 false → 新会话配旧 signer 旧票，
 /// 写请求被服务端判「票不对」→ 先回滑块再降级会话（实测点一次赞当场踢掉会话）。
 /// 所以这里新旧都认；返回的票用于和 signer 里的 ticket 比对「是否同一批」。
-fn cookie_ticket_of(cookie: &str) -> Option<String> {
+pub(crate) fn cookie_ticket_of(cookie: &str) -> Option<String> {
     for part in cookie.split(';') {
         let part = part.trim();
         if let Some((key, value)) = part.split_once('=') {
@@ -381,6 +381,42 @@ fn signer_from_entries(entries: &[CookieEntry]) -> Option<Value> {
 fn profile_from_entries(entries: &[CookieEntry]) -> Option<Value> {
     let raw = entries.iter().rev().find(|e| e.name == PROFILE_COOKIE)?.value.clone();
     decode_cookie_json(&raw)
+}
+
+/// 从「整条 Cookie 字符串」里解出 `dy_relation_signer`。
+///
+/// 手动录入 / 添加账号 / 切换账号走的是整串 Cookie，而不是 CDP 的 entries。
+/// 如果用户是从浏览器开发者工具复制的，里面通常带 `dy_relation_signer`
+/// （它不是 HttpOnly）。能解出来就用它 —— 它自带与这份 Cookie 同批的 ticket；
+/// 解不出来就交给 `reconcile_relation_signer` 做「宁缺勿混」处理。
+pub(crate) fn signer_from_cookie_string(cookie: &str) -> Option<Value> {
+    for part in cookie.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() == SIGNER_COOKIE {
+            return decode_cookie_json(value);
+        }
+    }
+    None
+}
+
+/// 当前 `relation_signer` 的票是否与 Cookie 同批。
+///
+/// `cookie_ticket_of` 返回 None 表示这份 Cookie 里没有可比的票（老结构 / 未登录），
+/// 无从判定 → 视为「无需修复」，避免把老会话上本来可用的 signer 白白丢掉。
+pub(crate) fn signer_matches_cookie(cfg: &crate::config::Config) -> bool {
+    let Some(cookie_ticket) = cookie_ticket_of(&cfg.cookie) else {
+        return true;
+    };
+    let signer_ticket = cfg
+        .relation_signer
+        .as_ref()
+        .and_then(|v| v.get("ticket"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    signer_ticket == cookie_ticket
 }
 
 /// `POST /api/cookie/browser_login/status_sync`：登录子进程回传 Cookie。
@@ -1013,5 +1049,62 @@ mod tests {
         let fresh = serde_json::json!({ "ticket": "ANY", "ts_sign": "T" });
         reconcile_relation_signer(&mut cfg, Some(&fresh));
         assert!(cfg.relation_signer.is_some());
+    }
+
+    // ── 换 Cookie 的旁路（2026-12-09 线上错配事故的回归锁） ──────────────
+
+    /// 把 signer JSON 按网页版格式塞进 Cookie 串（urlencode(b64(JSON))）。
+    fn signer_cookie_value(value: &Value) -> String {
+        use base64::Engine;
+        let json = value.to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
+        urlencoding::encode(&b64).into_owned()
+    }
+
+    /// 手动录入 / 添加账号 / 切换账号都把整串 Cookie 交给 `signer_from_cookie_string`。
+    /// 粘贴内容自带 `dy_relation_signer` 时必须能解出来 —— 否则这些路径只能清空
+    /// 签名，用户明明贴了一份完整 Cookie 却仍然 403。
+    #[test]
+    fn signer_can_be_parsed_from_raw_cookie_string() {
+        let signer = serde_json::json!({
+            "ticket": "T1", "ts_sign": "TS1", "public_key": "PK",
+            "ecdh_key": "EK", "uid": "UID",
+        });
+        let cookie = format!(
+            "sessionid=abc; dy_relation_signer={}; ttwid=T",
+            signer_cookie_value(&signer)
+        );
+        let got = signer_from_cookie_string(&cookie).expect("应能从整串 Cookie 解出签名");
+        assert_eq!(got.get("ticket").and_then(|v| v.as_str()), Some("T1"));
+    }
+
+    /// 没有 `dy_relation_signer` 时返回 None（由 reconcile 决定清不清）。
+    #[test]
+    fn absent_signer_cookie_yields_none() {
+        assert!(signer_from_cookie_string("sessionid=abc; ttwid=T").is_none());
+    }
+
+    /// `signer_matches_cookie`：同批 true、不同批 false、Cookie 无票视为无需修复。
+    #[test]
+    fn signer_matches_cookie_compares_decoded_ticket() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=SAME", Some("SAME"));
+        assert!(signer_matches_cookie(&cfg));
+
+        cfg.relation_signer = Some(serde_json::json!({ "ticket": "OTHER" }));
+        assert!(!signer_matches_cookie(&cfg));
+
+        cfg.cookie = "sessionid=abc".to_string();
+        assert!(signer_matches_cookie(&cfg), "没有可比票时不应报待修");
+    }
+
+    /// URL 编码形态的 `bd_ticket_guard_ticket` 要与 signer 的原始票判为同批。
+    /// （线上 Cookie 里 `+` `/` `=` 全是编码形态，直接字符串比较会永远不等。）
+    #[test]
+    fn encoded_cookie_ticket_matches_raw_signer_ticket() {
+        let mut cfg = cfg_with("bd_ticket_guard_ticket=hash.a%2Bb%2Fc%3D", Some("hash.a+b/c="));
+        assert!(
+            signer_matches_cookie(&cfg),
+            "解码后同批必须判为同批，否则会误清签名"
+        );
     }
 }

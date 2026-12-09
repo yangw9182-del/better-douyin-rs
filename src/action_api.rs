@@ -717,38 +717,48 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
 
     // ★ 回退分支同样要 webSign：`mix/aweme` 与 `aweme/post` 同属受保护接口族，
     // sign_mode=1（a_bogus）会被 Argus 403，回退也就等于白回退。
-    let mut http_resp = None;
+    //
+    // ★ 2026-12-09：两种模式都要试，但**不能「谁先来就用谁」**：
+    //   - 旧写法 `Ok(resp) if !needs_auth_action() => break` 会在「HTTP 200 +
+    //     status_code 0 + 空列表」时立刻收工，永远轮不到 a_bogus 再试一把
+    //     （与 ⑧「合集偶尔空列表」同一类症状）；
+    //   - 旧写法还会用后一次 `Err` 覆盖前一次「有响应但需认证」的结果，
+    //     最终提示从「被风控」退化成「网络错误」。
+    // 这里按优先级保留**最优**响应：有列表 > 成功但空 > 需认证 > 错误。
+    let mut best: Option<(u8, Result<crate::http::ApiResponse, String>)> = None;
     for sign_mode in [3u8, 1u8] {
-        match client
+        let attempt = client
             .get("/aweme/v1/web/mix/aweme/", params.clone(), &[], None, sign_mode)
-            .await
-        {
-            Ok(resp) if !resp.needs_auth_action() => {
-                http_resp = Some(Ok(resp));
-                break;
+            .await;
+        let (rank, entry) = match attempt {
+            Ok(resp) => {
+                let rank = if resp.needs_auth_action() {
+                    1
+                } else if mix_items(&resp.body).is_empty() {
+                    2
+                } else {
+                    3
+                };
+                (rank, Ok(resp))
             }
-            Ok(resp) => http_resp = Some(Ok(resp)),
-            Err(err) => http_resp = Some(Err(err)),
+            Err(err) => (0, Err(err.to_string())),
+        };
+        if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
+            best = Some((rank, entry));
         }
     }
-    let http_resp: anyhow::Result<crate::http::ApiResponse> =
-        http_resp.unwrap_or_else(|| Err(anyhow::anyhow!("无可用签名模式")));
+    let http_resp: anyhow::Result<crate::http::ApiResponse> = match best {
+        Some((_, Ok(resp))) => Ok(resp),
+        Some((_, Err(err))) => Err(anyhow::anyhow!(err)),
+        None => Err(anyhow::anyhow!("无可用签名模式")),
+    };
     match http_resp
     {
         Ok(resp) => {
             if resp.needs_auth_action() {
                 return auth_error(&resp);
             }
-            let items: Vec<Value> = resp
-                .body
-                .get("aweme_list")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(crate::format::recommended_video)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items = mix_items(&resp.body);
             ok(json!({
                 "success": true,
                 "data": items,
@@ -756,8 +766,23 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
                 "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
             }))
         }
-        Err(err) => fail(format!("获取合集作品失败: {err}")),
+        Err(err) => fail(format!(
+            "获取合集作品失败: {err}（webSign 首次尝试：{}）",
+            if websign_err.is_empty() { "无" } else { &websign_err }
+        )),
     }
+}
+
+/// 把 `mix/aweme` 的 `aweme_list` 归一成前端要的结构。
+fn mix_items(body: &Value) -> Vec<Value> {
+    body.get("aweme_list")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(crate::format::recommended_video)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 某个作者（主页）的合集列表。

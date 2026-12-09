@@ -202,6 +202,10 @@ pub fn router(state: SharedState) -> Router {
             get(download_update).post(download_update),
         )
         .route("/api/config", get(get_config).post(save_config))
+        .route(
+            "/api/relation_signer/heal",
+            get(heal_signer).post(heal_signer),
+        )
         .route("/api/verify_cookie", get(verify_cookie))
         .route("/api/accounts", get(list_accounts))
         .route("/api/accounts/add", post(add_account))
@@ -298,9 +302,55 @@ async fn get_config(State(state): State<SharedState>) -> Response {
     ok(cfg.to_public_json(APP_VERSION))
 }
 
+/// 尽力用「动作代理页面」里页面自己写下的 `dy_relation_signer` 修正 config。
+///
+/// 背景（2026-12-09 实测）：ticket 是**绑定在设备私钥**上的。登录窗与动作代理窗
+/// 共用 `login_data_dir()`，所以代理页 `cryptoSDK` 给出的票就是这份 Cookie 的票；
+/// 而验证窗是独立 profile，它给的签名**永远**不可能与主会话同批。
+///
+/// 一旦 config 里躺着一份外批签名（账号切换 / 手动录入 / 旧版本遗留），
+/// `http.rs::ticket_guard_headers()` 会命中「拒绝混签」护栏，之后每个写请求都
+/// 不带 ticket-guard 六个头 → 服务端回 403。这里让代理页自己产出的签名去修它。
+///
+/// 只在代理页已经在跑时执行：为了修签名去拉起一个 ~300MB 的窗口不值得。
+/// 返回 true 表示「修完后没有待修项」（Cookie 为空，或 signer 已与 Cookie 同批）。
+pub(crate) async fn heal_relation_signer(state: &SharedState) -> bool {
+    {
+        let cfg = state.config.read().await;
+        if cfg.cookie.is_empty() || crate::login_api::signer_matches_cookie(&cfg) {
+            return true;
+        }
+    }
+    // 代理页不在跑就别硬拉窗；等用户真正用动作代理时它会自己起来，届时再修。
+    let Some(fresh) = crate::page_proxy::read_relation_signer().await else {
+        return false;
+    };
+    let mut cfg = state.config.write().await;
+    crate::login_api::reconcile_relation_signer(&mut cfg, Some(&fresh));
+    let in_sync = crate::login_api::signer_matches_cookie(&cfg);
+    if in_sync {
+        eprintln!("[login] 已从动作代理页自愈关系签名（与 Cookie 同批）");
+        let _ = cfg.save();
+    }
+    in_sync
+}
+
+async fn heal_signer(State(state): State<SharedState>) -> Response {
+    let in_sync = heal_relation_signer(&state).await;
+    ok(json!({ "success": true, "in_sync": in_sync }))
+}
+
 async fn save_config(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let mut cfg = state.config.write().await;
     cfg.apply_patch(&payload);
+
+    // ★ 2026-12-09：`relation_signer` 不是前端该写的字段（`to_public_json` 也不暴露它）。
+    // 万一有调用方把一份**别的设备/别的批次**的 signer 塞进 patch，这里必须当场对账：
+    // 票不同批就丢掉。留着它会让 `ticket_guard_headers()` 命中「拒绝混签」护栏，
+    // 之后每个写请求都不带 ticket-guard 六个头 → 服务端 403。
+    if payload.get("relation_signer").is_some() {
+        crate::login_api::reconcile_relation_signer(&mut cfg, None);
+    }
 
     // 前端可能顺带提交 cookie（手动录入）。
     if let Some(cookie) = payload.get("cookie").and_then(|v| v.as_str()) {
@@ -313,6 +363,12 @@ async fn save_config(State(state): State<SharedState>, Json(payload): Json<Value
                 Ok(client) => match http::verify_cookie(&client).await {
                     Ok(user) => {
                         cfg.cookie = cookie.to_string();
+                        // ★ 2026-12-09：换了 Cookie 就必须对账关系签名。
+                        // 手动录入这份 Cookie 的 ticket 与本机 signer 的 ticket 通常不同批，
+                        // 不对账就会留下「新 Cookie + 旧签名」，写请求必然 403 / 烧会话。
+                        // 粘贴内容里若自带 `dy_relation_signer`（浏览器复制常见），优先用它。
+                        let fresh = crate::login_api::signer_from_cookie_string(&cfg.cookie);
+                        crate::login_api::reconcile_relation_signer(&mut cfg, fresh.as_ref());
                         cfg.current_user_profile = user.clone();
                         let sec_uid = format::str_at(&user, "sec_uid").to_string();
                         cfg.current_sec_uid = sec_uid.clone();
@@ -515,6 +571,9 @@ async fn add_account(State(state): State<SharedState>, Json(payload): Json<Value
             let mut cfg = state.config.write().await;
             upsert_account(&mut cfg, &sec_uid, &nickname, &avatar, &cookie, true);
             cfg.cookie = cookie;
+            // ★ 2026-12-09：与 save_config 同理，换 Cookie 必须对账关系签名。
+            let fresh = crate::login_api::signer_from_cookie_string(&cfg.cookie);
+            crate::login_api::reconcile_relation_signer(&mut cfg, fresh.as_ref());
             cfg.current_sec_uid = sec_uid.clone();
             cfg.current_user_profile = user;
             let _ = cfg.save();
@@ -537,11 +596,21 @@ async fn switch_account(State(state): State<SharedState>, Json(payload): Json<Va
         return fail("账号不存在");
     };
     cfg.cookie = account.cookie.clone();
+    // ★ 2026-12-09：切换账号 = 换了一整套票，旧 signer 必然不同批，必须对账。
+    // 账号里存的 Cookie 若自带 `dy_relation_signer` 就采用（同批），否则丢弃旧签名。
+    let fresh = crate::login_api::signer_from_cookie_string(&cfg.cookie);
+    crate::login_api::reconcile_relation_signer(&mut cfg, fresh.as_ref());
     cfg.current_sec_uid = sec_uid;
     let _ = cfg.save();
     let nickname = account.nickname.clone();
     drop(cfg);
     *state.client.write().await = None;
+    // 动作代理窗里还是上一个账号的 Cookie / 页面签名，这里顺手尝试用当前页面
+    // 自愈一次（同批才会被采纳，不同批会被 reconcile 拒绝）。
+    let heal_state = state.clone();
+    tokio::spawn(async move {
+        crate::api::heal_relation_signer(&heal_state).await;
+    });
     ok(json!({ "success": true, "message": "已切换账号", "nickname": nickname }))
 }
 
@@ -557,6 +626,9 @@ async fn delete_account(State(state): State<SharedState>, Query(query): Query<BT
         cfg.current_sec_uid = String::new();
         cfg.cookie = String::new();
         cfg.current_user_profile = json!({});
+        // Cookie 清空了，`cookie_ticket_of` 会返回 None（无从比对），reconcile 不会
+        // 主动清 —— 这里必须显式清掉，否则留下的是上一个账号的签名。
+        cfg.relation_signer = None;
     }
     let _ = cfg.save();
     drop(cfg);
