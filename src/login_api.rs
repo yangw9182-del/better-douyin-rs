@@ -96,6 +96,23 @@ pub(crate) fn is_action_proxy_child() -> bool {
         && LOGIN_CHILD.lock().unwrap().is_some()
 }
 
+/// 用户正在扫码的登录窗是否在跑（**不是**动作代理窗）。
+///
+/// ★ 2026-12-09：`ensure_action_proxy` 在代理窗缺失时原来无条件
+/// `cancel_login_child()` 再拉起代理窗 —— 如果这时用户正开着扫码窗，
+/// 窗口会被当场杀掉。用户看到的就是「登录页突然消失 / 反复刷新」。
+/// 代理冷启必须避让用户登录窗（代理窗按需再起即可，扫码机会只有一次）。
+pub(crate) fn user_login_window_running() -> bool {
+    if ACTION_PROXY_CHILD.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let mut guard = LOGIN_CHILD.lock().unwrap();
+    let Some(child) = guard.as_mut() else {
+        return false;
+    };
+    matches!(child.try_wait(), Ok(None))
+}
+
 fn emit(state: &SharedState, event: &str, message: &str, cookie_set: bool) {
     crate::socket_io::broadcast(
         &state.hub,

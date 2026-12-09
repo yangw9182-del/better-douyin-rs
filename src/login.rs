@@ -479,12 +479,38 @@ struct Shared {
 fn reset_login_profile_cookies() {
     let dir = login_data_dir();
     let network = dir.join("EBWebView").join("Default").join("Network");
-    for name in ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
-        let path = network.join(name);
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+    let names = ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"];
+    // ★ 2026-12-09：WebView2 进程刚被 kill 时，Cookie DB 的文件句柄还没释放，
+    //   `remove_file` 会以 ERROR_SHARING_VIOLATION 失败。旧实现用 `let _ =` 吞掉错误，
+    //   于是「清空 profile」实际上没清 —— 上一次会话（哪怕是已失效的）留在了窗口里：
+    //   页面显示已登录、verify 每 1.5s 回「登录已失效」、而 sessionid 是 HttpOnly
+    //   （autoclick 读不到 → 判定未登录）→ 弹层关了又开，就是用户报的
+    //   「登录页一直刷新」。现在重试到文件真的消失（最多 ~15s），失败也打日志。
+    for attempt in 0..60 {
+        let mut busy: Option<String> = None;
+        for name in names {
+            let path = network.join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => busy = Some(format!("{name}: {err}")),
+            }
         }
+        if busy.is_none() {
+            if attempt > 0 {
+                eprintln!(
+                    "[login] 已清空登录 profile 的 Cookie DB（第 {} 次重试后成功）",
+                    attempt + 1
+                );
+            }
+            return;
+        }
+        if attempt == 0 {
+            eprintln!("[login] Cookie DB 仍被占用，等待 WebView2 释放句柄…（{busy:?}）");
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
+    eprintln!("[login] 警告：Cookie DB 15s 内仍被占用，旧登录态可能残留在登录窗里");
 }
 
 /// 跑登录窗口，阻塞到登录完成 / 取消 / 超时。

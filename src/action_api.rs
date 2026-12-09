@@ -176,6 +176,14 @@ pub(crate) async fn ensure_action_proxy() -> bool {
     if crate::page_proxy::page_target_ws_blocking().is_some() {
         return true;
     }
+    // ★ 2026-12-09：用户正在扫码的登录窗绝不能为「起代理窗」让路 ——
+    // 旧实现这里无条件 cancel_login_child()，用户开着登录窗时一旦有读/写接口
+    // 触发代理冷启，扫码窗就被杀掉（表现为「登录页反复消失/刷新」）。
+    // 代理窗按需再起；扫码机会只有一次，优先保登录窗。
+    if crate::login_api::user_login_window_running() {
+        eprintln!("[action] 用户登录窗正在运行，跳过动作代理冷启（避免杀掉扫码窗口）");
+        return false;
+    }
     crate::login_api::cancel_login_child();
     if crate::login_api::spawn_action_proxy(7200).is_none() {
         return false;
