@@ -1475,11 +1475,12 @@ pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
 /// ★ 2026-11-29 实测：`msg_read_switch` 只需要 `device_platform/aid/channel` 三个 query
 /// 即可回 `err_code:0`，**不需要 a_bogus**；但必须带登录 Cookie，所以仍要走页面上下文。
 pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String> {
+    // 守卫先于 ws_or_spawn：IM 链路同样会冷启，冷启期间不能被空闲回收打断。
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
-    let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body_json).map_err(|e| e.to_string())?;
@@ -1531,11 +1532,12 @@ pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String>
 /// 页面里裸 `fetch` 必 `TypeError: Failed to fetch`（详见 `eval_with_cors_override`）。
 /// 所以这里也必须走 CORS 头注入路径，否则置顶请求永远到不了服务端。
 pub async fn page_post_protobuf(url: &str, body: &[u8]) -> Result<Value, String> {
+    // 守卫先于 ws_or_spawn：IM 链路同样会冷启，冷启期间不能被空闲回收打断。
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
-    let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let b64 = base64_encode(body);
@@ -1626,12 +1628,12 @@ pub async fn page_post_protobuf_bytes(
 ) -> Result<Vec<u8>, String> {
     let trace = std::env::var("BD_IM_TRACE").ok().as_deref() == Some("1");
     if trace { eprintln!("[page_proxy] enter url={url} bodylen={}", body.len()); }
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
     if trace { eprintln!("[page_proxy] ws ready"); }
-    let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     if trace { eprintln!("[page_proxy] session ensured"); }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;

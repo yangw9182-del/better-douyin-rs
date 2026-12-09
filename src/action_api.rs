@@ -188,8 +188,16 @@ pub(crate) async fn ensure_action_proxy() -> bool {
     // ★ 2026-12-09：冷启期间禁止空闲回收插手（空闲阈值 5s，回收线程 1s 一跳，
     // 否则刚 spawn 出的窗会在「窗在跑但 LAST_USE 还是 None」时被杀掉）。
     crate::page_proxy::set_proxy_spawning(true);
+    // 失败的每一条早退路径都必须清标记，否则回收线程会被永久禁掉（代理窗再也
+    // 回收不了）。所以用个 guard 兜住所有 return。
+    struct SpawnFlagGuard;
+    impl Drop for SpawnFlagGuard {
+        fn drop(&mut self) {
+            crate::page_proxy::set_proxy_spawning(false);
+        }
+    }
+    let _flag = SpawnFlagGuard;
     if crate::login_api::spawn_action_proxy(7200).is_none() {
-        crate::page_proxy::set_proxy_spawning(false);
         return false;
     }
     // 最多等 ~40s：CDP 9233 target 出现 + 页面加载 + Cookie 种入。
@@ -215,7 +223,7 @@ pub(crate) async fn ensure_action_proxy() -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         crate::page_proxy::mark_proxy_use();
     }
-    crate::page_proxy::set_proxy_spawning(false);
+    // SPAWNING 由 `_flag` 的 Drop 清掉（见上）。
     ok
 }
 
