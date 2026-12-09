@@ -826,12 +826,19 @@ async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, St
     Err("CDP 连接提前关闭".into())
 }
 
-/// 这些错误说明「代理页没登录」，而不是签名/参数问题。
+/// 这些错误说明「代理页没登录」——只有明确的未登录信号才算，不能把
+/// `Failed to fetch`（导航中的瞬态网络错误）也算进来，否则会误判成登录问题。
 fn looks_logged_out(msg: &str) -> bool {
-    msg.contains("用户未登录")
-        || msg.contains("status_code=8")
-        || msg.contains("Failed to fetch")
-        || msg.contains("空 body")
+    msg.contains("未登录") || msg.contains("status_code=8")
+}
+
+/// 导航/冷启期的瞬态页面错误：重试即可，和「未登录」是两回事。
+///
+/// ★ 2026-12-09 实测：冷启时首页还在加载（`ready=loading`），页面内 fetch 会抛
+/// `TypeError: Failed to fetch`；把它归进「未登录」会让重试预算被补种逻辑吃掉，
+/// 单次写请求在第 2 次就放弃。
+fn is_transient_page_error(msg: &str) -> bool {
+    is_transient_cdp_error(msg) || msg.contains("Failed to fetch") || msg.contains("空 body")
 }
 
 /// 把 `config.cookie` 通过 CDP 种进代理页。
@@ -1668,7 +1675,7 @@ fn parse_result(v: &Value) -> Result<Value, String> {
 async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
     let mut last = String::new();
     let mut seeded = false;
-    for attempt in 0..4u32 {
+    for attempt in 0..8u32 {
         // ★ 2026-12-09：`page_fetch` 也可能因为导航中 eval 被打断而回
         // `CDP error: Execution context was destroyed`（冷启时 SDK 门禁的
         // 轮询/reload 就会触发导航）。这类错误是瞬态的，而本条路径只服务
@@ -1677,17 +1684,12 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
         let raw = match page_fetch(url, body).await {
             Ok(v) => v,
             Err(err) => {
-                if is_transient_cdp_error(&err) {
-                    last = err;
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    continue;
-                }
                 if looks_logged_out(&err) && !seeded {
                     // 代理页未登录（独立 profile / 注入失败）→ 用主进程持有的
-                    // CDP 把 config.cookie 灌进去再重试一次。
+                    // CDP 把 config.cookie 灌进去再重试。
                     seeded = true;
-                    match page_target_ws().await {
-                        Some(ws) => match seed_proxy_cookies(&ws).await {
+                    if let Some(ws) = page_target_ws().await {
+                        match seed_proxy_cookies(&ws).await {
                             Ok(n) => {
                                 eprintln!("[page_proxy] 代理页未登录（{err}），已补种 {n} 条 Cookie 后重试");
                                 last = err;
@@ -1695,11 +1697,18 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                                 continue;
                             }
                             Err(e) => eprintln!("[page_proxy] 补种 Cookie 失败: {e}"),
-                        },
-                        None => eprintln!("[page_proxy] 补种 Cookie 失败: 代理页不可用"),
+                        }
+                    } else {
+                        eprintln!("[page_proxy] 补种 Cookie 失败: 代理页不可用");
                     }
+                    return Err(err);
                 }
-                return Err(err);
+                if !is_transient_page_error(&err) {
+                    return Err(err);
+                }
+                last = err;
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                continue;
             }
         };
         match parse_result(&raw) {
@@ -1713,11 +1722,7 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                 return Ok(parsed);
             }
             Err(err) => {
-                if !looks_logged_out(&err) {
-                    return Err(err);
-                }
-                // 未登录/空 body：先尝试补种一次 Cookie，再按原节奏重试。
-                if !seeded {
+                if looks_logged_out(&err) && !seeded {
                     seeded = true;
                     if let Some(ws) = page_target_ws().await {
                         match seed_proxy_cookies(&ws).await {
@@ -1727,6 +1732,12 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                             Err(e) => eprintln!("[page_proxy] 补种 Cookie 失败: {e}"),
                         }
                     }
+                    last = err;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    continue;
+                }
+                if !is_transient_page_error(&err) {
+                    return Err(err);
                 }
                 last = err;
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
