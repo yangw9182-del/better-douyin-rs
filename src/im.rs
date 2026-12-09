@@ -328,8 +328,10 @@ pub(crate) fn im_common_headers(cookie: &str, fp: Option<&crate::page_proxy::Pag
 /// protobuf 帧的 headers（字段 15）。缺这三个头服务端回 `{"decision":"KICK"}`。
 ///
 /// 端点：`GET https://www.douyin.com/passport/safe/get_identity_security_token/`
-///　参数：`aid=6383&scene=web_im&auto_retry_req=0&skip_verify=false
-///　　　　　&identity_token_force_get_tag=0`
+///　参数：`passport_jssdk_version=4.2.3&passport_jssdk_type=lite
+///　　　　　&is_from_ttaccountsdk=1&aid=6383&language=zh&scene=web_im
+///　　　　　&auto_retry_req=0&skip_verify=false&identity_token_force_get_tag=0
+///　　　　　&biz_trace_id=<hex>&id_token_version=1.2.10`
 /// 成功响应：`{"identity_security_token":"...","device_id":"..."}` →
 ///　　`identity_security_param = JSON.stringify({"token": token})`
 ///
@@ -340,9 +342,24 @@ pub(crate) fn im_common_headers(cookie: &str, fp: Option<&crate::page_proxy::Pag
 /// 这些分支我们不自动破解，只把**可读的原因**回传出去，让用户知道该做什么。
 async fn identity_security_headers() -> Vec<(String, String)> {
     const PATH: &str = "/passport/safe/get_identity_security_token/";
+    // ★★★ 2026-12-10 实测纠偏：`error_code:4031`「您正在尝试访问的网站存在安全风险」
+    // **不是**出口 IP 风控，而是缺了 `is_from_ttaccountsdk=1`。
+    //
+    // 在同一台机器、同一个真实 douyin.com 页面上下文、同一份 Cookie 下做二分：
+    //   aid+scene+auto_retry_req+skip_verify+identity_token_force_get_tag → 4031（3/3）
+    //   + passport_jssdk_version=4.2.3                                    → 4031（3/3）
+    //   + id_token_version=1.2.10 / biz_trace_id / language / jssdk_type  → 4031（3/3）
+    //   + is_from_ttaccountsdk=1                                          → 200 + token
+    // 只加这一个参数就从 4031 变成 200，说明 passport 把「不带该标记」的请求当成
+    // 非 ttaccountsdk 调用方直接拒；此前「换网络/关代理」的结论是误诊（裸 HTTP
+    // 不带 Cookie 时同一 URL 返回的是 `3 缺少参数`，也不是 4031）。
+    // 参数集对齐 better-douyin-py `get_im_identity_security_token()`。
+    let trace_id = format!("{:08x}", now_ms() as u32);
     let url = format!(
-        "https://www.douyin.com{PATH}?aid=6383&scene=web_im&auto_retry_req=0\
-         &skip_verify=false&identity_token_force_get_tag=0"
+        "https://www.douyin.com{PATH}?passport_jssdk_version=4.2.3&passport_jssdk_type=lite\
+         &is_from_ttaccountsdk=1&aid=6383&language=zh&scene=web_im&auto_retry_req=0\
+         &skip_verify=false&identity_token_force_get_tag=0&biz_trace_id={trace_id}\
+         &id_token_version=1.2.10"
     );
     // 必须先走页面上下文：该端点是 secureSdk 的 provider 路径，只有页面里
     // 被劫持的 fetch 才会带上 `bd-ticket-guard-*` 那套签名头。
@@ -362,16 +379,24 @@ async fn identity_security_headers() -> Vec<(String, String)> {
     let http_status = resp.get("http_status").and_then(|v| v.as_u64()).unwrap_or(0);
     let body_text = resp.get("body").and_then(|v| v.as_str()).unwrap_or("");
     let parsed: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
-    let token = parsed
-        .get("identity_security_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let device_id = parsed
-        .get("device_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // ★ 2026-12-10 实测：token 在 **`data` 里**，不在顶层。
+    // 成功响应实体（页面上下文实测原样）：
+    //   {"data":{"decision":"","device_id":"7710860573697869348",
+    //            "identity_security_token":"Cj2uDyJHuCvvoTAcEZWtow...195 字符"},
+    //    "message":"success"}
+    // 原来只读顶层 ⇒ 200 也拿不到 token，会落进下面「失败」分支按 http_200 报错。
+    // 为兼容其它形态，先读 `data.*`，读不到再退回顶层。
+    let field = |name: &str| -> String {
+        parsed
+            .get("data")
+            .and_then(|d| d.get(name))
+            .and_then(|v| v.as_str())
+            .or_else(|| parsed.get(name).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string()
+    };
+    let token = field("identity_security_token");
+    let device_id = field("device_id");
     if !token.is_empty() {
         let param = serde_json::to_string(&json!({ "token": token })).unwrap_or_default();
         return vec![
@@ -1029,14 +1054,13 @@ pub async fn send_text(
     if identity_headers.is_empty() {
         let reason = IDENTITY_FAIL.with(|cell| cell.borrow().clone());
         let hint = match reason.as_str() {
-            // 实测：出口 IP 在境外（本机是香港数据中心 82.152.166.250）时，
-            // passport 一律回 4031「已阻止此次访问」，并且**不带**
-            // x-tt-verify-passport-decision —— 即不是「等用户过验证」，
-            // 而是该网络出口被直接拒绝。改代码、改 Cookie、换 UA 都无效。
+            // ★ 2026-12-10 纠偏：4031 此前被当成「出口 IP 被风控」，实测证伪 ——
+            // 同一台机器、同一个页面、同一份 Cookie，只把 `is_from_ttaccountsdk=1`
+            // 补上就从 4031 变成 200。现在参数已对齐，正常不该再看到这条；
+            // 真出现说明服务端对该会话另有限制，不能再误导用户去关代理。
             "blocked_region" => {
-                "抖音拒绝了当前网络出口（服务端风控 error_code=4031，未要求验证）。\
-                 请关闭代理 / 切换到国内网络后重启应用重试 —— \
-                 这是网络侧限制，应用内无法绕过。"
+                "抖音拒绝签发私信身份令牌（error_code=4031）。这通常说明该会话的安全\
+                 上下文不被信任，请先在设置里重新打开登录窗口完成一次登录，再发送。"
             }
             "need_verify" => {
                 "抖音要求先完成一次安全验证。请点「重新登录」在登录窗口里完成滑块验证后再发送。"

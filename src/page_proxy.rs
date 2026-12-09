@@ -487,6 +487,31 @@ async fn eval_with_cors_override(
             .unwrap_or(0)
     );
     let wrapped = wrap_with_dup_guard(expression, &nonce, url_pattern);
+    // ★ 2026-12-10 实测：冷启时 `Page.navigate` 的第二枪会把页面从
+    // `https://www.douyin.com/` 打到 `?recommend=1`，中间有一段时间目标是
+    // `about:blank`。在 opaque origin 上发跨域 fetch 必然立刻抛
+    // `TypeError: Failed to fetch` —— 请求根本没出进程。这里先确认页面真在
+    // douyin 源上再发，比让 fetch 自己去撞快得多，也避免把「页面还没站稳」
+    // 误报成「动作代理不可用」。
+    for _ in 0..3 {
+        let origin_js = "JSON.stringify({o: String(location.origin), h: String(document.readyState)})";
+        let ok = matches!(
+            eval_in_page(ws_url, origin_js).await,
+            Ok(v) if v
+                .get("result")
+                .and_then(|x| x.get("value"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.contains("douyin.com"))
+                .unwrap_or(false)
+        );
+        if ok {
+            break;
+        }
+        eprintln!("[page_proxy] 代理页还没落到抖音源（about:blank/其它域），等就绪后再发写请求");
+        if !wait_page_ready(ws_url, std::time::Duration::from_secs(30)).await {
+            break;
+        }
+    }
     const ATTEMPTS: u32 = 3;
     for attempt in 0..ATTEMPTS {
         match eval_with_cors_override_once(ws_url, url_pattern, origin, &wrapped).await {
@@ -497,11 +522,30 @@ async fn eval_with_cors_override(
                 return Ok(v);
             }
             Err(err) => {
-                if !is_transient_cdp_error(&err) || attempt + 1 >= ATTEMPTS {
+                // ★ 2026-12-10 实测：冷启首条**写帧**也会抛 `TypeError: Failed to fetch`。
+                //
+                // 采样（`_idtok_page.py`，同一窗口）：5.7s `Failed to fetch` +
+                // `href=about:blank` → 7.1s 同一 URL 200。也就是说 `wait_page_ready`
+                // 通过之后页面还会再软导航一次（实测落到 `?recommend=1`），
+                // 落在导航窗口里的 fetch 直接被浏览器判成网络层失败 —— 请求根本
+                // 没出进程，**不是**「服务端收到了但应答丢了」。
+                //
+                // 这类失败原先只有 `is_transient_cdp_error` 会重跑，页面侧的
+                // `Failed to fetch` 一次就把整条私信判死（用户看到「动作代理不可用」）。
+                // 现在把 `is_transient_page_error` 也算作瞬态：它只匹配
+                // Failed to fetch / 空 body / 缺少安全 SDK / 非真实抖音页面 / 导航类，
+                // 全都是「请求没送出去」的形态。
+                //
+                // 唯一不重跑的页面侧终态是 `{__dup_guard:'started'}`
+                // （`eval_with_cors_override_once` 已经把它转成
+                //  「请求已从页面发出，但应答被页面导航打断…」），那条文案不含上述
+                // 任何关键词，因此不会被这里误重发。
+                let retryable = is_transient_page_error(&err) || is_transient_cdp_error(&err);
+                if !retryable || attempt + 1 >= ATTEMPTS {
                     return Err(err);
                 }
                 eprintln!(
-                    "[page_proxy] 页面上下文被导航销毁（{err}），等页面就绪后重跑第 {} 次",
+                    "[page_proxy] 页面请求被中断（{err}），等页面就绪后重跑第 {} 次（请求未送达，不构成重复提交）",
                     attempt + 1
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(
@@ -536,6 +580,9 @@ fn wrap_with_dup_guard(expression: &str, nonce: &str, url_pattern: &str) -> Stri
            const N = {nonce_lit}; \
            const P = {prefix_lit}; \
            const jp = (s, d) => {{ try {{ return JSON.parse(s); }} catch (e) {{ return d; }} }}; \
+           /* about:blank 这类 opaque origin 上访问 sessionStorage 会直接抛
+              SecurityError，必须包起来 —— 冷启首枪恰好就在这个状态。 */ \
+           const get = (k) => {{ try {{ return sessionStorage.getItem(k); }} catch (e) {{ return null; }} }}; \
            const put = (o) => {{ \
              try {{ \
                sessionStorage.setItem(K + N, JSON.stringify(o)); \
@@ -545,18 +592,34 @@ fn wrap_with_dup_guard(expression: &str, nonce: &str, url_pattern: &str) -> Stri
                sessionStorage.setItem(IDX, JSON.stringify(idx)); \
              }} catch (e) {{}} \
            }}; \
-           const prev = jp(sessionStorage.getItem(K + N), null); \
+           const prev = jp(get(K + N), null); \
            if (prev && prev.n === N) {{ \
-             if (Object.prototype.hasOwnProperty.call(prev, 'r')) {{ return prev.r; }} \
-             if (prev.s) {{ return JSON.stringify({{ __dup_guard: 'started' }}); }} \
+             if (Object.prototype.hasOwnProperty.call(prev, 'r')) {{ \
+               /* 上一次的失败是否**可证明没出进程**：调用 fetch 时页面还不在真实
+                  抖音源上（about:blank 的 opaque origin / 其它域），浏览器不会
+                  发起跨域请求，只会立刻抛 TypeError。这种失败重发不构成重复提交，
+                  清掉记录让这一枪真的重跑。来源正常（https://www.douyin.com）时
+                  一律沿用缓存结果，绝不重发非幂等请求。 */ \
+               const badO = typeof prev.o === 'string' \
+                 && (prev.o === 'null' || prev.o === '' || prev.o.indexOf('douyin.com') < 0); \
+               const netFail = typeof prev.r === 'string' \
+                 && (prev.r.indexOf('Failed to fetch') >= 0 || prev.r.indexOf('Failed to parse URL') >= 0); \
+               if (badO && netFail) {{ \
+                 try {{ sessionStorage.removeItem(K + N); }} catch (e) {{}} \
+               }} else {{ return prev.r; }} \
+             }} else if (prev.s) {{ return JSON.stringify({{ __dup_guard: 'started' }}); }} \
            }} \
+           let seenO = ''; \
            const origFetch = window.fetch; \
            if (typeof origFetch === 'function') {{ \
              window.fetch = function (input) {{ \
                try {{ \
                  const u = typeof input === 'string' ? input \
                    : (input && typeof input.url === 'string' ? input.url : ''); \
-                 if (u.indexOf(P) === 0) put({{ n: N, s: 1 }}); \
+                 if (u.indexOf(P) === 0) {{ \
+                   seenO = String(location.origin); \
+                   put({{ n: N, s: 1, o: seenO }}); \
+                 }} \
                }} catch (e) {{}} \
                return origFetch.apply(this, arguments); \
              }}; \
@@ -566,7 +629,7 @@ fn wrap_with_dup_guard(expression: &str, nonce: &str, url_pattern: &str) -> Stri
            catch (e) {{ out = JSON.stringify({{ error: String(e) }}); }} \
            finally {{ if (typeof origFetch === 'function') {{ window.fetch = origFetch; }} }} \
            if (typeof out !== 'string') {{ out = JSON.stringify(out); }} \
-           put({{ n: N, r: out }}); \
+           put({{ n: N, r: out, o: seenO }}); \
            return out; \
          }})()"
     )
