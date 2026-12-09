@@ -955,6 +955,50 @@ async fn probe_page_signs(ws: &str) -> Option<Value> {
     serde_json::from_str::<Value>(txt).ok()
 }
 
+/// 导航类 CDP 错误：页面正在导航/重载，旧的执行上下文被销毁。
+///
+/// ★ 2026-12-09 实测（冷启单次点赞）：SDK 门禁的轮询 + `location.reload()`
+/// 兜底本身会触发导航，而 `Runtime.evaluate` 恰好在导航瞬间发出，于是回
+/// `{"code":-32000,"message":"Execution context was destroyed."}`。
+/// 这类错误**不代表页面有问题**：等新上下文建立后重发同一条 eval 就会成功。
+/// 与之相对，`status_code≠0`、HTTP 非 200、页面脚本自身抛异常都不是瞬态的，
+/// 不能重试（否则会把真正的风控响应重放成更多可疑请求）。
+fn is_transient_cdp_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("execution context was destroyed")
+        || m.contains("cannot find context")
+        || m.contains("inspected target navigated")
+        || m.contains("target closed")
+        || m.contains("session closed")
+        || m.contains("cdp 连接提前关闭")
+        || m.contains("cdp 连接失败")
+}
+
+/// 带瞬态重试的 `eval_in_page`。只在导航类错误上重试，其余错误立刻返回。
+///
+/// 用途限制：**只读探针**（登录态探测、签名能力采样）。写操作请求不要用它，
+/// 因为「上下文被销毁」时无法判断 fetch 是否已经发出，重试可能造成重复提交。
+async fn eval_in_page_retry(ws_url: &str, expression: &str, attempts: u32) -> Result<Value, String> {
+    let attempts = attempts.max(1);
+    let mut last = String::new();
+    for i in 0..attempts {
+        match eval_in_page(ws_url, expression).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !is_transient_cdp_error(&e) {
+                    return Err(e);
+                }
+                last = e;
+                if i + 1 < attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(300 + 250 * i as u64))
+                        .await;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 /// 在页面里执行一次写操作 fetch，返回解析后的 `{http_status, body|error}`。
 ///
 /// ★ 安全门禁（2026-11-20 实测教训）：自动拉起的新窗口可能还在初始化（Cookie 注入
@@ -1028,7 +1072,7 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
             return JSON.stringify({ error: String(e) }); \
         } \
     })()";
-    let probe_result = eval_in_page(&ws, probe_js).await?;
+    let probe_result = eval_in_page_retry(&ws, probe_js, 5).await?;
     let probe_text = probe_result
         .get("result")
         .and_then(|v| v.get("value"))
@@ -1529,12 +1573,27 @@ fn parse_result(v: &Value) -> Result<Value, String> {
 async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
     let mut last = String::new();
     for attempt in 0..3u32 {
-        let raw = page_fetch(url, body).await?;
+        // ★ 2026-12-09：`page_fetch` 也可能因为导航中 eval 被打断而回
+        // `CDP error: Execution context was destroyed`（冷启时 SDK 门禁的
+        // 轮询/reload 就会触发导航）。这类错误是瞬态的，而本条路径只服务
+        // **幂等**写操作，所以在这里一并重试；`comment_publish` 不走这里，
+        // 仍保持单发、不重试。
+        let raw = match page_fetch(url, body).await {
+            Ok(v) => v,
+            Err(err) => {
+                if !is_transient_cdp_error(&err) {
+                    return Err(err);
+                }
+                last = err;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         match parse_result(&raw) {
             Ok(parsed) => {
                 if attempt > 0 {
                     eprintln!(
-                        "[page_proxy] 代理窗冷启首帧空 body，第 {} 次重试后成功",
+                        "[page_proxy] 代理窗冷启首帧失败，第 {} 次重试后成功",
                         attempt
                     );
                 }
