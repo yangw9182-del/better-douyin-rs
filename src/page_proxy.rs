@@ -1463,6 +1463,44 @@ fn parse_result(v: &Value) -> Result<Value, String> {
     Ok(parsed)
 }
 
+/// 页面 fetch + 解析，**只对「冷启首帧空 body」重试**。
+///
+/// ★ 2026-12-09 实测：代理窗被空闲回收（300s）后，第一条写请求会拿到
+/// `HTTP 200 + 空 body` —— 页面此时还在 interactive→complete 之间，fetch 被
+/// 中止或 302 到空响应。紧接着同一请求再发一次就正常（`status_code:0`）。
+/// 用户体验就是「第一次点没反应，再点一次才行」，而首帧失败还会让上层误判
+/// 「风控/需要验证」。这里对这种**唯一的瞬时失败**重试 2 次（间隔 1.2s）；
+/// 其它错误（HTTP 非 200、status_code≠0、脚本异常）一律不重试，避免把
+/// 真正的风控响应重放成更多可疑请求。
+///
+/// 只用于**幂等**写操作（点赞/收藏/关注/不感兴趣/评论点赞）。发布评论这类
+/// 不幂等的请求不要用它。
+async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        let raw = page_fetch(url, body).await?;
+        match parse_result(&raw) {
+            Ok(parsed) => {
+                if attempt > 0 {
+                    eprintln!(
+                        "[page_proxy] 代理窗冷启首帧空 body，第 {} 次重试后成功",
+                        attempt
+                    );
+                }
+                return Ok(parsed);
+            }
+            Err(err) => {
+                if !err.contains("空 body") {
+                    return Err(err);
+                }
+                last = err;
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// 页面上下文 GET，**返回响应头**（`page_fetch_get` 只给 body，读不到
 /// `x-tt-verify-passport-decision` 这类「要不要二次验证」的信号）。
 ///
@@ -1603,7 +1641,8 @@ pub async fn digg(aweme_id: &str, liked: bool) -> Result<Value, String> {
     let typ = if liked { "1" } else { "0" };
     let url = query_url("/aweme/v1/web/commit/item/digg/").await;
     let body = form_body(&[("aweme_id", aweme_id), ("item_type", "0"), ("type", typ)]);
-    parse_result(&page_fetch(&url, &body).await?)
+    page_fetch_parsed(&url, &body)
+        .await
         .map(|parsed| json!({ "success": true, "liked": liked, "aweme_id": aweme_id, "detail": parsed }))
 }
 
@@ -1612,7 +1651,8 @@ pub async fn collect(aweme_id: &str, collected: bool) -> Result<Value, String> {
     let action = if collected { "1" } else { "0" };
     let url = query_url("/aweme/v1/web/aweme/collect/").await;
     let body = form_body(&[("aweme_id", aweme_id), ("action", action)]);
-    parse_result(&page_fetch(&url, &body).await?)
+    page_fetch_parsed(&url, &body)
+        .await
         .map(|parsed| json!({ "success": true, "collected": collected, "aweme_id": aweme_id, "detail": parsed }))
 }
 
@@ -1625,7 +1665,8 @@ pub async fn follow(user_id: &str, follow: bool) -> Result<Value, String> {
         ("sec_user_id", user_id),
         ("type", typ),
     ]);
-    parse_result(&page_fetch(&url, &body).await?)
+    page_fetch_parsed(&url, &body)
+        .await
         .map(|parsed| json!({ "success": true, "follow": follow, "user_id": user_id, "detail": parsed }))
 }
 
@@ -1633,7 +1674,8 @@ pub async fn follow(user_id: &str, follow: bool) -> Result<Value, String> {
 pub async fn dislike(aweme_id: &str) -> Result<Value, String> {
     let url = query_url("/aweme/v1/web/commit/item/dislike/").await;
     let body = form_body(&[("aweme_id", aweme_id), ("item_type", "0"), ("type", "1")]);
-    parse_result(&page_fetch(&url, &body).await?)
+    page_fetch_parsed(&url, &body)
+        .await
         .map(|parsed| json!({ "success": true, "aweme_id": aweme_id, "detail": parsed }))
 }
 
@@ -1655,7 +1697,8 @@ pub async fn comment_digg(aweme_id: &str, comment_id: &str, liked: bool) -> Resu
         typ,
     );
     let body = String::new();
-    parse_result(&page_fetch(&url, &body).await?)
+    page_fetch_parsed(&url, &body)
+        .await
         .map(|parsed| json!({ "success": true, "liked": liked, "comment_id": comment_id, "detail": parsed }))
 }
 
