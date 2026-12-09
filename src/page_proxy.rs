@@ -1102,6 +1102,37 @@ async fn probe_page_signs(ws: &str) -> Option<Value> {
     serde_json::from_str::<Value>(txt).ok()
 }
 
+/// 等代理页「能发跨域 fetch」就绪：`securitySDK.cryptoSDK` + Argus 都在，且
+/// `readyState` 到了 interactive 之后。
+///
+/// ★ 2026-12-10 实测（冷启第一条私信读）：`ws_or_spawn` 只看 CDP target 是否存在，
+/// `ensure_action_proxy` 只等 1.5s，而首页 + SDK 注入实测要 7~8s。于是 IM 链路在
+/// 页面还在加载时就发了跨域 fetch，拿到 JS 侧 `TypeError: Failed to fetch`：
+///
+/// ```text
+/// 冷启第一次读 → {"success":false,"message":"…动作代理不可用（TypeError: Failed to fetch）…"} t=6.87s
+/// 紧接着第二次 → {"success":true,"messages":[20 条]}                                  t=0.88s
+/// 端口监控     → t=10s 9233 LISTENING，t=14s 已回收（窗刚起就被这次失败带走）
+/// ```
+///
+/// 写操作（点赞/收藏）没暴露这个问题，是因为 `page_fetch` 里有 SDK 轮询门禁把
+/// 这段加载期吃掉了；IM 的 `page_post_protobuf*` 直接发，没有任何等待。
+/// 这里补同样的等待：**只等就绪、不重发请求**，所以对非幂等的发消息也安全。
+async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if let Some(p) = probe_page_signs(ws).await {
+            if proxy_page_signs(&p).is_ok() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+}
+
 /// 导航类 CDP 错误：页面正在导航/重载，旧的执行上下文被销毁。
 ///
 /// ★ 2026-12-09 实测（冷启单次点赞）：SDK 门禁的轮询 + `location.reload()`
@@ -1482,6 +1513,10 @@ pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String>
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-10：等页面真正「能发跨域请求」再发，别在加载期撞 `Failed to fetch`。
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(15)).await {
+        return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
+    }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body_json).map_err(|e| e.to_string())?;
     let js = format!(
@@ -1539,6 +1574,11 @@ pub async fn page_post_protobuf(url: &str, body: &[u8]) -> Result<Value, String>
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
+    // 只等就绪、不重发请求，所以对非幂等的写帧也安全。
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(15)).await {
+        return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
+    }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let b64 = base64_encode(body);
     let b64_lit = serde_json::to_string(&b64).map_err(|e| e.to_string())?;
@@ -1636,6 +1676,14 @@ pub async fn page_post_protobuf_bytes(
     if trace { eprintln!("[page_proxy] ws ready"); }
     ensure_session(&ws).await;
     if trace { eprintln!("[page_proxy] session ensured"); }
+    // ★ 2026-12-10：私信的建会话/发消息/拉历史全走这里。冷启第一条请求原来会在
+    // 页面加载期直接 fetch，拿到 `TypeError: Failed to fetch`（实测单次失败 6.87s，
+    // 紧接着重试 0.88s 就成功）。先等页面就绪再发，且**不重发请求** ——
+    // `v1/message/send` 非幂等，重复提交会造成重复私信。
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(15)).await {
+        return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
+    }
+    if trace { eprintln!("[page_proxy] page ready"); }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let b64 = base64_encode(body);
     let b64_lit = serde_json::to_string(&b64).map_err(|e| e.to_string())?;
@@ -1911,6 +1959,11 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-10：冷启时首页还在加载，页面内 fetch 会抛 `TypeError: Failed to fetch`
+    // （读接口同样中招，实测私信读冷启第一条就失败）。等页面就绪再发，只等不重发。
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(12)).await {
+        return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
+    }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let js = format!(
         "(async () => {{ \
@@ -1954,6 +2007,11 @@ pub async fn page_fetch_get(url: &str) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
+    // 读接口只等就绪、不重发，安全。
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(12)).await {
+        return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
+    }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     // ★ 2026-11-22：body 原样传回会被 4 万字符截断（mix_infos 每个对象含 author 全量
     // 信息，几个对象就超限，JSON 被切断导致解析失败而误回退 HTTP）。所以在页面里
