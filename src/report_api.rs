@@ -79,10 +79,8 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
         pre_item_seen
     );
 
-    // 冷启动时先把动作代理窗拉起来（与合集/写操作同一套 `ensure_action_proxy`），
-    // 否则第一段播放的上报会全部拿「登录窗未运行」失败。
-    let _ = crate::action_api::ensure_action_proxy().await;
-
+    // ★ 2026-12-09：不再为历史上报主动冷启代理窗。上报是周期性的，为它冷启会让
+    // 「用完即关」失效（每次播放都吃一次 20s 冷启）。代理窗在跑就复用，没跑就跳过。
     match page_proxy::history_write(HISTORY_WRITE, &body).await {
         Ok(detail) => Json(json!({
             "success": true,

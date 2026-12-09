@@ -211,20 +211,27 @@ static SESSION_CHECKED: std::sync::Mutex<Option<(std::time::Instant, String)>> =
 static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// 在途的页面调用数量。>0 时禁止回收（避免把正在跑的写操作打断）。
 static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// 代理窗静置多久后回收。5 分钟：正常浏览/连播期间每条视频都会上报一次看了，
-/// 不会误伤；用户停下不玩 5 分钟后才会被回收。
-const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// 代理窗静置多久后回收。
+///
+/// ★ 2026-12-09 用户要求：不要「空闲 5 分钟才回收」，而是**用完即关、按需冷启**。
+/// 代理窗只在写操作（点赞/收藏/关注/评论/已读/历史上报）时才需要，播放完全不经过它，
+/// 常驻只是白占 400~800MB。
+///
+/// 留 3 秒宽限而不是 0：连续快速点赞/连播上报常常在一个批次里连着发，
+/// 0 宽限会让每条都重新冷启（一次 20s+），3 秒足以把一波写操作合并进同一个窗。
+/// 需要调大用 `BD_PROXY_IDLE_SECS=60`（夹在 1~3600 秒）。
+const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// 实测/调试用：`BD_PROXY_IDLE_SECS=30` 可以把空闲阈值调小，方便验证回收真的生效。
+/// 实测/调试用：`BD_PROXY_IDLE_SECS=30` 可以把空闲阈值调大/调小。
 fn proxy_idle_timeout() -> std::time::Duration {
     std::env::var("BD_PROXY_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map(|s| std::time::Duration::from_secs(s.clamp(5, 3600)))
+        .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)))
         .unwrap_or(PROXY_IDLE_TIMEOUT)
 }
-/// 回收线程的检查间隔。
-const REAPER_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+/// 回收线程的检查间隔。1 秒：回收必须紧跟写操作，不能等 30 秒。
+const REAPER_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn touch_proxy_use() {
     *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
@@ -1313,9 +1320,12 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
 /// （删光 query 仍是 `status_code:0`），所以这里不复用 `page_fetch`，而是只发一次
 /// 页面上下文 POST。唯一的硬条件是**域名必须是 `www-hj.douyin.com`**（调用方传入）。
 pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
-    let ws = match ws_or_spawn().await {
-        Ok(w) => w,
-        Err(e) => return Err(e),
+    // ★ 2026-12-09：播放历史上报是**周期性**的（每段播放一次）。如果它每次都把
+    // 代理窗「拉起来」，那「用完即关」就退化成「一直关不掉」——每次播放都要吃
+    // 一次 20s 冷启，比常驻还糟。所以：代理窗没跑就直接跳过这次上报，
+    // 冷启只由用户主动的写操作（点赞/收藏/关注/评论）触发。
+    let Some(ws) = page_target_ws().await else {
+        return Err("代理窗未运行（历史上报跳过，避免为它冷启）".to_string());
     };
     let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
