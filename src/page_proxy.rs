@@ -454,7 +454,125 @@ struct CorsFetch {
 /// 放行，只处理真正的 POST。
 ///
 /// 收尾一定 `Fetch.disable`，否则拦截会一直挂在这个页面 target 上。
+///
+/// ★ 2026-12-10：本函数负责**重跑**，真正的 CDP 交互在
+/// `eval_with_cors_override_once` 里。重跑的唯一理由是「页面导航把执行上下文
+/// 销毁了」——用户实际报的那个错（发私信失败）就是
+/// `CDP error(Runtime.evaluate): {"code":-32000,"message":"Execution context was destroyed."}`：
+/// 代理页在 `wait_page_ready` 通过之后又自己做了一次硬跳转，
+/// `Runtime.evaluate` 落在了已经销毁的上下文里。
+///
+/// 重跑的安全性靠页面侧的「重复提交防护」保证（见 `wrap_with_dup_guard`）：
+/// 每次逻辑请求生成一个 nonce，页面脚本在真正调用 `fetch` 之前先把
+/// `{n, s:1}` 写进 `sessionStorage`，拿到结果后再写 `{n, r}`。于是重跑时页面
+/// 能区分三种情况：
+///   * 上一枪已经拿到结果（只是应答帧丢了）→ 直接回缓存结果，**不重发**；
+///   * 上一枪调用过 `fetch` 但没有结果 → 视为「可能已到服务端」，不重发；
+///   * 上一枪根本没走到 `fetch`（上下文在 eval 派发前后就没了）→ 安全重发。
+/// 第三种是实测的绝大多数情况，所以用户看到的会从「一条都没发出去」变成
+/// 「自动补一枪就成功」。`v1/message/send` 非幂等，绝不能靠「服务器大概会去重」
+/// 这种假设去盲重试，这层 nonce 就是把它变成可判定的。
 async fn eval_with_cors_override(
+    ws_url: &str,
+    url_pattern: &str,
+    origin: &str,
+    expression: &str,
+) -> Result<CorsFetch, String> {
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    );
+    let wrapped = wrap_with_dup_guard(expression, &nonce, url_pattern);
+    const ATTEMPTS: u32 = 3;
+    for attempt in 0..ATTEMPTS {
+        match eval_with_cors_override_once(ws_url, url_pattern, origin, &wrapped).await {
+            Ok(v) => {
+                if attempt > 0 {
+                    eprintln!("[page_proxy] 页面导航打断后第 {attempt} 次重跑成功");
+                }
+                return Ok(v);
+            }
+            Err(err) => {
+                if !is_transient_cdp_error(&err) || attempt + 1 >= ATTEMPTS {
+                    return Err(err);
+                }
+                eprintln!(
+                    "[page_proxy] 页面上下文被导航销毁（{err}），等页面就绪后重跑第 {} 次",
+                    attempt + 1
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    400 + 400 * u64::from(attempt),
+                ))
+                .await;
+                // 页面刚跳转过，新上下文要等安全 SDK 挂回来才能发跨域请求。
+                if !wait_page_ready(ws_url, std::time::Duration::from_secs(20)).await {
+                    eprintln!("[page_proxy] 重跑前页面仍未就绪，仍然再试一枪");
+                }
+            }
+        }
+    }
+    Err("页面反复被导航打断（已在多次重跑后放弃）".to_string())
+}
+
+/// 给页面脚本套一层「重复提交防护」，供 `eval_with_cors_override` 重跑时判定安全性。
+///
+/// 状态存在页面 `sessionStorage` 里（**按 nonce 分键**，同时维护一个最多 32 条的
+/// 索引做淘汰，避免长时间运行把 sessionStorage 撑大）。分键而不是共用一个键，是
+/// 因为 IM 的几条请求可能并发：共用一个键时 B 的写入会把 A 的「已发出」状态踩掉，
+/// A 重跑就会误判成「没发过」而重发 —— 那正是本机制要防的事。
+fn wrap_with_dup_guard(expression: &str, nonce: &str, url_pattern: &str) -> String {
+    let nonce_lit = serde_json::to_string(nonce).unwrap_or_else(|_| "\"0\"".to_string());
+    // `Fetch.enable` 的 `urlPattern` 只支持末尾 `*`，这里按同样语义折成前缀匹配。
+    let prefix = url_pattern.trim_end_matches('*');
+    let prefix_lit = serde_json::to_string(prefix).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(async () => {{ \
+           const K = '__bd_dup_'; \
+           const IDX = '__bd_dup_idx'; \
+           const N = {nonce_lit}; \
+           const P = {prefix_lit}; \
+           const jp = (s, d) => {{ try {{ return JSON.parse(s); }} catch (e) {{ return d; }} }}; \
+           const put = (o) => {{ \
+             try {{ \
+               sessionStorage.setItem(K + N, JSON.stringify(o)); \
+               const idx = jp(sessionStorage.getItem(IDX), []) || []; \
+               if (idx.indexOf(N) < 0) idx.push(N); \
+               while (idx.length > 32) {{ sessionStorage.removeItem(K + idx.shift()); }} \
+               sessionStorage.setItem(IDX, JSON.stringify(idx)); \
+             }} catch (e) {{}} \
+           }}; \
+           const prev = jp(sessionStorage.getItem(K + N), null); \
+           if (prev && prev.n === N) {{ \
+             if (Object.prototype.hasOwnProperty.call(prev, 'r')) {{ return prev.r; }} \
+             if (prev.s) {{ return JSON.stringify({{ __dup_guard: 'started' }}); }} \
+           }} \
+           const origFetch = window.fetch; \
+           if (typeof origFetch === 'function') {{ \
+             window.fetch = function (input) {{ \
+               try {{ \
+                 const u = typeof input === 'string' ? input \
+                   : (input && typeof input.url === 'string' ? input.url : ''); \
+                 if (u.indexOf(P) === 0) put({{ n: N, s: 1 }}); \
+               }} catch (e) {{}} \
+               return origFetch.apply(this, arguments); \
+             }}; \
+           }} \
+           let out; \
+           try {{ out = await ({expression}); }} \
+           catch (e) {{ out = JSON.stringify({{ error: String(e) }}); }} \
+           finally {{ if (typeof origFetch === 'function') {{ window.fetch = origFetch; }} }} \
+           if (typeof out !== 'string') {{ out = JSON.stringify(out); }} \
+           put({{ n: N, r: out }}); \
+           return out; \
+         }})()"
+    )
+}
+
+async fn eval_with_cors_override_once(
     ws_url: &str,
     url_pattern: &str,
     origin: &str,
@@ -468,8 +586,13 @@ async fn eval_with_cors_override(
         .await
         .map_err(|e| format!("CDP 连接失败: {e}"))?;
 
+    // ★ 2026-12-10：**所有**出口都必须 `Fetch.disable`。原来只有「正常结束」和
+    // 「总超时」两条路会关拦截，eval 报错（正是用户这次遇到的导航错误）直接
+    // `return`，拦截就永久留在这个页面 target 上 —— 此后页面自己发往
+    // imapi 的每个请求都会被挂起等本进程 fulfill，表现为「私信越用越卡」。
+    // 现在把整段交互放进一个 async 块，出口在最外层统一关一次。
     let mut next_id: u64 = 1;
-
+    let outcome: Result<CorsFetch, String> = async {
     // ── 1. 开拦截（响应阶段）────────────────────────────────────────
     let mut id: u64 = next_id;
     next_id += 1;
@@ -498,13 +621,6 @@ async fn eval_with_cors_override(
     while eval_result.is_none() {
         let remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            let _ = ws
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    json!({ "id": next_id, "method": "Fetch.disable", "params": {} })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
             return Err("页面响应超时（CDP Fetch 拦截未完成）".into());
         }
         let frame = match tokio::time::timeout(remaining, ws.next()).await {
@@ -748,15 +864,6 @@ async fn eval_with_cors_override(
         }
     }
 
-    // ── 3. 收尾：关拦截（不等 ack）────────────────────────────────
-    let _ = ws
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "id": next_id, "method": "Fetch.disable", "params": {} })
-                .to_string()
-                .into(),
-        ))
-        .await;
-
     let result = eval_result.unwrap_or(Value::Null);
     if result.get("exceptionDetails").is_some() {
         return Err(format!("页面脚本异常: {result}"));
@@ -768,6 +875,19 @@ async fn eval_with_cors_override(
         .ok_or_else(|| "CDP 未返回值".to_string())?;
     let parsed: Value =
         serde_json::from_str(value).map_err(|e| format!("页面返回解析失败: {e}"))?;
+    // ★ 2026-12-10：上一枪的 fetch 已经发出去了但结果丢了（应答帧被导航打断）。
+    // 这时**绝不能**重发 —— `v1/message/send` 非幂等，重发就是第二条私信。
+    // 也不能当成功返回（没有服务端应答可解析），所以明确报「已发出、结果未知」，
+    // 让上层提示用户去会话里确认，而不是引导他再点一次发送。
+    if parsed
+        .get("__dup_guard")
+        .and_then(|v| v.as_str())
+        .map(|s| s == "started")
+        .unwrap_or(false)
+    {
+        return Err("请求已从页面发出，但应答被页面导航打断（结果未知，未重发以免重复提交）"
+            .to_string());
+    }
     if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
         return Err(err.to_string());
     }
@@ -789,6 +909,21 @@ async fn eval_with_cors_override(
         eprintln!("[page_proxy] resp status={status} len={} text={text}", body.len());
     }
     Ok(CorsFetch { status, body })
+    }
+    .await;
+
+    // 无论成败都关拦截（不等 ack）：这个 target 是共享的，留着的拦截会把
+    // 页面自己的 imapi 请求全部挂起。
+    let _ = ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "id": next_id, "method": "Fetch.disable", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .await;
+    // 让 disable 真正出网再断连。
+    let _ = ws.close(None).await;
+    outcome
 }
 
 
