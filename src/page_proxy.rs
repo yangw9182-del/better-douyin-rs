@@ -798,6 +798,101 @@ async fn eval_in_page(ws_url: &str, expression: &str) -> Result<Value, String> {
     Err("CDP 连接提前关闭".into())
 }
 
+/// 通用 CDP 命令（幂等、无副作用的网络层命令用，如 Network.setCookie）。
+async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, String> {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    let msg = json!({ "id": 1, "method": method, "params": params });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        msg.to_string().into(),
+    ))
+    .await
+    .map_err(|e| format!("CDP 发送失败: {e}"))?;
+    while let Some(frame) = ws.next().await {
+        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
+            let v: Value =
+                serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
+            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                if let Some(err) = v.get("error") {
+                    return Err(format!("CDP error: {err}"));
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+    Err("CDP 连接提前关闭".into())
+}
+
+/// 这些错误说明「代理页没登录」，而不是签名/参数问题。
+fn looks_logged_out(msg: &str) -> bool {
+    msg.contains("用户未登录")
+        || msg.contains("status_code=8")
+        || msg.contains("Failed to fetch")
+        || msg.contains("空 body")
+}
+
+/// 把 `config.cookie` 通过 CDP 种进代理页。
+///
+/// ★ 2026-12-09 实测根因：动作代理窗是**独立 profile**。它启动时若清过 Cookie
+/// （或 wry 侧 `CookieManager` 注入静默失败），页面就是未登录状态，写请求会以
+/// `TypeError: Failed to fetch` / `空 body` / `status_code=8 用户未登录` 失败，
+/// 表现为「代理窗死一次，所有点赞/收藏就废了，只能重新扫码」。
+/// 主进程本来就持有 CDP 连接，用 `Network.setCookie` 兜底灌注是最可靠的一条路
+/// （CDP 能种 HttpOnly，`document.cookie` 不行）。实测 58 条一灌，页面立即
+/// `status_code:0`、点赞 0.9s 成功。
+///
+/// 认证票类 Cookie（ticket-guard / web-sign）与旧 `dy_relation_signer` 仍然跳过：
+/// 跨批续传会「新会话 + 旧票」被判重放，新票由页面内 SDK 重新产出。
+async fn seed_proxy_cookies(ws_url: &str) -> Result<u32, String> {
+    let cookie = crate::config::Config::load().cookie;
+    if cookie.trim().is_empty() {
+        return Err("配置里没有 Cookie".into());
+    }
+    let mut written = 0u32;
+    for item in cookie.split(';') {
+        let item = item.trim();
+        let Some((name, value)) = item.split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            continue;
+        }
+        if crate::login_api::is_auth_ticket_cookie(name)
+            || name == "dy_relation_signer"
+            || name == "dy_current_user_profile"
+        {
+            continue;
+        }
+        let ok = cdp_call(
+            ws_url,
+            "Network.setCookie",
+            json!({
+                "name": name,
+                "value": value,
+                "domain": ".douyin.com",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+            }),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.get("success").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+        if ok {
+            written += 1;
+        }
+    }
+    if written == 0 {
+        return Err("一条 Cookie 都没种进去".into());
+    }
+    Ok(written)
+}
+
 // ---------------------------------------------------------------------------
 // 页面真实指纹（唯一可信来源）
 // ---------------------------------------------------------------------------
@@ -1572,7 +1667,8 @@ fn parse_result(v: &Value) -> Result<Value, String> {
 /// 不幂等的请求不要用它。
 async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
     let mut last = String::new();
-    for attempt in 0..3u32 {
+    let mut seeded = false;
+    for attempt in 0..4u32 {
         // ★ 2026-12-09：`page_fetch` 也可能因为导航中 eval 被打断而回
         // `CDP error: Execution context was destroyed`（冷启时 SDK 门禁的
         // 轮询/reload 就会触发导航）。这类错误是瞬态的，而本条路径只服务
@@ -1581,12 +1677,29 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
         let raw = match page_fetch(url, body).await {
             Ok(v) => v,
             Err(err) => {
-                if !is_transient_cdp_error(&err) {
-                    return Err(err);
+                if is_transient_cdp_error(&err) {
+                    last = err;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
                 }
-                last = err;
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
+                if looks_logged_out(&err) && !seeded {
+                    // 代理页未登录（独立 profile / 注入失败）→ 用主进程持有的
+                    // CDP 把 config.cookie 灌进去再重试一次。
+                    seeded = true;
+                    match page_target_ws().await {
+                        Some(ws) => match seed_proxy_cookies(&ws).await {
+                            Ok(n) => {
+                                eprintln!("[page_proxy] 代理页未登录（{err}），已补种 {n} 条 Cookie 后重试");
+                                last = err;
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                continue;
+                            }
+                            Err(e) => eprintln!("[page_proxy] 补种 Cookie 失败: {e}"),
+                        },
+                        None => eprintln!("[page_proxy] 补种 Cookie 失败: 代理页不可用"),
+                    }
+                }
+                return Err(err);
             }
         };
         match parse_result(&raw) {
@@ -1600,8 +1713,20 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                 return Ok(parsed);
             }
             Err(err) => {
-                if !err.contains("空 body") {
+                if !looks_logged_out(&err) {
                     return Err(err);
+                }
+                // 未登录/空 body：先尝试补种一次 Cookie，再按原节奏重试。
+                if !seeded {
+                    seeded = true;
+                    if let Some(ws) = page_target_ws().await {
+                        match seed_proxy_cookies(&ws).await {
+                            Ok(n) => {
+                                eprintln!("[page_proxy] 代理页未登录（{err}），已补种 {n} 条 Cookie 后重试")
+                            }
+                            Err(e) => eprintln!("[page_proxy] 补种 Cookie 失败: {e}"),
+                        }
+                    }
                 }
                 last = err;
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;

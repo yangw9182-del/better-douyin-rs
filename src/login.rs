@@ -600,9 +600,17 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
     // 是未登录（实测 action_via_page 回 status_code=8）。验证窗早就是这么干的（见
     // run_verify_window），登录窗补上同一套。NO_SEED 模式 existing_cookie 为空，
     // 注入 0 条，对扫码流程无影响。
+    // ★ 2026-12-09：返回值必须打日志。此前写 0 条也静默通过，导致「代理窗页面
+    // 永远未登录、所有写请求 Failed to fetch」完全无迹可查。代理窗（action proxy）
+    // 依赖它才能以登录态发写请求，注入失败至少要在日志里留痕。
     #[cfg(target_os = "windows")]
     if !existing_cookie.trim().is_empty() {
-        inject_cookies_via_manager(&webview, &existing_cookie);
+        let written = inject_cookies_via_manager(&webview, &existing_cookie);
+        if written == 0 {
+            eprintln!("[login] CookieManager 注入 0 条（页面将处于未登录，写请求会失败）");
+        } else if action_proxy_mode() {
+            eprintln!("[login] 动作代理窗已注入 {written} 条 Cookie");
+        }
     }
 
     let status_url = format!("http://127.0.0.1:{port}/api/cookie/browser_login/status_sync");
