@@ -185,7 +185,7 @@ pub(crate) async fn ensure_action_proxy() -> bool {
         return false;
     }
     crate::login_api::cancel_login_child();
-    // ★ 2026-12-09：冷启期间禁止空闲回收插手（回收阈值为 3s，回收线程 1s 一跳，
+    // ★ 2026-12-09：冷启期间禁止空闲回收插手（空闲阈值 5s，回收线程 1s 一跳，
     // 否则刚 spawn 出的窗会在「窗在跑但 LAST_USE 还是 None」时被杀掉）。
     crate::page_proxy::set_proxy_spawning(true);
     if crate::login_api::spawn_action_proxy(7200).is_none() {
@@ -205,11 +205,14 @@ pub(crate) async fn ensure_action_proxy() -> bool {
     if ok {
         // 页面刚起来可能还没带登录态，稍等片刻再执行。
         //
-        // ★ 2026-12-09 实测：这段 5s 等待本身已经超过 3s 空闲阈值，SPAWNING 必须
-        // 盖住它，否则回收线程会在等待里把刚拉起的窗杀掉 —— 日志形态就是
-        // `已注入 58 条 Cookie` 紧接 `代理窗空闲 3s，已回收`，随后写请求回
+        // ★ 2026-12-09 实测：这段等待本身就会超过空闲阈值，SPAWNING 必须盖住它，
+        // 否则回收线程会在等待里把刚拉起的窗杀掉 —— 日志形态就是
+        // `已注入 58 条 Cookie` 紧接 `代理窗空闲 5s，已回收`，随后写请求回
         // 「动作代理不可用：登录窗未运行」。等完再 touch 并清标记。
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        //
+        // 等待从 5s 降到 1.5s：门禁（`page_fetch` 里的 SDK 轮询）自己会等到页面
+        // 真正就绪，这里只需盖住「Cookie 注入刚发起、还没落库」那一小段。
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         crate::page_proxy::mark_proxy_use();
     }
     crate::page_proxy::set_proxy_spawning(false);

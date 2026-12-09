@@ -325,6 +325,11 @@ async fn ws_or_spawn() -> Result<String, String> {
     }
     if crate::action_api::ensure_action_proxy().await {
         if let Some(ws) = page_target_ws().await {
+            // ★ 2026-12-09：所有拿到 ws 的路径都要刷新一次「在用」时刻。
+            // `page_fingerprint()`/`query_url()` 也会走这里冷启，但它们不发写请求、
+            // 不经过 `page_fetch` 的 touch —— 于是窗在跑而 `LAST_USE` 仍是 None，
+            // 回收线程会把刚拉起的窗判成「拉过但没用过」直接杀掉。
+            touch_proxy_use();
             return Ok(ws);
         }
     }
@@ -990,6 +995,9 @@ pub async fn page_fingerprint() -> Option<PageFingerprint> {
             }
         }
     }
+    // 指纹探测也会冷启/使用代理窗，必须计入在途，否则回收线程可能在这个空窗
+    // （冷启刚结束、写请求还没进来）把窗关掉。
+    let _inflight = InflightGuard::new();
     let ws = ws_or_spawn().await.ok()?;
     let js = "(() => { try { return JSON.stringify({\
         ua: navigator.userAgent,\
@@ -1144,11 +1152,16 @@ async fn eval_in_page_retry(ws_url: &str, expression: &str, attempts: u32) -> Re
 /// 生效前页面是未登录的），此时盲发写请求会拿到 403 甚至把会话打残。所以先打一次
 /// self 读接口确认页面上下文真的带着登录态，再执行写操作。
 async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
+    // ★ 2026-12-09：守卫必须**先于** `ws_or_spawn` 成立。原来它建在 spawn 之后，
+    // 于是冷启那 20~40s 里 `INFLIGHT == 0`，空闲回收线程按「窗在跑但 LAST_USE 为空」
+    // 把刚拉起的窗杀掉 —— 实测单次写请求内部连拉两个窗、日志两行「已回收」，
+    // 最后回 `TypeError: Failed to fetch`（68.6s 耗尽重试预算）。
+    // 建在这里还能顺带盖住整个门禁轮询（12.6s + 20s），那些 await 同样不该被回收。
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
-    let _inflight = InflightGuard::new();
     // 登录态自愈：CookieManager 注入没落库时，这里用 CDP 把 config.json 的会话种回去。
     ensure_session(&ws).await;
     // 三处字面量都用 JSON 字符串序列化嵌入 JS，彻底避开引号/换行/% 的转义坑。
@@ -1211,15 +1224,54 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
             return JSON.stringify({ error: String(e) }); \
         } \
     })()";
-    let probe_result = eval_in_page_retry(&ws, probe_js, 5).await?;
-    let probe_text = probe_result
-        .get("result")
-        .and_then(|v| v.get("value"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "CDP 门禁探测未返回值".to_string())?;
-    let probe: Value = serde_json::from_str(probe_text).map_err(|e| format!("门禁响应解析失败: {e}"))?;
-    if let Some(err) = probe.get("error") {
-        return Err(format!("页面上下文异常: {err}"));
+    // 门禁探测本身也要扛住「页面正在导航」。
+    //
+    // ★ 2026-12-09 实测（单次冷启写 68.6s 失败）：`eval_in_page_retry` 只重试
+    // **CDP 层**的导航错误，而页面内的 `fetch` 在导航/卸载瞬间抛的是 JS 侧的
+    // `TypeError: Failed to fetch` —— 它作为 `{error}` 回来，被直接判成
+    // `页面上下文异常`，一次就废掉整轮。冷启时第二轮 `Page.navigate` 恰好会制造
+    // 这个窗口，于是每次重试都撞在导航上。
+    // 这里给门禁探测自己的重试循环：只在瞬态错误上退避重发（最多 8 次 ≈ 5.6s），
+    // 其它错误（未登录、HTTP 异常）立刻返回，不放大请求。
+    let probe: Value;
+    let mut probe_tries = 0u32;
+    loop {
+        // CDP 层失败（上下文被销毁等）→ 退避重发。
+        let probe_result = match eval_in_page_retry(&ws, probe_js, 5).await {
+            Ok(v) => v,
+            Err(e) => {
+                if is_transient_page_error(&e) && probe_tries < 8 {
+                    probe_tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        let probe_text = match probe_result
+            .get("result")
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+        {
+            Some(t) => t.to_string(),
+            None => return Err("CDP 门禁探测未返回值".to_string()),
+        };
+        let parsed: Value =
+            serde_json::from_str(&probe_text).map_err(|e| format!("门禁响应解析失败: {e}"))?;
+        // 页面脚本自身抛错：只有瞬态（导航中 fetch 失败）才重试。
+        if let Some(err) = parsed.get("error").and_then(|x| x.as_str()) {
+            if is_transient_page_error(err) && probe_tries < 8 {
+                probe_tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                continue;
+            }
+            return Err(format!("页面上下文异常: {err}"));
+        }
+        probe = parsed;
+        break;
+    }
+    if probe_tries > 0 {
+        eprintln!("[page_proxy] 门禁探测第 {probe_tries} 次重试后成功（页面导航中）");
     }
     let probe_st = probe.get("st").and_then(|x| x.as_i64()).unwrap_or(-1);
     let probe_has_user = probe.get("has_user").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -1722,6 +1774,14 @@ fn parse_result(v: &Value) -> Result<Value, String> {
 /// 只用于**幂等**写操作（点赞/收藏/关注/不感兴趣/评论点赞）。发布评论这类
 /// 不幂等的请求不要用它。
 async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
+    // ★★ 2026-12-09 关键修复：守卫要覆盖**整个重试循环**，而不是每次 `page_fetch`
+    // 一个。原因：`page_fetch` 冷启/门禁可能耗时 20~40s，而 `LAST_USE` 只在每次
+    // `page_fetch` **开头**刷新；当它回 Err 进入重试的 `sleep` 间隙时，`LAST_USE`
+    // 已经老了 20~40s，远超 5s 空闲阈值 —— 此时若 INFLIGHT 也归零，回收线程会
+    // 把刚热好的窗杀掉。实测形态：单次写请求内部连拉两个窗、日志两行「已回收」，
+    // 最后回 `TypeError: Failed to fetch`（68.6s）。这里统一持锁到循环结束，
+    // 让 `INFLIGHT ≥ 1` 贯穿整个请求（含重试间隙），回收线程全程跳过。
+    let _loop_guard = InflightGuard::new();
     let mut last = String::new();
     let mut seeded = false;
     // 「缺少安全 SDK」的重试要单独计数：门禁内部本身已经等了 12.6s + 重新导航 20s，
@@ -1838,11 +1898,13 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
 /// 所以这里必须把响应头一起带回来，否则调用方无法区分「没登录」「要验证」
 /// 「被风控拒绝」。
 pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
+    // ★ 守卫先于 ws_or_spawn（见 page_fetch 注释）：冷启 20~40s 也要盖住，防止
+    // 空闲回收线程把「窗在跑但还没用过」的窗杀掉。
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
-    let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let js = format!(
@@ -1880,11 +1942,12 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
 /// fetch 下返回 `status_code:0`；纯 HTTP（webSign）打同端点被 Argus 403。作者主页
 /// 合集列表由此路线拉取。
 pub async fn page_fetch_get(url: &str) -> Result<Value, String> {
+    // 读接口同样走 ws_or_spawn（会冷启），守卫必须提前到 spawn 之前 —— 同 page_fetch。
+    let _inflight = InflightGuard::new();
     let ws = match ws_or_spawn().await {
         Ok(w) => w,
         Err(e) => return Err(e),
     };
-    let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     // ★ 2026-11-22：body 原样传回会被 4 万字符截断（mix_infos 每个对象含 author 全量
