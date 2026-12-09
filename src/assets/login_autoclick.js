@@ -23,7 +23,12 @@
     if (window.__dyLoginAutoOpenStarted) return;
     window.__dyLoginAutoOpenStarted = true;
 
-    const loggedIn = () => /(?:^|;\s*)sessionid=/.test(document.cookie || "");
+    // ★ 2026-12-09：主进程确认登录态被接受后会注入 `window.__dyLoginDone = true`。
+    //   必须优先信这个标记 —— `sessionid` 是 HttpOnly，`document.cookie` 永远读不到，
+    //   只靠正则判定的话登录成功后仍被当成「未登录」→ tick 把页面剥掉、重开登录弹层、
+    //   反复导航（用户报的「登录页一直刷新」）。标记一旦置位就彻底停手。
+    const loggedIn = () =>
+        window.__dyLoginDone === true || /(?:^|;\s*)sessionid=/.test(document.cookie || "");
 
     const visible = (el) => {
         if (!el || !el.getBoundingClientRect) return false;
@@ -309,6 +314,16 @@
         //   轮询提前掐死 → 又只剩 6h 临时态。反正每轮 tick 只做一次 DOM 查询，
         //   循环活着除了每 1.5s 几毫秒的查询没有任何代价。
         if (attempts > 28800) return;
+
+        // ★ 2026-12-09：主进程已确认登录（__dyLoginDone / sessionid 可见）→ 立刻收手：
+        //   把被 strip 掉的页面恢复回原样（否则关掉弹层后整窗纯白），然后不再排下一轮。
+        //   这一条必须放在最前面，否则下面 `openedOnce` 分支会把已登录的页面当成
+        //   「弹层被用户关了」→ restoreStrip + 重置 openedOnce → 又去点登录入口，
+        //   就是用户看到的「登录页一直刷新」。
+        if (loggedIn()) {
+            restoreStrip();
+            return;
+        }
 
         // ★ 2026-11-20 修复「确认横幅从未被点」的真正根因（比超时更根本）：
         //   旧实现里 `tryOpen()` 点开弹层后置 `openedOnce=true` 并返回 true，

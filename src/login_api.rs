@@ -492,9 +492,18 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
     // dy_relation_signer 从未写出（旧 probe 只试 40 次≈1 分钟就放弃；用户开窗
     // 10+ 分钟才扫码）→ 写请求（点赞/收藏/关注）无 bd-ticket-guard-* 头 →
     // 服务端回「需要完成滑块验证」并把刚登录的会话踢掉。
-    // 所以这里硬性要求：signer 存在且其 ticket 与 Cookie 里 bd_ticket_guard_ticket
-    // 同批才 accepted=true。登录窗里 login_probe.js 的 syncLoop 会持续重采，
-    // 直到票同批，窗口在这期间保持打开回传。
+    //
+    // ★★★ 2026-12-09：这条门槛**不能是「不接受」**，否则会死锁。
+    // 实测现象：正式会话已经拿到，但登录窗 entries 里的 Cookie 票
+    // （`hash.kNCHh+jj…`）与页面 cryptoSDK 给出的 signer 票（`hash.nSuETzD…`）
+    // 不同源 —— 票绑定设备私钥，而 Cookie 可能是从别的 profile 种进来的。
+    // 此时 `signer_ready` 永远为假 → status_sync 永远回 accepted:false →
+    // 登录窗永远不关（用户看到的「登录页一直刷新」，其中一半就是这个死循环：
+    // 注入脚本读不到 HttpOnly 的 sessionid，判定「没登录」，关掉弹层又重开）。
+    //
+    // 现在改为：**登录态校验通过就接受**。签名不同批就清掉（宁缺勿混），
+    // 之后由 `/api/relation_signer/heal` 从动作代理页（同一 profile）自愈补上。
+    // 无签名的后果是写请求 403，比「永远登不上、窗口无限刷新」好得多。
     let signer = signer_from_entries(&entries);
     let signer_ticket = signer
         .as_ref()
@@ -508,15 +517,10 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
         && cookie_ticket.as_deref().is_some_and(|t| t == signer_ticket);
     if !signer_ready {
         eprintln!(
-            "[main] signer 未就绪（signer_ticket={} cookie_ticket={}），等签名同批后再接受",
+            "[main] signer 未同批（signer_ticket={} cookie_ticket={}），先接受登录、稍后自愈",
             if signer_ticket.is_empty() { "-" } else { &signer_ticket },
             cookie_ticket.as_deref().unwrap_or("-")
         );
-        return ok(json!({
-            "success": true,
-            "accepted": false,
-            "message": "已登录，正在获取私信签名…"
-        }));
     }
     let profile = profile_from_entries(&entries);
 
@@ -564,11 +568,13 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
     }
     *state.client.write().await = Some(client);
 
-    let signer_ready = signer.is_some();
+    // `signer_ready` 指「与 Cookie 同批、可直接用于 ticket-guard 签名」。
+    // 不同批时 reconcile 已经把它清掉了，所以这里同时要求 signer 仍然存在。
+    let signer_ready = signer_ready && state.config.read().await.relation_signer.is_some();
     let message = if signer_ready {
         format!("登录成功：{nickname}（私信签名已就绪）")
     } else {
-        format!("登录成功：{nickname}（私信签名未取到，可稍后在设置里重试）")
+        format!("登录成功：{nickname}（私信签名稍后自愈，可先用点赞/浏览）")
     };
     emit(&state, "success", &message, true);
 

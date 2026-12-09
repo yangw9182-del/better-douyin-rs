@@ -589,6 +589,12 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
     // 永远不回传」会重现。
     let mut cookie_read_started: Option<Instant> = None;
     const COOKIE_READ_TIMEOUT: Duration = Duration::from_secs(6);
+    // ★ 2026-12-09：登录态被主进程接受后，要告诉页面里的自动点击脚本「别再动了」。
+    //   详见 `login_autoclick.js` 的 `loggedIn()`：它读 `document.cookie` 里的
+    //   `sessionid`，而抖音的登录态全是 HttpOnly（JS 永远读不到）→ 判定恒为「未登录」
+    //   → 关掉弹层又重开、把页面剥了又恢复，用户看到的就是「登录页一直刷新」。
+    //   这里在主进程确认 accepted 后注入一个标记，脚本看到就彻底停手。
+    let mut login_done_set = false;
 
     event_loop.run(move |event, _, control_flow| {
         // ★ 2026-11-22：改 WaitUntil + 1.5s 超时，不再无脑 Poll。
@@ -665,6 +671,19 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
                 if now >= deadline && !shared.signer_saved.load(Ordering::Relaxed) && !action_proxy {
                     *control_flow = ControlFlow::Exit;
                     return;
+                }
+
+                // 主进程已接受登录态：通知页面里的 autoclick 脚本收手，别再关弹层/重开。
+                // 页面导航会换 document，`window.__dyLoginDone` 会丢，所以只要已登录就
+                // 每次 tick 重设一遍（evaluate_script 很便宜）；日志只打一次。
+                if shared.posted_login.load(Ordering::Relaxed) {
+                    let _ = webview.evaluate_script(
+                        "try { window.__dyLoginDone = true; } catch (_) {}",
+                    );
+                    if !login_done_set {
+                        login_done_set = true;
+                        eprintln!("[login] 已置 window.__dyLoginDone（页面脚本停止重开登录弹层）");
+                    }
                 }
 
                 // 异步 Cookie 读取的结果每 tick 先取一次（不受 1.5s 轮询间隔限制），
