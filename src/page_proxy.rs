@@ -213,14 +213,15 @@ static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex
 static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// 代理窗静置多久后回收。
 ///
-/// ★ 2026-12-09 用户要求：不要「空闲 5 分钟才回收」，而是**用完即关、按需冷启**。
-/// 代理窗只在写操作（点赞/收藏/关注/评论/已读/历史上报）时才需要，播放完全不经过它，
-/// 常驻只是白占 400~800MB。
+/// ★ 2026-12-09 用户要求：不要常驻，**有需求才用、用完就关**。
 ///
-/// 留 3 秒宽限而不是 0：连续快速点赞/连播上报常常在一个批次里连着发，
-/// 0 宽限会让每条都重新冷启（一次 20s+），3 秒足以把一波写操作合并进同一个窗。
-/// 需要调大用 `BD_PROXY_IDLE_SECS=60`（夹在 1~3600 秒）。
-const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// 但不能「用完立刻关」：冷启一次要 20~30s（页面加载 + SDK 挂载 + 门禁轮询）。
+/// 若 3s 就回收，用户连点两个赞就要吃两次冷启，体验比常驻差得多。
+/// 所以取 90s 宽限：一波操作（连续点赞/收藏/上报）共用同一个窗；
+/// 停手 90s 后自动回收，内存回到只剩主窗。
+///
+/// `BD_PROXY_IDLE_SECS` 可覆盖（夹在 1~3600 秒）。
+const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// 实测/调试用：`BD_PROXY_IDLE_SECS=30` 可以把空闲阈值调大/调小。
 fn proxy_idle_timeout() -> std::time::Duration {
@@ -230,7 +231,7 @@ fn proxy_idle_timeout() -> std::time::Duration {
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)))
         .unwrap_or(PROXY_IDLE_TIMEOUT)
 }
-/// 回收线程的检查间隔。1 秒：回收必须紧跟写操作，不能等 30 秒。
+/// 回收线程的检查间隔。1 秒：回收要跟着「最后使用时刻」走，不能等 30 秒。
 const REAPER_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn touch_proxy_use() {
@@ -867,7 +868,14 @@ fn looks_logged_out(msg: &str) -> bool {
 /// `TypeError: Failed to fetch`；把它归进「未登录」会让重试预算被补种逻辑吃掉，
 /// 单次写请求在第 2 次就放弃。
 fn is_transient_page_error(msg: &str) -> bool {
-    is_transient_cdp_error(msg) || msg.contains("Failed to fetch") || msg.contains("空 body")
+    is_transient_cdp_error(msg)
+        || msg.contains("Failed to fetch")
+        || msg.contains("空 body")
+        // ★ 2026-12-09：冷启时首页偶尔停在「DOM 完整但 SDK 没挂上」（reload 后
+        // `ready=complete sdk=false`）。这类页面再给一次加载机会通常就正常，
+        // 不该一次判死（判死会让用户看到「请关闭代理窗后重试」）。
+        || msg.contains("缺少安全 SDK")
+        || msg.contains("非真实抖音页面")
 }
 
 /// 把 `config.cookie` 通过 CDP 种进代理页。
@@ -1274,11 +1282,20 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
                 .to_string();
             if href.contains("douyin.com") {
                 eprintln!(
-                    "[page_proxy] 代理页 12.6s 内未就绪（{href}），强制 reload 后再等一轮"
+                    "[page_proxy] 代理页 12.6s 内未就绪（{href}），重新导航首页后再等一轮"
                 );
-                let _ = eval_in_page(&ws, "try { location.reload(); } catch (_) {}").await;
-                for _ in 0..14 {
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                // ★ 2026-12-09：`location.reload()` 不够。实测冷启窗 reload 后会停在
+                // `ready=complete sdk=false`（DOM 完整但 SDK 没挂上），写请求随即被判
+                // 「非真实抖音页面」。改成重新**导航**到首页（带 cache-buster query，
+                // 强制完整加载一次），并把第二轮等更久（20 × 1s = 20s）。
+                let _ = cdp_call(
+                    &ws,
+                    "Page.navigate",
+                    json!({ "url": "https://www.douyin.com/?recommend=1" }),
+                )
+                .await;
+                for _ in 0..20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                     if let Some(pv) = probe_page_signs(&ws).await {
                         settled = pv;
                     }
@@ -1707,6 +1724,9 @@ fn parse_result(v: &Value) -> Result<Value, String> {
 async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
     let mut last = String::new();
     let mut seeded = false;
+    // 「缺少安全 SDK」的重试要单独计数：门禁内部本身已经等了 12.6s + 重新导航 20s，
+    // 外层再乘 8 次会把一次请求拖成几分钟。给它 1 次机会就够。
+    let mut sdk_retry = 0u32;
     for attempt in 0..8u32 {
         // ★ 2026-12-09：`page_fetch` 也可能因为导航中 eval 被打断而回
         // `CDP error: Execution context was destroyed`（冷启时 SDK 门禁的
@@ -1744,6 +1764,22 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                     last = err;
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
+                }
+                if err.contains("缺少安全 SDK") || err.contains("非真实抖音页面") {
+                    sdk_retry += 1;
+                    if sdk_retry > 1 {
+                        return Err(err);
+                    }
+                    eprintln!("[page_proxy] 代理页 SDK 仍未就绪，重新拉一个窗口再试");
+                    // 这个窗已经加载失败，直接杀掉重建（比重试同一个坏页面快）。
+                    let _ = crate::login_api::cancel_login_child();
+                    if let Ok(ws) = ws_or_spawn().await {
+                        last = err;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let _ = ws;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 if !is_transient_page_error(&err) {
                     return Err(err);
