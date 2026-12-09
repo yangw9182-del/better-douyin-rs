@@ -438,10 +438,15 @@ async fn mark_read_best_effort(history: &Value) {
         "https://www.douyin.com/aweme/v1/web/im_communication/msg_read_switch/",
         "?device_platform=webapp&aid=6383&channel=channel_pc_web"
     );
-    if crate::action_api::ensure_action_proxy().await {
-        if let Err(err) = crate::page_proxy::page_post_json(url, &body.to_string()).await {
-            eprintln!("[im] 已读上报失败（忽略）: {err}");
-        }
+    // ★ 2026-12-10：已读上报是「顺手上报」，不是用户要的动作。原来这里调
+    // `ensure_action_proxy()`，于是**只是打开一个会话**也会为它冷启代理窗
+    // （20~40s 白等，还让「用完即关」失效）。改为：代理窗在跑才上报，没跑就跳过。
+    // 注意 `get_history` 本身走纯 HTTP client，不依赖代理窗，所以跳过不影响读消息。
+    if crate::page_proxy::page_target_ws().await.is_none() {
+        return;
+    }
+    if let Err(err) = crate::page_proxy::page_post_json(url, &body.to_string()).await {
+        eprintln!("[im] 已读上报失败（忽略）: {err}");
     }
 }
 
