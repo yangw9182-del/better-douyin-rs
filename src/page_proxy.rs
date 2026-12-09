@@ -237,6 +237,24 @@ fn touch_proxy_use() {
     *LAST_USE.lock().unwrap() = Some(std::time::Instant::now());
 }
 
+/// 「正在冷启代理窗」标记。
+///
+/// ★ 2026-12-09 实测回归：空闲阈值降到 3s、回收线程 1s 一跳后，冷启过程会被回收线程
+/// 打断 —— `ensure_action_proxy` 刚 spawn 出子进程、CDP target 才出现，此时
+/// `LAST_USE` 还是 `None`（真正记录使用要等 `ensure_session`），回收线程就把
+/// 「窗在跑但没用过」判成空闲，立刻杀掉。表现是写请求等 54s 后回
+/// 「动作代理不可用：登录窗未运行」，等于每次冷启都自毁。
+/// 冷启期间置位，回收线程跳过；拉到 target 后立即 `touch_proxy_use()`。
+static SPAWNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_proxy_spawning(v: bool) {
+    SPAWNING.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn mark_proxy_use() {
+    touch_proxy_use();
+}
+
 /// 在途调用守卫：构造 +1，drop 时 -1（panic 也能正确归还）。
 struct InflightGuard;
 
@@ -260,6 +278,10 @@ pub fn start_idle_reaper() {
         .spawn(|| loop {
             std::thread::sleep(REAPER_TICK);
             if std::env::var("BD_PROXY_IDLE_REAP").map(|v| v == "0").unwrap_or(false) {
+                continue;
+            }
+            // 冷启进行中绝不回收（否则会杀掉自己刚要用的窗）。
+            if SPAWNING.load(std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
             if INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0 {

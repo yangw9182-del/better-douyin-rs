@@ -185,17 +185,33 @@ pub(crate) async fn ensure_action_proxy() -> bool {
         return false;
     }
     crate::login_api::cancel_login_child();
+    // ★ 2026-12-09：冷启期间禁止空闲回收插手（回收阈值为 3s，回收线程 1s 一跳，
+    // 否则刚 spawn 出的窗会在「窗在跑但 LAST_USE 还是 None」时被杀掉）。
+    crate::page_proxy::set_proxy_spawning(true);
     if crate::login_api::spawn_action_proxy(7200).is_none() {
+        crate::page_proxy::set_proxy_spawning(false);
         return false;
     }
     // 最多等 ~40s：CDP 9233 target 出现 + 页面加载 + Cookie 种入。
+    let mut ok = false;
     for _ in 0..80 {
         if crate::page_proxy::page_target_ws_blocking().is_some() {
-            // 页面刚起来可能还没带登录态，稍等片刻再执行。
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            return true;
+            // target 一出现就刷新「最近使用」，否则清掉 SPAWNING 后回收线程
+            // 会看到 LAST_USE=None 又把它当空闲窗杀掉。
+            crate::page_proxy::mark_proxy_use();
+            ok = true;
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    crate::page_proxy::set_proxy_spawning(false);
+    if ok {
+        // 页面刚起来可能还没带登录态，稍等片刻再执行。
+        // ★ SPAWNING 要盖住这段等待：等 5s 已经超过 3s 空闲阈值，提前清标记会让
+        // 回收线程在这段等待里把窗杀掉。所以先 sleep，再 touch + 清标记。
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        crate::page_proxy::mark_proxy_use();
+        return true;
     }
     false
 }
