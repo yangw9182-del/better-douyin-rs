@@ -940,6 +940,21 @@ fn proxy_page_signs(p: &Value) -> Result<(), (String, String)> {
     ))
 }
 
+/// 重新采样一次「代理页是否具备页面级签名能力」，返回采样对象（供
+/// `proxy_page_signs` 判定）。CDP 失败/返回不可解析时返回 `None`（调用方保留上一次样本）。
+async fn probe_page_signs(ws: &str) -> Option<Value> {
+    let js = "JSON.stringify({ \
+        has_sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK), \
+        has_argus: !!(window.byted_acrawler || window.bytedAcrawler), \
+        href: location.href, ready: document.readyState, ctype: document.contentType })";
+    let v = eval_in_page(ws, js).await.ok()?;
+    let txt = v
+        .get("result")
+        .and_then(|x| x.get("value"))
+        .and_then(|x| x.as_str())?;
+    serde_json::from_str::<Value>(txt).ok()
+}
+
 /// 在页面里执行一次写操作 fetch，返回解析后的 `{http_status, body|error}`。
 ///
 /// ★ 安全门禁（2026-11-20 实测教训）：自动拉起的新窗口可能还在初始化（Cookie 注入
@@ -1051,30 +1066,66 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     // 冷启首页要 7~8 秒，所以「加载中就判死」会把合法的写请求全挡掉——
     // 那是比原来的 403 更坏的回归。这里给一次 1.5s 后的重采样，
     // 仍在`complete`状态下缺 SDK 才认定页面真的不对。
+    // ★ 2026-12-09：单次 1.5s 重采样**不够**，实测冷启会误杀合法写请求。
+    //
+    // 复现（杀代理窗强制冷启后立刻点赞）：1.5s 后页面仍是
+    // `sdk=false argus=true ready=interactive`，于是直接回
+    // 「动作代理页面停在非真实抖音页面…缺少安全 SDK」——用户看到的是
+    // 一次合法的点赞被当成伪造页拒绝，且提示词让他去手动重启代理窗。
+    // 冷启首页实测要 7~8s（见上面的 t+3..t+18 采样表），1.5s 完全落在
+    // 「loading/interactive、SDK 时有时无」的窗口里。
+    //
+    // 现在改成**轮询到真正就绪**（18 × 700ms ≈ 12.6s）；若仍在 douyin 域上
+    // 但 12.6s 都拿不到 SDK（页面可能卡在未完成加载），强制 reload 再等一轮
+    // （14 × 800ms ≈ 11s）。只有在 reload 后仍缺 SDK 才判死。
     if let Err((href0, detail0)) = proxy_page_signs(&probe) {
-        let recheck_js = "JSON.stringify({ \
-            has_sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK), \
-            has_argus: !!(window.byted_acrawler || window.bytedAcrawler), \
-            href: location.href, ready: document.readyState, ctype: document.contentType })";
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         let mut settled = probe.clone();
-        if let Ok(v) = eval_in_page(&ws, recheck_js).await {
-            if let Some(txt) = v.get("result").and_then(|x| x.get("value")).and_then(|x| x.as_str()) {
-                if let Ok(pv) = serde_json::from_str::<Value>(txt) {
-                    settled = pv;
+        let mut ready = false;
+        for _ in 0..18 {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            if let Some(pv) = probe_page_signs(&ws).await {
+                settled = pv;
+            }
+            if proxy_page_signs(&settled).is_ok() {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            let href = settled
+                .get("href")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if href.contains("douyin.com") {
+                eprintln!(
+                    "[page_proxy] 代理页 12.6s 内未就绪（{href}），强制 reload 后再等一轮"
+                );
+                let _ = eval_in_page(&ws, "try { location.reload(); } catch (_) {}").await;
+                for _ in 0..14 {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    if let Some(pv) = probe_page_signs(&ws).await {
+                        settled = pv;
+                    }
+                    if proxy_page_signs(&settled).is_ok() {
+                        ready = true;
+                        break;
+                    }
                 }
             }
         }
-        if let Err((href, detail)) = proxy_page_signs(&settled) {
-            eprintln!("[page_proxy] 代理页缺少安全 SDK：{detail} href={href}");
-            return Err(format!(
-                "动作代理页面停在非真实抖音页面（{href}），缺少安全 SDK（{detail}），\
-                 写请求会被判为伪造。请关闭代理窗后重试，让它重新加载首页"
-            ));
+        if !ready {
+            if let Err((href, detail)) = proxy_page_signs(&settled) {
+                eprintln!("[page_proxy] 代理页缺少安全 SDK：{detail} href={href}");
+                return Err(format!(
+                    "动作代理页面停在非真实抖音页面（{href}），缺少安全 SDK（{detail}），\
+                     写请求会被判为伪造。请关闭代理窗后重试，让它重新加载首页"
+                ));
+            }
         }
-        // 首次采样缺 SDK、1.5s 后恢复：只记一行，方便确认「冷启瞬时缺失」而不是换页。
+        // 首次采样缺 SDK、轮询后恢复：只记一行，方便确认「冷启瞬时缺失」而不是换页。
         eprintln!(
-            "[page_proxy] 代理页 SDK 冷启瞬时缺失（{detail0} href={href0}），1.5s 后已恢复"
+            "[page_proxy] 代理页 SDK 冷启瞬时缺失（{detail0} href={href0}），轮询后已恢复"
         );
     }
 
