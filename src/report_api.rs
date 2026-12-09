@@ -104,8 +104,8 @@ async fn read_handler(Query(query): Query<HashMap<String, String>>) -> Response 
          &channel=channel_pc_web&count={limit}&cursor=0"
     );
     let _ = HISTORY_READ;
-    // 读接口也要能在冷启动时把代理窗拉起来，否则第一次自查永远回「动作代理不可用」。
-    let _ = crate::action_api::ensure_action_proxy().await;
+    // ★ 2026-12-09：自查读接口不再主动冷启代理窗（用户要求「有需求才起」：
+    // 这条路径是排查用的，不该为了它常驻/冷启一个 20s 的窗）。窗在跑就复用。
     match page_proxy::page_fetch_get(&url).await {
         Ok(parsed) => {
             // ★ `page_fetch_get` 回的是 `{http_status, body: "<原始 JSON 字符串>"}`（body 是

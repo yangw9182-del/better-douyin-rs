@@ -196,24 +196,24 @@ pub(crate) async fn ensure_action_proxy() -> bool {
     let mut ok = false;
     for _ in 0..80 {
         if crate::page_proxy::page_target_ws_blocking().is_some() {
-            // target 一出现就刷新「最近使用」，否则清掉 SPAWNING 后回收线程
-            // 会看到 LAST_USE=None 又把它当空闲窗杀掉。
             crate::page_proxy::mark_proxy_use();
             ok = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    crate::page_proxy::set_proxy_spawning(false);
     if ok {
         // 页面刚起来可能还没带登录态，稍等片刻再执行。
-        // ★ SPAWNING 要盖住这段等待：等 5s 已经超过 3s 空闲阈值，提前清标记会让
-        // 回收线程在这段等待里把窗杀掉。所以先 sleep，再 touch + 清标记。
+        //
+        // ★ 2026-12-09 实测：这段 5s 等待本身已经超过 3s 空闲阈值，SPAWNING 必须
+        // 盖住它，否则回收线程会在等待里把刚拉起的窗杀掉 —— 日志形态就是
+        // `已注入 58 条 Cookie` 紧接 `代理窗空闲 3s，已回收`，随后写请求回
+        // 「动作代理不可用：登录窗未运行」。等完再 touch 并清标记。
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         crate::page_proxy::mark_proxy_use();
-        return true;
     }
-    false
+    crate::page_proxy::set_proxy_spawning(false);
+    ok
 }
 
 /// 页面代理执行；代理窗缺失时自动拉起（复用登录窗机制 + CookieManager 注入 HttpOnly

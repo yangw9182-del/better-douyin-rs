@@ -1735,6 +1735,16 @@ async fn page_fetch_parsed(url: &str, body: &str) -> Result<Value, String> {
                     }
                     return Err(err);
                 }
+                // ★ 代理窗被回收（用完后 3s 就关）时 `page_fetch` 会直接回
+                // 「动作代理不可用」。这不是错误，是「按需冷启」的正常入口：
+                // ws_or_spawn 里的 ensure_action_proxy 若因并发/时序没成，这里
+                // 再拉一次。
+                if err.contains("动作代理不可用") && attempt < 2 {
+                    eprintln!("[page_proxy] 代理窗不在（{err}），重新拉起后重试");
+                    last = err;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
                 if !is_transient_page_error(&err) {
                     return Err(err);
                 }
