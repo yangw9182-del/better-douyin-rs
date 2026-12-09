@@ -183,7 +183,13 @@ const LOGIN_SCOPED_COOKIES: [&str; 8] = [
 ];
 
 fn is_login_scoped_cookie(name: &str) -> bool {
-    LOGIN_SCOPED_COOKIES.contains(&name) || name.starts_with("dy_relation_signer") || name == "dy_current_user_profile"
+    LOGIN_SCOPED_COOKIES.contains(&name)
+        || name.starts_with("dy_relation_signer")
+        || name == "dy_current_user_profile"
+        // ★ 2026-12-09：批次票（bd_ticket_guard_* / bd-web-sign-* / _bd_ticket_crypt_*）
+        //   和 sessionid 一样是「这一批会话的产物」。`skip_login` 模式下绝不能从旧配置
+        //   灌进登录窗 —— 新 sessionid 配旧票，服务端判重放并当场作废会话。
+        || crate::login_api::is_auth_ticket_cookie(name)
 }
 
 /// 把已有 Cookie 灌进窗口。
@@ -397,6 +403,16 @@ fn inject_cookies_via_manager(webview: &wry::WebView, cookie: &str) -> u32 {
             // 灌进去的就是上一批会话的票（实测 create_time 2026-11-29），新会话一
             // 配旧票发出去，服务端判重放并作废会话 —— 表现为「登录后两分钟就未登录」。
             if crate::login_api::is_auth_ticket_cookie(name) {
+                continue;
+            }
+            // ★ 2026-12-09：`dy_relation_signer` / `dy_current_user_profile` 是**上一批
+            //   会话的产物**，跨批续传只会造成「Cookie 票 ≠ signer 票」的错配（本轮线上
+            //   实测 Cookie `hash.kNCHh+jj…` vs signer `hash.nSuETzD…`，pubkey 还是
+            //   验证窗那个 profile 的）。登录窗 entries 里一旦带着这份旧 signer，
+            //   status_sync 拿它跟本批 Cookie 票比对必然「不同批」→ signer 被清掉 →
+            //   写操作（点赞/收藏）全 403。新 signer 由页面内探针（login_probe.js）
+            //   在本窗口的页面上下文里重新产出，不需要从老 Cookie 里继承。
+            if name == "dy_relation_signer" || name == "dy_current_user_profile" {
                 continue;
             }
             let name_w = windows::core::HSTRING::from(name);
