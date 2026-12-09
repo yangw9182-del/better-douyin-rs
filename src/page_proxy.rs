@@ -213,15 +213,15 @@ static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex
 static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// 代理窗静置多久后回收。
 ///
-/// ★ 2026-12-09 用户要求：不要常驻，**有需求才用、用完就关**。
+/// ★ 2026-12-09 用户要求：**不要常驻，写完就关，有需求才起**。
 ///
-/// 但不能「用完立刻关」：冷启一次要 20~30s（页面加载 + SDK 挂载 + 门禁轮询）。
-/// 若 3s 就回收，用户连点两个赞就要吃两次冷启，体验比常驻差得多。
-/// 所以取 90s 宽限：一波操作（连续点赞/收藏/上报）共用同一个窗；
-/// 停手 90s 后自动回收，内存回到只剩主窗。
+/// 留 5 秒而不是 0：同一次操作（例如点赞）在代码里会连着走「门禁探测 + 写请求」，
+/// 偶尔还有紧随其后的上报，5s 足以把它们合进同一个窗；0 会让同一次操作自己打自己。
 ///
-/// `BD_PROXY_IDLE_SECS` 可覆盖（夹在 1~3600 秒）。
-const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// 代价（实测，必须知道）：代理窗关闭后下一次写请求要冷启，**约 20~30s**
+/// （页面加载 + SDk 挂载 + 门禁轮询）。这是「用完就关」的固有成本，不是 bug。
+/// 想让它多活一会儿、把一波连点合并，用 `BD_PROXY_IDLE_SECS=90`。
+const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 实测/调试用：`BD_PROXY_IDLE_SECS=30` 可以把空闲阈值调大/调小。
 fn proxy_idle_timeout() -> std::time::Duration {
