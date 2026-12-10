@@ -1340,7 +1340,17 @@ async fn probe_page_signs(ws: &str) -> Option<Value> {
 ///
 /// 自测本身是幂等 GET，不影响会话；每个 IM 请求最多多耗 2×0.7s，可接受。
 async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
-    wait_page_quiescent(ws, budget, 5).await
+    // ★ 2026-12-10（第二次纠偏）：`need` 从 5 降到 2，改用**文档年龄**兜底。
+    //
+    // 上一版靠「同一文档连续 5 次自测通过」凑时长（5×700ms=3.5s），但冷启期自测
+    // 本身每次要 1~2s（`profile/self` 是真实网络请求），实际耗时 10s+，而每条私信
+    // 要过两次门禁（建会话 + 发消息），冷启单条 DM 因此被拖到 27~42s。
+    //
+    // 现在重建载风暴的真凶已经修掉了（`src/login.rs` 的 `hidden_once`：原来
+    // `HideProxy` 在一个代理进程里会重复触发 73 次，每次都 `location.replace`
+    // 整页重载），重载不再规律性发生，于是「文档已经活了多久」就是最便宜也最准的
+    // 稳定性判据 —— `performance.now()` 直接给答案，不需要额外网络请求。
+    wait_page_quiescent(ws, budget, 2).await
 }
 
 /// 「页面真的稳下来了」的门禁：同一份文档（`performance.timeOrigin` 不变）连续
@@ -1364,8 +1374,17 @@ async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
 /// 重载 —— 这正是 5 轮冷启发私信里 2 次回「动作代理不可用（TypeError: Failed
 /// to fetch）」的机制（重跑也一样用弱门禁，于是 3 次全撞进导航窗口）。
 ///
-/// 现在要求 `timeOrigin` 连续 `need` 次不变（need=5 时约 3.5s），既大于一次
-/// `recommend=1` 软导航的抖动，又小于 7s 的重载周期，能稳定收敛到最后一次重载之后。
+/// ★★ 2026-12-10 二次纠偏（重要）：上面这段「每 7~8 秒重载」**不是抖音首页的正常
+/// 行为**，而是我们自己的 bug —— `src/login.rs` 的 `HideProxy` 在一个代理进程里
+/// 被重复投递了 **73 次**（日志里 `post accepted=true` 与「隐藏代理窗口」各 73 行），
+/// 每次处理都执行 `location.replace('https://www.douyin.com/')`，于是页面被自己
+/// 反复踩着重载。该 bug 修掉之后（`hidden_once` 一次性闸门 + 同 URL 不导航），
+/// 同一个 90s 采样里整窗只出现 2 个文档（`about:blank` → `douyin.com`，之后
+/// 一直是同一份），冷启 5 轮私信 5/5 成功。
+///
+/// 所以门禁**不需要**再靠「凑够 3.5s 稳定期」来对抗重载：`need=2` 加上
+/// 「文档年龄 ≥1.2s」就足够，否则每过一道门禁都要多花 5~10s（自测本身是真网络
+/// 请求），一条冷启私信要过两道门禁，白烧 20s+。
 async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -> bool {
     let deadline = std::time::Instant::now() + budget;
     let self_test = "(async () => { \
@@ -1376,9 +1395,13 @@ async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -
             const t = await r.text(); \
             return JSON.stringify({ s: r.status, n: t.length, \
                 o: String(location.origin), rs: String(document.readyState), \
-                to: +(performance.timeOrigin || 0) }); \
+                to: +(performance.timeOrigin || 0), age: +(performance.now() || 0) }); \
         } catch (e) { return JSON.stringify({ e: String(e) }); } \
     })()";
+    // 文档至少要活过这么久才算稳：冷启时首页在 `about:blank → douyin.com` 之后
+    // 还会做 `?recommend=1` 软导航，并且偶尔再来一次硬导航；文档年龄太小说明
+    // 它刚被换过，此刻发写请求仍可能撞进下一次导航。
+    const MIN_DOC_AGE_MS: f64 = 1200.0;
     let need = need.max(1);
     let mut stable = 0u32;
     let mut last_doc: Option<f64> = None;
@@ -1407,11 +1430,13 @@ async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -
                         .map(|s| s == "complete")
                         .unwrap_or(false);
                     let to = parsed.get("to").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let age = parsed.get("age").and_then(|x| x.as_f64()).unwrap_or(0.0);
                     ok_now = parsed.get("s").and_then(|x| x.as_u64()).is_some()
                         && parsed.get("n").and_then(|x| x.as_u64()).unwrap_or(0) > 20
                         && on_src
                         && done
-                        && to > 0.0;
+                        && to > 0.0
+                        && age >= MIN_DOC_AGE_MS;
                     if ok_now {
                         doc = Some(to);
                     }
