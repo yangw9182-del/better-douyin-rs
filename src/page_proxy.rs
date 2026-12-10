@@ -508,11 +508,17 @@ async fn eval_with_cors_override(
             break;
         }
         eprintln!("[page_proxy] 代理页还没落到抖音源（about:blank/其它域），等就绪后再发写请求");
-        if !wait_page_ready(ws_url, std::time::Duration::from_secs(30)).await {
+        if !wait_page_ready(ws_url, std::time::Duration::from_secs(50)).await {
             break;
         }
     }
-    const ATTEMPTS: u32 = 3;
+    // ★ 2026-12-10：从 3 提到 5。冷启期页面每 7~8 秒整体重载一次（采样见
+    // `wait_page_quiescent` 的注释），单次重载窗口约 2~3s。门禁加强到「同一文档
+    // 连续 5 次通过」后，单轮撞上导航的概率已很低，但 5 轮冷启实测里仍出现过
+    // 一次「3 轮全撞上」（那一轮用的是加重前的弱门禁），所以次数留余量。
+    // 重跑安全性由 `wrap_with_dup_guard` 判定（只在请求被证明没出进程时才重发），
+    // `v1/message/send` 不会被重复投递。
+    const ATTEMPTS: u32 = 5;
     for attempt in 0..ATTEMPTS {
         match eval_with_cors_override_once(ws_url, url_pattern, origin, &wrapped).await {
             Ok(v) => {
@@ -553,7 +559,7 @@ async fn eval_with_cors_override(
                 ))
                 .await;
                 // 页面刚跳转过，新上下文要等安全 SDK 挂回来才能发跨域请求。
-                if !wait_page_ready(ws_url, std::time::Duration::from_secs(20)).await {
+                if !wait_page_ready(ws_url, std::time::Duration::from_secs(40)).await {
                     eprintln!("[page_proxy] 重跑前页面仍未就绪，仍然再试一枪");
                 }
             }
@@ -1334,6 +1340,33 @@ async fn probe_page_signs(ws: &str) -> Option<Value> {
 ///
 /// 自测本身是幂等 GET，不影响会话；每个 IM 请求最多多耗 2×0.7s，可接受。
 async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
+    wait_page_quiescent(ws, budget, 5).await
+}
+
+/// 「页面真的稳下来了」的门禁：同一份文档（`performance.timeOrigin` 不变）连续
+/// `need` 次通过「抖音源 + readyState=complete + 自测 fetch 拿到非空 body」。
+///
+/// ★★★ 2026-12-10 实测纠偏：原来的门禁只看「连续两次自测成功」（间隔 700ms），
+/// 在冷启期是不够的。用 `_cold_nav_timeline.py` 每 250ms 采样 9233 的页面身份，
+/// 一次冷启的真实序列是：
+///
+/// ```text
+///  4.74s  href=about:blank            timeOrigin=...807652  (opaque)
+///  6.86s  https://www.douyin.com/     timeOrigin=...809475  ← 第 1 次真导航
+/// 12.42s  https://www.douyin.com/?recommend=1  （软导航，文档未换）
+/// 14.66s  https://www.douyin.com/     timeOrigin=...816554  ← 第 2 次重载
+/// 20.01s  https://www.douyin.com/?recommend=1
+/// 21.62s  https://www.douyin.com/     timeOrigin=...823956  ← 第 3 次重载
+/// ```
+///
+/// 也就是说冷启期页面每 7~8 秒就整体重载一次，而「两次自测成功」只跨 1.4s，
+/// 完全能整体落在两次重载之间的稳定段里、并留出足够余量让写请求正好撞上下一次
+/// 重载 —— 这正是 5 轮冷启发私信里 2 次回「动作代理不可用（TypeError: Failed
+/// to fetch）」的机制（重跑也一样用弱门禁，于是 3 次全撞进导航窗口）。
+///
+/// 现在要求 `timeOrigin` 连续 `need` 次不变（need=5 时约 3.5s），既大于一次
+/// `recommend=1` 软导航的抖动，又小于 7s 的重载周期，能稳定收敛到最后一次重载之后。
+async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -> bool {
     let deadline = std::time::Instant::now() + budget;
     let self_test = "(async () => { \
         try { \
@@ -1341,12 +1374,17 @@ async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
                 ?device_platform=webapp&aid=6383&channel=channel_pc_web', \
                 { method: 'GET', credentials: 'include' }); \
             const t = await r.text(); \
-            return JSON.stringify({ s: r.status, n: t.length }); \
+            return JSON.stringify({ s: r.status, n: t.length, \
+                o: String(location.origin), rs: String(document.readyState), \
+                to: +(performance.timeOrigin || 0) }); \
         } catch (e) { return JSON.stringify({ e: String(e) }); } \
     })()";
+    let need = need.max(1);
     let mut stable = 0u32;
+    let mut last_doc: Option<f64> = None;
     loop {
         let mut ok_now = false;
+        let mut doc: Option<f64> = None;
         if let Ok(v) = eval_in_page(ws, self_test).await {
             if let Some(txt) = v
                 .get("result")
@@ -1356,15 +1394,41 @@ async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
                 if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
                     // 只要没抛 `Failed to fetch` 且拿到了非空响应体，就说明页面
                     // 上下文此刻能发请求（HTTP 状态是不是 200 交给上层判）。
+                    // 另外必须确认「这是抖音源上、加载完成的文档」，否则
+                    // about:blank / 别的域上的 fetch 永远会失败。
+                    let on_src = parsed
+                        .get("o")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.contains("douyin.com"))
+                        .unwrap_or(false);
+                    let done = parsed
+                        .get("rs")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s == "complete")
+                        .unwrap_or(false);
+                    let to = parsed.get("to").and_then(|x| x.as_f64()).unwrap_or(0.0);
                     ok_now = parsed.get("s").and_then(|x| x.as_u64()).is_some()
-                        && parsed.get("n").and_then(|x| x.as_u64()).unwrap_or(0) > 20;
+                        && parsed.get("n").and_then(|x| x.as_u64()).unwrap_or(0) > 20
+                        && on_src
+                        && done
+                        && to > 0.0;
+                    if ok_now {
+                        doc = Some(to);
+                    }
                 }
             }
         }
-        // 连续两次成功才算：单次成功后面往往紧跟一次软导航（见上面的采样表）。
+        // 文档换了（重载）就重新计数：跨文档的「连续成功」没有意义。
         if ok_now {
-            stable += 1;
-            if stable >= 2 {
+            match (doc, last_doc) {
+                (Some(d), Some(prev)) if (d - prev).abs() < 0.5 => stable += 1,
+                (Some(d), _) => {
+                    stable = 1;
+                    last_doc = Some(d);
+                }
+                _ => stable = 0,
+            }
+            if stable >= need {
                 return true;
             }
         } else {
@@ -1758,7 +1822,7 @@ pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String>
     };
     ensure_session(&ws).await;
     // ★ 2026-12-10：等页面真正「能发跨域请求」再发，别在加载期撞 `Failed to fetch`。
-    if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
@@ -1820,7 +1884,7 @@ pub async fn page_post_protobuf(url: &str, body: &[u8]) -> Result<Value, String>
     ensure_session(&ws).await;
     // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
     // 只等就绪、不重发请求，所以对非幂等的写帧也安全。
-    if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
@@ -1924,7 +1988,7 @@ pub async fn page_post_protobuf_bytes(
     // 页面加载期直接 fetch，拿到 `TypeError: Failed to fetch`（实测单次失败 6.87s，
     // 紧接着重试 0.88s 就成功）。先等页面就绪再发，且**不重发请求** ——
     // `v1/message/send` 非幂等，重复提交会造成重复私信。
-    if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
     if trace { eprintln!("[page_proxy] page ready"); }
@@ -2205,7 +2269,7 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
     ensure_session(&ws).await;
     // ★ 2026-12-10：冷启时首页还在加载，页面内 fetch 会抛 `TypeError: Failed to fetch`
     // （读接口同样中招，实测私信读冷启第一条就失败）。等页面就绪再发。
-    if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
@@ -2262,7 +2326,7 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
                 last = e;
                 tokio::time::sleep(std::time::Duration::from_millis(500 + 500 * u64::from(attempt)))
                     .await;
-                let _ = wait_page_ready(&ws, std::time::Duration::from_secs(20)).await;
+                let _ = wait_page_ready(&ws, std::time::Duration::from_secs(40)).await;
                 continue;
             }
         };
@@ -2289,7 +2353,7 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
             last = why;
             tokio::time::sleep(std::time::Duration::from_millis(600 + 600 * u64::from(attempt)))
                 .await;
-            let _ = wait_page_ready(&ws, std::time::Duration::from_secs(20)).await;
+            let _ = wait_page_ready(&ws, std::time::Duration::from_secs(40)).await;
             continue;
         }
         return Ok(parsed);
@@ -2317,7 +2381,7 @@ pub async fn page_fetch_get(url: &str) -> Result<Value, String> {
     ensure_session(&ws).await;
     // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
     // 读接口只等就绪、不重发，安全。
-    if !wait_page_ready(&ws, std::time::Duration::from_secs(30)).await {
+    if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
     }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
