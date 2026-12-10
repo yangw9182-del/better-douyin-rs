@@ -370,6 +370,92 @@ pub(crate) const AUDIO_GUARD_JS: &str = r#"
 })();
 "#;
 
+/// 弹幕动画豁免：把全局 `prefers-reduced-motion` 压扁规则从弹幕层里摘出去。
+///
+/// 缺陷现象（用户报「弹幕好像没有了」）与实测证据（CDP，2026-12-11）：
+///  - 后端与前端链路都是好的：`/api/get_danmaku` 有数据，`Gl` 收到 30~427 条，
+///    节点也确实挂进了 `[data-danmaku-items]` 容器；
+///  - 但 MutationObserver 看到每个节点**挂上 25~32ms 就被摘掉**，
+///    `animationstart` 与 `animationend` 落在同一毫秒（`elapsed: 0`），
+///    容器 `data-danmaku-active` 恒为 0 —— 也就是「闪一下就没了」，
+///    在 60fps 下等于看不见；
+///  - 节点 inline 写的是 `animation: better-douyin-danmaku-fly 10.574s …`，
+///    而 `getComputedStyle().animationDuration === "1e-05s"`；
+///  - `matchMedia('(prefers-reduced-motion: reduce)').matches === true`（本机 WebView2
+///    上报了「减少动态效果」），前端样式表里有一条全局规则
+///    `@media(prefers-reduced-motion:reduce){*,:before,:after{animation-duration:.01ms!important;…}}`
+///    （`web/assets/style-1Xp1QAWt.css`）。
+///  于是弹幕动画被压成 0.01ms → `animationend` 立即触发 → 前端 `onAnimationEnd`
+///  的剪枝回调把节点删掉。弹幕不是没数据，是被自己的无障碍规则秒删。
+///
+/// 为什么必须在 CSSOM 里**改掉原规则**，而不是追加一条新规则：
+///  - 原声明带 `!important`，而弹幕的时长写在元素的 inline style 上，
+///    inline 普通声明永远输给作者 `!important`，所以「再加一条规则」救不回来
+///    （实测追加 `@media{*:not([data-danmaku-items])…}` 后 item 仍为 `1e-05s`）；
+///  - 只能把原规则的选择器从 `*` 改成 `*:not([data-danmaku-items]):not([data-danmaku-items] *)`，
+///    让它**不再匹配**弹幕容器及其子树。实测改完后容器内 `10.574s`、
+///    容器外对照元素仍为 `1e-05s`（其余无障碍行为原样保留）。
+///
+/// 同时 `web/assets/style-1Xp1QAWt.css` 里那条规则已被直接改写成同样的选择器，
+/// 这里做运行时兜底：万一以后前端样式重新构建、把文件改回去，这一层仍然生效。
+pub(crate) const DANMAKU_MOTION_JS: &str = r#"
+(() => {
+  if (window.__bdDanmakuMotion) return;
+  window.__bdDanmakuMotion = true;
+
+  const EXCLUDE = '[data-danmaku-items]';
+  const SEL = '*:not(' + EXCLUDE + '):not(' + EXCLUDE + ' *)';
+
+  const patch = () => {
+    let patched = 0;
+    for (const sheet of Array.from(document.styleSheets || [])) {
+      let rules;
+      try { rules = sheet.cssRules; } catch (e) { continue; }   // 跨域表读不到，跳过
+      if (!rules) continue;
+      for (const rule of Array.from(rules)) {
+        if (!rule || rule.type !== CSSRule.MEDIA_RULE) continue;
+        const media = (rule.media && rule.media.mediaText) || '';
+        if (!/prefers-reduced-motion\s*:\s*reduce/.test(media)) continue;
+        for (const inner of Array.from(rule.cssRules || [])) {
+          const style = inner.style;
+          if (!style) continue;
+          // 只认那条「把所有元素的动画压成 0.01ms」的全局规则。
+          if (!style.getPropertyValue('animation-duration')) continue;
+          if (!/\*/.test(inner.selectorText || '')) continue;
+          if ((inner.selectorText || '').indexOf(EXCLUDE) !== -1) continue;  // 幂等
+          const decl = [];
+          for (const prop of ['transition-duration', 'animation-duration', 'animation-iteration-count']) {
+            const v = style.getPropertyValue(prop);
+            if (v) decl.push(prop + ':' + v + '!important');
+          }
+          if (!decl.length) continue;
+          const css = SEL + ',::before,::after{' + decl.join(';') + '}';
+          try {
+            const idx = Array.prototype.indexOf.call(rule.cssRules, inner);
+            rule.deleteRule(idx);
+            rule.insertRule(css, idx);
+            patched++;
+          } catch (e) {}
+        }
+      }
+    }
+    return patched;
+  };
+
+  const run = () => { try { if (patch()) window.__bdDanmakuMotionPatched = true; } catch (e) {} };
+
+  run();
+  try { document.addEventListener('DOMContentLoaded', run, { once: true }); } catch (e) {}
+  try { window.addEventListener('load', run, { once: true }); } catch (e) {}
+  // 样式表可能比本脚本晚到（link 后插入 / SPA 换页），用 head 变更 + 定时兜底重跑。
+  try {
+    new MutationObserver(run).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (e) {}
+  let n = 0;
+  const timer = setInterval(() => { run(); if (++n >= 60) clearInterval(timer); }, 1000);
+})();
+"#;
+
 fn parse_command(body: &str) -> Option<ShellCommand> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     match value.get("action")?.as_str()? {
@@ -508,6 +594,7 @@ pub fn run(url: String) -> wry::Result<()> {
         .with_initialization_script(BRIDGE_JS)
         .with_initialization_script(MEDIA_WATCH_JS)
         .with_initialization_script(AUDIO_GUARD_JS)
+        .with_initialization_script(DANMAKU_MOTION_JS)
         .with_new_window_req_handler(|url, _features| {
             // 站外链接交给系统浏览器，避免在内嵌窗口里打开无关页面。
             let _ = open_in_browser(&url);
