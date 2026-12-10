@@ -887,7 +887,8 @@ async fn post_frame(
 fn message_json(message: &im_proto::ImMessage) -> Value {
     json!({
         "conversation_id": message.conversation_id,
-        "conversation_short_id": message.conversation_short_id,
+        // 字符串：7.41e18 > 2^53，数字形态过一趟前端 JS 会丢精度（见 `u64_field`）。
+        "conversation_short_id": message.conversation_short_id.to_string(),
         "conversation_type": message.conversation_type,
         "server_message_id": message.server_message_id,
         "index_in_conversation": message.index_in_conversation,
@@ -943,6 +944,123 @@ pub fn normalize_content(raw: &str) -> String {
 // 私信：建会话 / 发文本 / 拉历史
 // ---------------------------------------------------------------------------
 
+/// 「发一条消息」时复用会话的缓存（`to_uid` → 会话三元组）。
+///
+/// ★ 2026-12-11 实测：`send_text` 原来**每条消息都先调一次 `create_conversation`**
+/// （cmd 609），而那一次调用在页面代理里要独自过一次 `wait_page_ready` 门禁
+/// （实测 1.5~6s），真正发消息（cmd 100）还要再过一次。拆开计时（`_dm_split.js`）：
+///
+/// | 环节                       | 冷启     | 温热   |
+/// |----------------------------|----------|--------|
+/// | create_conversation        | ~2.0s    | 1.4~2s |
+/// | message/send               | ~1.4s    | 0.9~1s |
+/// | 两者各自的页面门禁          | 各 1.5~6s | 同左   |
+///
+/// 而 `create` 是幂等的——同一个 peer 永远回同一个 `conversation_id` /
+/// `conversation_short_id` / type。缓存起来后，连续对话里的第二条及以后只需一次
+/// 页面调用，延迟直接砍半；也不会再出现「刚发完一条，再发一条又慢好几秒」。
+///
+/// 失效策略（三条，宁可多建一次也不能发到错会话）：
+///   1. TTL 30 分钟（会话不会被服务端换掉，但长驻进程不该永久信任）；
+///   2. 服务端明确回 `conversation not found` / `invalid conversation` 时立刻作废；
+///   3. 手动/调试：`BD_IM_CONV_CACHE=0` 关闭。
+static CONV_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+> = std::sync::OnceLock::new();
+const CONV_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn conv_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("BD_IM_CONV_CACHE").ok().as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+fn conv_cache_key(signer: &RelationSigner, to_uid: &str) -> String {
+    format!("{}:{to_uid}", signer.uid)
+}
+
+fn conv_cache_get(signer: &RelationSigner, to_uid: &str) -> Option<Value> {
+    if !conv_cache_enabled() {
+        return None;
+    }
+    let cell = CONV_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let guard = cell.lock().ok()?;
+    let (at, value) = guard.get(&conv_cache_key(signer, to_uid))?;
+    if at.elapsed() >= CONV_CACHE_TTL {
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn conv_cache_put(signer: &RelationSigner, to_uid: &str, conversation: &Value) {
+    if !conv_cache_enabled() {
+        return;
+    }
+    let cell = CONV_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+        guard.insert(
+            conv_cache_key(signer, to_uid),
+            (std::time::Instant::now(), conversation.clone()),
+        );
+    }
+}
+
+/// 作废某条缓存。服务端说会话不存在时调用，下一次发送会自动重新建会话。
+pub fn forget_conversation(signer: &RelationSigner, to_uid: &str) {
+    let cell = CONV_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+        guard.remove(&conv_cache_key(signer, to_uid));
+    }
+}
+
+/// 取会话三元组：命中缓存就用，没命中才真的建会话（建完立刻缓存）。
+///
+/// `pin_friend` / `send_text` / `get_history` 都走这里，保证「同一次对话里只建一次会话」。
+pub async fn ensure_conversation(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+) -> anyhow::Result<Value> {
+    if let Some(cached) = conv_cache_get(signer, to_uid) {
+        return Ok(cached);
+    }
+    let conversation = create_conversation(client, signer, to_uid).await?;
+    conv_cache_put(signer, to_uid, &conversation);
+    Ok(conversation)
+}
+
+/// 从会话/消息 JSON 里取 64 位整数字段，**同时接受数字与字符串**。
+///
+/// ★ 2026-12-11：`conversation_short_id` 实测是 7410460764789655000（≈7.41e18），
+/// 远超 JS `Number.MAX_SAFE_INTEGER`（2^53≈9.0e15）。序列化成 JSON 数字给前端后，
+/// 前端再原样传回来就已经被四舍五入（…655000 → …654976 之类），
+/// `get_by_conversation` 于是回 `conversation not found`（实测 1771ms 后失败）。
+/// 所以对外一律**字符串化**，对内解析时两种都认。
+fn u64_field(value: &Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// 会话 JSON 的对外形状：`conversation_short_id` 以**字符串**输出（原因见 `u64_field`）。
+fn conversation_json(conversation: &Value) -> Value {
+    let mut out = conversation.clone();
+    if let Some(object) = out.as_object_mut() {
+        if object.contains_key("conversation_short_id") {
+            object.insert(
+                "conversation_short_id".to_string(),
+                json!(u64_field(conversation, "conversation_short_id").to_string()),
+            );
+        }
+    }
+    out
+}
+
 pub async fn create_conversation(
     client: &DouyinClient,
     signer: &RelationSigner,
@@ -990,16 +1108,13 @@ pub async fn send_text(
     to_uid: &str,
     content: &str,
 ) -> anyhow::Result<Value> {
-    let conversation = create_conversation(client, signer, to_uid).await?;
+    let conversation = ensure_conversation(client, signer, to_uid).await?;
     let conversation_id = conversation
         .get("conversation_id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let conversation_short_id: u64 = conversation
-        .get("conversation_short_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let conversation_short_id: u64 = u64_field(&conversation, "conversation_short_id");
     let ticket = conversation
         .get("ticket")
         .and_then(|v| v.as_str())
@@ -1139,13 +1254,22 @@ pub async fn send_text(
         "client_message_id": client_message_id,
         "message_id": message_id,
         "pending_ack": ack.is_none(),
-        "conversation": conversation,
+        "conversation": conversation_json(&conversation),
         "raw": parsed,
     }))
 }
 
 /// 拉取与某个好友的历史消息。
-pub async fn get_history(    client: &DouyinClient,
+///
+/// ★ 2026-12-11：优先**按 `to_uid` 反查会话**（走 `ensure_conversation`，命中缓存
+/// 就是 0 次页面调用），只有拿不到 uid 时才用调用方传进来的会话三元组。
+///
+/// 原因（实测 `_dm_split.js`）：前端传回来的 `conversation_short_id` 已经丢了精度
+/// （7.41e18 经 JS number 四舍五入），拿它去 `get_by_conversation` 一律回
+/// `conversation not found`（1771ms 白等）。而按 uid 反查既能拿到**准确**的
+/// short_id，又能复用刚发完消息时缓存里的会话，历史加载从 ~1.8s 降到 ~0.6s。
+pub async fn get_history(
+    client: &DouyinClient,
     signer: &RelationSigner,
     to_uid: &str,
     conversation_id: &str,
@@ -1153,29 +1277,25 @@ pub async fn get_history(    client: &DouyinClient,
     conversation_type: u32,
     cursor: i64,
 ) -> anyhow::Result<Value> {
-    let (conv_id, short_id, conv_type) = if !conversation_id.is_empty() && conversation_short_id > 0
-    {
-        (
-            conversation_id.to_string(),
-            conversation_short_id,
-            if conversation_type > 0 { conversation_type } else { 1 },
-        )
-    } else if !to_uid.trim().is_empty() {
-        let conversation = create_conversation(client, signer, to_uid).await?;
+    let (conv_id, short_id, conv_type) = if !to_uid.trim().is_empty() {
+        let conversation = ensure_conversation(client, signer, to_uid).await?;
         (
             conversation
                 .get("conversation_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            conversation
-                .get("conversation_short_id")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
+            u64_field(&conversation, "conversation_short_id"),
             conversation
                 .get("conversation_type")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u32,
+        )
+    } else if !conversation_id.is_empty() && conversation_short_id > 0 {
+        (
+            conversation_id.to_string(),
+            conversation_short_id,
+            if conversation_type > 0 { conversation_type } else { 1 },
         )
     } else {
         return get_recent_user_messages(client, signer, cursor).await;
@@ -1195,7 +1315,20 @@ pub async fn get_history(    client: &DouyinClient,
         page_fp.as_ref(),
     )?;
     let url = format!("{IMAPI}/v1/message/get_by_conversation");
-    let parsed = post_frame(client, &url, frame, false, false).await?;
+    let parsed = match post_frame(client, &url, frame, false, false).await {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            // 会话不存在 → 缓存里的那条肯定是坏的（换设备/账号被合并等），清掉，
+            // 下一次发送会重新建一次会话。其它错误（网络/风控）不动缓存。
+            let text = err.to_string();
+            if text.contains("conversation not found") || text.contains("invalid conversation") {
+                if !to_uid.trim().is_empty() {
+                    forget_conversation(signer, to_uid);
+                }
+            }
+            return Err(err);
+        }
+    };
     let messages = parsed
         .get("messages")
         .cloned()
@@ -1207,7 +1340,8 @@ pub async fn get_history(    client: &DouyinClient,
         "has_more": parsed.get("has_more").cloned().unwrap_or(json!(false)),
         "conversation": {
             "conversation_id": conv_id,
-            "conversation_short_id": short_id,
+            // 字符串输出：7.41e18 超过 2^53，数字形态过一趟 JS 前端就丢精度（见 `u64_field`）。
+            "conversation_short_id": short_id.to_string(),
             "conversation_type": conv_type,
         },
     }))

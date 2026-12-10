@@ -365,6 +365,8 @@ async fn friend_messages(State(state): State<SharedState>, Json(payload): Json<V
     .await
     {
         Ok(value) => {
+            // 打开会话同样是「正在聊天」：续租，免得用户看完消息回一句时又要冷启。
+            crate::page_proxy::extend_im_lease();
             // ★ 2026-11-29：桌面版以前只在本地清未读，网页端永远是「未读」。
             // 打开会话（首屏 cursor==0）时顺手把最新一条消息上报为已读，让网页端同步。
             if cursor == 0 {
@@ -387,9 +389,13 @@ async fn mark_read_best_effort(history: &Value) {
     if conv_id.is_empty() {
         return;
     }
+    // 字符串 / 数字都认：`conversation_short_id` 现在对外是字符串（>2^53 精度问题）。
     let conv_short_id = conversation
         .get("conversation_short_id")
-        .and_then(|v| v.as_u64())
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
         .unwrap_or(0);
     let conv_type = conversation
         .get("conversation_type")
@@ -478,7 +484,12 @@ async fn send_friend_message(
         }));
     };
     match im::send_text(&client, &signer, &to_uid, &content).await {
-        Ok(value) => ok(value),
+        Ok(value) => {
+            // ★ 2026-12-11：刚发过私信 = 正在聊天，把「代理窗租约」续 180s。
+            // 连续对话里下一条不必再冷启 20s（见 `page_proxy::extend_im_lease`）。
+            crate::page_proxy::extend_im_lease();
+            ok(value)
+        }
         Err(err) => fail(format!("发送私信失败: {err}")),
     }
 }

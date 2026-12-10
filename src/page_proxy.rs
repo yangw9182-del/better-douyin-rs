@@ -256,6 +256,47 @@ pub(crate) fn mark_proxy_use() {
     touch_proxy_use();
 }
 
+/// 「正在聊私信」的租约到期时刻。
+///
+/// ★ 2026-12-11：用户报「发的信息同步得很慢」，实测一次连续对话是这样：
+/// 发一条 → 5s 后代理窗被回收 → 下一条又要冷启 **20s**。聊天时的真实节奏是
+/// 「看对方回一句 → 隔十几秒再回一句」，5s 阈值几乎必然把每一条都变成冷启。
+///
+/// 但「用完即关」的约束仍然成立，所以这里不是常驻，而是**有需求才续租**：
+/// 只有真的发了/读了私信才把租约推到 `now + BD_IM_LEASE_SECS`（默认 180s，
+/// 0 表示关闭该机制、回到纯 5s 行为）。租约到期后窗口照旧被回收。
+static IM_LEASE_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// 聊天租约时长。180s 覆盖「一轮来回对话」，又短到不像是常驻。
+const IM_LEASE: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn im_lease() -> std::time::Duration {
+    match std::env::var("BD_IM_LEASE_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => std::time::Duration::ZERO,
+        Some(s) => std::time::Duration::from_secs(s.min(3600)),
+        None => IM_LEASE,
+    }
+}
+
+/// 续一次聊天租约。私信收发/读历史时调用。
+pub(crate) fn extend_im_lease() {
+    let lease = im_lease();
+    if lease.is_zero() {
+        return;
+    }
+    if let Ok(mut guard) = IM_LEASE_UNTIL.lock() {
+        *guard = Some(std::time::Instant::now() + lease);
+    }
+}
+
+fn im_lease_active() -> bool {
+    match IM_LEASE_UNTIL.lock() {
+        Ok(guard) => guard.map(|at| std::time::Instant::now() < at).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// 在途调用守卫：构造 +1，drop 时 -1（panic 也能正确归还）。
 struct InflightGuard;
 
@@ -299,6 +340,11 @@ pub fn start_idle_reaper() {
             if !idle {
                 continue;
             }
+            // 聊天租约内不回收：连续对话里每一条都冷启 20s 才是用户说的「同步很慢」。
+            // 租约只由真的收发/读私信来续（`extend_im_lease`），到期立即恢复 5s 行为。
+            if im_lease_active() {
+                continue;
+            }
             // 只回收动作代理子进程；登录窗（用户正在扫码）绝不碰。
             if !crate::login_api::is_action_proxy_child() {
                 continue;
@@ -310,6 +356,11 @@ pub fn start_idle_reaper() {
                 );
                 *LAST_USE.lock().unwrap() = None;
                 *SESSION_CHECKED.lock().unwrap() = None;
+                // 窗都没了，门禁缓存也必须作废：新窗的 ws url 可能逐字相同，
+                // 光靠 url 比较挡不住「拿旧窗的结论给新窗放行」。
+                if let Ok(mut ready) = PAGE_READY.lock() {
+                    *ready = None;
+                }
             }
         })
         .ok();
@@ -1340,6 +1391,17 @@ async fn probe_page_signs(ws: &str) -> Option<Value> {
 ///
 /// 自测本身是幂等 GET，不影响会话；每个 IM 请求最多多耗 2×0.7s，可接受。
 async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
+    // ★ 2026-12-11：**同一份文档在 25 秒内只过一次完整门禁**。
+    //
+    // 实测（`_dm_split.js` 拆时）：发一条私信要过两次门禁（建会话 cmd 609 +
+    // 发消息 cmd 100），每次 1.5~6s，合计占单条延迟的一半以上，而两次门禁之间页面
+    // **没有任何变化**（`performance.timeOrigin` 一致）。所以这里加一层短缓存：
+    //   1. 先做一次极轻的探测（只读 `timeOrigin`/`readyState`/`now()`，不发网络请求）；
+    //   2. 同一份文档、年龄 > 1.2s、距上次通过 < 25s → 直接放行。
+    // 冷启或换文档时探测对不上，自然走下面的完整门禁，稳妥性不变。
+    if page_ready_recent(ws).await {
+        return true;
+    }
     // ★ 2026-12-10（第二次纠偏）：`need` 从 5 降到 2，改用**文档年龄**兜底。
     //
     // 上一版靠「同一文档连续 5 次自测通过」凑时长（5×700ms=3.5s），但冷启期自测
@@ -1350,7 +1412,73 @@ async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
     // `HideProxy` 在一个代理进程里会重复触发 73 次，每次都 `location.replace`
     // 整页重载），重载不再规律性发生，于是「文档已经活了多久」就是最便宜也最准的
     // 稳定性判据 —— `performance.now()` 直接给答案，不需要额外网络请求。
-    wait_page_quiescent(ws, budget, 2).await
+    match wait_page_quiescent(ws, budget, 2).await {
+        Some(time_origin) => {
+            remember_page_ready(ws, time_origin);
+            true
+        }
+        None => false,
+    }
+}
+/// 「刚才这份文档已经过一次门禁」的缓存：`(通过时刻, ws_url, timeOrigin)`。
+///
+/// 只存最近一条：同一条消息的「建会话 → 发消息」两次门禁必然相邻，留历史反而
+/// 容易在换文档后误放行。
+static PAGE_READY: std::sync::Mutex<Option<(std::time::Instant, String, f64)>> =
+    std::sync::Mutex::new(None);
+
+/// 缓存有效期。25s：够覆盖一次「建会话 + 发消息 + 已读上报」的全部页面调用，
+/// 又短到页面悄悄换文档后能在一个窗口内失效。
+const PAGE_READY_TTL: std::time::Duration = std::time::Duration::from_secs(25);
+
+fn remember_page_ready(ws: &str, time_origin: f64) {
+    if let Ok(mut guard) = PAGE_READY.lock() {
+        *guard = Some((std::time::Instant::now(), ws.to_string(), time_origin));
+    }
+}
+
+/// 轻量探测：这份文档是否就是刚才过一次门禁的那份，且现在仍然 complete。
+async fn page_ready_recent(ws: &str) -> bool {
+    let cached_to = {
+        let Ok(guard) = PAGE_READY.lock() else {
+            return false;
+        };
+        match guard.as_ref() {
+            Some((at, cached_ws, to)) if at.elapsed() < PAGE_READY_TTL && cached_ws == ws => *to,
+            _ => return false,
+        }
+    };
+    const PROBE: &str = "(function(){ try { return JSON.stringify({ \
+        to: +(performance.timeOrigin || 0), \
+        age: +(performance.now() || 0), \
+        rs: String(document.readyState), \
+        o: String(location.origin) }); } catch (e) { return ''; } })()";
+    let Ok(value) = eval_in_page(ws, PROBE).await else {
+        return false;
+    };
+    let Some(text) = value
+        .get("result")
+        .and_then(|x| x.get("value"))
+        .and_then(|x| x.as_str())
+    else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let to = parsed.get("to").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let age = parsed.get("age").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let ready = parsed
+        .get("rs")
+        .and_then(|x| x.as_str())
+        .map(|s| s == "complete")
+        .unwrap_or(false);
+    let on_src = parsed
+        .get("o")
+        .and_then(|x| x.as_str())
+        .map(|s| s.contains("douyin.com"))
+        .unwrap_or(false);
+    ready && on_src && to > 0.0 && (to - cached_to).abs() < 0.5 && age >= 1200.0
 }
 
 /// 「页面真的稳下来了」的门禁：同一份文档（`performance.timeOrigin` 不变）连续
@@ -1385,7 +1513,7 @@ async fn wait_page_ready(ws: &str, budget: std::time::Duration) -> bool {
 /// 所以门禁**不需要**再靠「凑够 3.5s 稳定期」来对抗重载：`need=2` 加上
 /// 「文档年龄 ≥1.2s」就足够，否则每过一道门禁都要多花 5~10s（自测本身是真网络
 /// 请求），一条冷启私信要过两道门禁，白烧 20s+。
-async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -> bool {
+async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -> Option<f64> {
     let deadline = std::time::Instant::now() + budget;
     let self_test = "(async () => { \
         try { \
@@ -1454,13 +1582,14 @@ async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -
                 _ => stable = 0,
             }
             if stable >= need {
-                return true;
+                // 通过时把文档身份一起带出去，给 `PAGE_READY` 短缓存用。
+                return Some(last_doc.unwrap_or(0.0));
             }
         } else {
             stable = 0;
         }
         if std::time::Instant::now() >= deadline {
-            return false;
+            return None;
         }
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     }

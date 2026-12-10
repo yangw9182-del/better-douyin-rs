@@ -119,7 +119,9 @@ fn emit_message(state: &SharedState, message: &im_proto::ImMessage, self_uid: &s
         "im_message",
         json!({
             "conversation_id": message.conversation_id,
-            "conversation_short_id": message.conversation_short_id,
+            // 字符串输出，与 `im::get_history` 一致：7.41e18 超过 2^53，
+            // 数字形态过一趟前端 JS 就丢精度（见 `im.rs::u64_field`）。
+            "conversation_short_id": message.conversation_short_id.to_string(),
             "conversation_type": message.conversation_type,
             "server_message_id": message.server_message_id,
             "index_in_conversation": message.index_in_conversation,
