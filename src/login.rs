@@ -464,6 +464,18 @@ struct Shared {
     /// 上一次已经回传过的 Cookie 头。只有真的变了才再回传 —— 否则用户在窗口里慢慢登录时，
     /// 每 1.5 秒都会拿同一份（已失效的）Cookie 去打一次 verify，既浪费也容易触发风控。
     last_posted: Mutex<Option<String>>,
+    /// ★ 2026-12-10：`HideProxy` 只准发一次。
+    ///
+    /// 实测（`_run_err.log`）：一个代理进程里 `post accepted=true` 与
+    /// `隐藏代理窗口` 各出现 **73 次**，`accepted=false` 为 0。原因是
+    /// `handle_cookie_header` 的放行条件是「还没 posted_login **且** signer 已就绪」——
+    /// 而本账号 `dy_relation_signer` 迟迟不到位（日志 `signer=false`），于是每轮轮询
+    /// 只要 Cookie 头变了（msToken/ttwid 之类在页面活动时会刷新）就再回传一次，
+    /// 每次 `accepted=true` 都重发 `HideProxy`，而 `HideProxy` 处理里有一句
+    /// `location.replace('https://www.douyin.com/')` —— **每发一次就整页重载一次**。
+    /// 这就是「冷启期页面每 7~8 秒换一个 `performance.timeOrigin`」的真凶：
+    /// 页面刚稳定下来就又被自己踩着重载，写请求必然撞上 `Failed to fetch`。
+    hidden_once: AtomicBool,
 }
 
 /// 清掉登录专用 profile 里持久化的 Cookie 数据库。
@@ -619,6 +631,7 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
         posted_login: AtomicBool::new(false),
         signer_saved: AtomicBool::new(false),
         last_posted: Mutex::new(None),
+        hidden_once: AtomicBool::new(false),
     });
 
     // ★ 2026-11-20：动作代理常驻模式（--login BD_LOGIN_ACTION_PROXY=1）。
@@ -698,8 +711,17 @@ pub fn run_login_window(port: u16, timeout_secs: u64) -> wry::Result<()> {
                     //
                     // 整窗实测：代理 profile 884.7MB → 433.1MB（renderer 444.5→70.0），
                     // 且 GPU/浏览器进程继续保留，写操作无需冷启动（对比关窗再拉起要 8~12s）。
+                    // ★ 2026-12-10：只在**真的需要挪**的时候才导航。`location.replace`
+                    //   即使目标就是当前 URL 也会触发一次完整重载（实测 73 次隐藏 →
+                    //   73 次换 `performance.timeOrigin`）。代理窗首屏本来就是
+                    //   `ACTION_PROXY_URL`，登录成功后这一步通常是多余的重载，而它恰好
+                    //   发生在冷启写请求进行中 → `TypeError: Failed to fetch`。
                     let park_js = format!(
-                        "try {{ location.replace('{ACTION_PROXY_URL}'); }} catch (_) {{}}"
+                        "try {{ \
+                           const want = '{ACTION_PROXY_URL}'; \
+                           const now = String(location.href).split('#')[0]; \
+                           if (now !== want) {{ location.replace(want); }} \
+                         }} catch (_) {{}}"
                     );
                     let _ = webview.evaluate_script(&park_js);
                 }
@@ -880,7 +902,11 @@ fn handle_cookie_header(
             );
             // 用事件告诉事件循环隐藏窗口（如果它还没隐藏过）。posting 已复位，后续
             // Cookie 变化仍会被 handle_cookie_header 处理，但窗口隐藏后用户看不到页面。
-            let _ = proxy2.send_event(LoginEvent::HideProxy);
+            // ★ 2026-12-10：只发一次。隐藏动作里带 `location.replace(ACTION_PROXY_URL)`，
+            //   重复发 = 反复整页重载（实测 73 次），冷启写帧必崩。用 swap 做一次性闸门。
+            if !shared2.hidden_once.swap(true, Ordering::SeqCst) {
+                let _ = proxy2.send_event(LoginEvent::HideProxy);
+            }
             // 不回传 Done，窗口继续留。posted_login/signer_saved 已置位，handle_cookie_header
             // 不会重复回传；deadline 检查 !signer_saved 也不再会杀窗口（signer 已就绪）。
             return;
@@ -996,6 +1022,7 @@ pub fn run_verify_window(port: u16, target_url: String, timeout_secs: u64) -> wr
         posted_login: AtomicBool::new(false),
         signer_saved: AtomicBool::new(false),
         last_posted: Mutex::new(None),
+        hidden_once: AtomicBool::new(false),
     });
 
     // CookieManager 读全量 Cookie（含 HttpOnly）的通道：和登录窗口同一套实现。
