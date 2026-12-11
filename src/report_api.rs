@@ -42,6 +42,22 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/history/write", post(write_handler))
         .route("/api/history/read", get(read_handler))
+        .route("/api/history/pending", get(pending_handler))
+}
+
+/// `GET /api/history/pending` —— 补报队列自查（排了几条、代理窗在不在）。
+async fn pending_handler() -> Response {
+    let items: Vec<String> = {
+        let q = pending().lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().cloned().collect()
+    };
+    Json(json!({
+        "success": true,
+        "count": items.len(),
+        "proxy_running": page_proxy::page_target_ws_blocking().is_some(),
+        "items": items,
+    }))
+    .into_response()
 }
 
 /// 待补报的官方历史（代理窗没跑时先攒着）。
