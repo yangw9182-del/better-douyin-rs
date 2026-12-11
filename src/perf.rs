@@ -155,16 +155,25 @@ fn now_ms() -> i64 {
 }
 
 fn run_sample(script: &std::path::Path) -> Value {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(script)
-        .output();
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(script);
+    // ★ 必须加 CREATE_NO_WINDOW：不加的话每次采样都会在桌面上闪一个黑色控制台
+    // 窗口（实测每 4s 一次，窗口标题是 powershell.exe）。HUD/设置页开着时用户
+    // 会一直看到闪屏。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output();
 
     match output {
         Ok(out) => {

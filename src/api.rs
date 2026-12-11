@@ -2216,10 +2216,16 @@ async fn clipboard_write(Json(payload): Json<Value>) -> Response {
         .unwrap_or_default()
         .to_string();
     // 无额外依赖：调用系统 clip.exe（Windows 自带）。
-    let result = tokio::process::Command::new("cmd")
-        .args(["/c", "clip"])
-        .stdin(std::process::Stdio::piped())
-        .spawn();
+    let mut cmd = tokio::process::Command::new("cmd");
+    cmd.args(["/c", "clip"])
+        .stdin(std::process::Stdio::piped());
+    // 后台进程不要弹黑框（否则每次复制链接都会在桌面闪一下控制台）。
+    #[cfg(windows)]
+    {
+        // tokio 的 Command 自带 creation_flags（Windows）。
+        cmd.creation_flags(0x0800_0000);
+    }
+    let result = cmd.spawn();
     match result {
         Ok(mut child) => {
             use tokio::io::AsyncWriteExt;

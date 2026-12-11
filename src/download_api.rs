@@ -907,10 +907,16 @@ async fn select_directory() -> Response {
         $d.Description = 'Select download folder'; \
         $d.ShowNewFolderButton = $true; \
         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-    let output = tokio::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-STA", "-Command", script]);
+    // ★ 不加 CREATE_NO_WINDOW 会先弹出一个「管理员: C:\Windows\System32\
+    // WindowsPowerShell\v1.0\powershell.exe」的深蓝色控制台窗口，然后才出现
+    // 「浏览文件夹」对话框（实测确认）。加上之后只剩对话框本身。
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().await;
     match output {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
