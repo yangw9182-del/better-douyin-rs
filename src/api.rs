@@ -1673,6 +1673,11 @@ fn douyin_play_ratio_variants_with(url: &str, height: u32) -> Option<String> {
         return None;
     }
     let pos = url.find("ratio=")?;
+    // `pos` 是 `ratio=` 里 `r` 的位置；值从 `value_start` 开始。
+    // 拼回去时要取 `..pos`（不含 `ratio=`），否则会拼成 `ratio=ratio=720p`
+    // —— 服务端把整串当档位，直接按「无效档位」回落到默认档（实测仍给 1080p），
+    // 于是「降档兜底」看着成功、实际一点没降（2026-12-11 实测日志：
+    // `ratio 降档成功: …&ratio=ratio=720p&line=0`）。
     let value_start = pos + "ratio=".len();
     let value_end = url[value_start..]
         .find('&')
@@ -1680,7 +1685,7 @@ fn douyin_play_ratio_variants_with(url: &str, height: u32) -> Option<String> {
         .unwrap_or(url.len());
     Some(format!(
         "{}ratio={height}p{}",
-        &url[..value_start],
+        &url[..pos],
         &url[value_end..]
     ))
 }
@@ -2221,5 +2226,53 @@ mod sign {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod ratio_variant_tests {
+    use super::*;
+
+    const PLAY: &str = "https://www.douyin.com/aweme/v1/play/?video_id=v0200fg10000dcdbrbnog65tldltf5lg&ratio=1080p&line=0&aid=6383";
+
+    #[test]
+    fn rewrite_keeps_single_ratio_prefix() {
+        // 回归：旧实现拼成 `ratio=ratio=720p`，服务端当成无效档位回落到默认档，
+        // 「降档兜底」表面成功实际一点没降。
+        let out = douyin_play_ratio_variants_with(PLAY, 720).expect("should rewrite");
+        assert!(out.contains("ratio=720p"), "got {out}");
+        assert!(!out.contains("ratio=ratio="), "got {out}");
+        assert_eq!(out, PLAY.replace("ratio=1080p", "ratio=720p"));
+    }
+
+    #[test]
+    fn rewrite_when_ratio_is_last_param() {
+        let url = "https://x/aweme/v1/play/?video_id=abc&ratio=1080p";
+        assert_eq!(
+            douyin_play_ratio_variants_with(url, 480).unwrap(),
+            "https://x/aweme/v1/play/?video_id=abc&ratio=480p"
+        );
+    }
+
+    #[test]
+    fn rewrite_rejects_non_play_url() {
+        assert!(douyin_play_ratio_variants_with("https://x/other?a=1&ratio=1080p", 720).is_none());
+        assert!(douyin_play_ratio_variants_with("https://x/aweme/v1/play/?a=1", 720).is_none());
+    }
+
+    #[test]
+    fn variants_are_strictly_lower_and_parseable() {
+        let variants = douyin_play_ratio_variants(PLAY);
+        let heights: Vec<u32> = variants.iter().filter_map(|u| douyin_play_ratio(u)).collect();
+        assert_eq!(heights, vec![720, 540, 480]);
+        assert!(variants.iter().all(|v| !v.contains("ratio=ratio=")));
+    }
+
+    #[test]
+    fn variants_empty_when_ratio_missing_or_zero() {
+        assert!(douyin_play_ratio_variants("https://x/aweme/v1/play/?video_id=abc").is_empty());
+        assert!(douyin_play_ratio_variants("https://x/aweme/v1/play/?video_id=abc&ratio=0p").is_empty());
+        // 已经是 480p 时没有更低的档，不该生成任何候选。
+        assert!(douyin_play_ratio_variants("https://x/aweme/v1/play/?ratio=480p").is_empty());
     }
 }
