@@ -32,6 +32,13 @@ pub enum ShellCommand {
     /// 只有它为 false 且静置几秒后，才会去回收 GPU 进程（见 gpu_reclaim.rs）。
     /// 暂停但画面仍在时必须为 true —— 否则回收会把画面弄黑并让视频永久 err=3。
     MediaActive(bool),
+    /// 把窗口从最小化/后台拉回前台并聚焦。
+    ///
+    /// 用途：点系统通知时（`Notification.onclick`）用户期望看到应用窗口，
+    /// 但 WebView2 里的 `window.focus()` 只能聚焦**渲染进程的页面**，
+    /// 不会把已最小化的原生窗口还原，也不会抢系统前台焦点。
+    /// 所以前端经桥转过来，由 tao 侧做 `set_minimized(false)` + `set_focus()`。
+    Focus,
     /// 前端首帧已渲染完成（React 第一次 commit + 一帧绘制之后）。
     ///
     /// 为什么要它：窗口原先在第一个 `MainEventsCleared` 就 `set_visible(true)`，
@@ -62,6 +69,8 @@ const BRIDGE_JS: &str = r#"
       /// Rust 侧收到后才把窗口显示出来，用户第一眼看到的就是完整界面，
       /// 不会先看到空白/黑白闪烁。
       ui_ready: () => send({ action: 'ui_ready' }),
+      /// 点系统通知时把最小化/后台的窗口拉回前台（见 ShellCommand::Focus）。
+      focus: () => send({ action: 'focus' }),
     },
   };
   // pywebview 靠 CSS 类名识别可拖拽区域，wry 需要在拖拽区按下时主动发起系统拖动。
@@ -473,6 +482,7 @@ fn parse_command(body: &str) -> Option<ShellCommand> {
         "media_active" => Some(ShellCommand::MediaActive(
             value.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
         )),
+        "focus" => Some(ShellCommand::Focus),
         "ui_ready" => Some(ShellCommand::UiReady),
         _ => None,
     }
@@ -942,6 +952,15 @@ pub fn run(url: String) -> wry::Result<()> {
                     } else if idle_since.is_none() {
                         idle_since = Some(Instant::now());
                     }
+                }
+                ShellCommand::Focus => {
+                    // 还原 → 显示 → 聚焦。顺序不能反：先 set_focus 再 set_minimized(false)
+                    // 在 Windows 上焦点会被还原动作冲掉，窗口起来了但仍是后台。
+                    if window_for_event.is_minimized() {
+                        window_for_event.set_minimized(false);
+                    }
+                    window_for_event.set_visible(true);
+                    window_for_event.set_focus();
                 }
                 ShellCommand::UiReady => {
                     // 前端首帧已就位，这时候才把窗口亮出来。
