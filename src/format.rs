@@ -101,6 +101,19 @@ pub fn search_user_payload(user_info: &Value, item: Option<&Value>) -> Value {
     let user = user_info.get("user_info").unwrap_or(user_info);
     let statistics = user.get("statistics").cloned().unwrap_or_else(|| json!({}));
     let item = item.cloned().unwrap_or_else(|| json!({}));
+    // ★ 2026-12-12 根因修复（用户报「登录了却 0 作品/0 粉丝/0 关注/0 获赞」）：
+    // `/aweme/v1/web/user/profile/other/` 回来的 user 对象**没有 statistics 子对象**，
+    // 计数全是顶层的 `aweme_count` / `follower_count` / `following_count` /
+    // `total_favorited` / `favoriting_count`（实测 悬疑漫: aweme 462, 粉丝 145645）。
+    // 旧实现只从 `statistics` 取，于是详情页恒为 0。搜索接口的 user_info 才带
+    // `statistics`，两条路径都要兼容，所以先查 statistics、再回落顶层。
+    let stat = |key: &str| -> i64 {
+        let from_statistics = count_value(statistics.get(key));
+        if from_statistics != 0 {
+            return from_statistics;
+        }
+        count_value(user.get(key))
+    };
 
     json!({
         "uid": user.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -109,11 +122,11 @@ pub fn search_user_payload(user_info: &Value, item: Option<&Value>) -> Value {
             .filter(|s| !s.is_empty())
             .or_else(|| user.get("short_id").and_then(|v| v.as_str()))
             .unwrap_or_default(),
-        "follower_count": count_value(statistics.get("follower_count")),
-        "following_count": count_value(statistics.get("following_count")),
-        "total_favorited": count_value(statistics.get("total_favorited")),
-        "aweme_count": count_value(statistics.get("aweme_count")),
-        "favoriting_count": count_value(statistics.get("favoriting_count")),
+        "follower_count": stat("follower_count"),
+        "following_count": stat("following_count"),
+        "total_favorited": stat("total_favorited"),
+        "aweme_count": stat("aweme_count"),
+        "favoriting_count": stat("favoriting_count"),
         "signature": user.get("signature").and_then(|v| v.as_str()).unwrap_or_default(),
         "sec_uid": user.get("sec_uid").and_then(|v| v.as_str()).unwrap_or_default(),
         "avatar_thumb": avatar_url(user, &["avatar_thumb"]),

@@ -88,6 +88,14 @@ async fn action_via_page(State(_state): State<SharedState>, Json(payload): Json<
             &str_field(&payload, &["reply_to_reply_id"]),
         )
         .await,
+        // 发弹幕：offset_time 毫秒（前端 currentTime*1000）。
+        "danmaku_publish" => {
+            let offset = payload
+                .get("offset_time")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            crate::page_proxy::danmaku_publish(&aweme_id, &text, offset).await
+        }
         other => return fail_code(StatusCode::BAD_REQUEST, format!("未知动作: {other}")),
     };
 
@@ -269,6 +277,10 @@ fn call_page_proxy<'a>(
                     &str_field(payload, &["reply_to_reply_id"]),
                 )
                 .await
+            }
+            "danmaku_publish" => {
+                let offset = payload.get("offset_time").and_then(|v| v.as_i64()).unwrap_or(0);
+                crate::page_proxy::danmaku_publish(&aweme_id, &str_field(payload, &["text"]), offset).await
             }
             _ => Err(format!("未知动作: {action}")),
         }

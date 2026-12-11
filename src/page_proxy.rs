@@ -2703,6 +2703,40 @@ pub async fn comment_publish(
     parse_result(&page_fetch(&url, &body).await?)
         .map(|parsed| json!({ "success": true, "message": "评论已发布", "detail": parsed }))
 }
+
+/// 发送弹幕。
+///
+/// ★ 2026-12-12 端点实测（用户报「为什么没有发弹幕的地方」）：
+/// `/aweme/v1/web/danmaku/` 下 publish|send|create|add|submit 全部回
+/// `status_msg:"url doesn't match"`（路由不存在），只有 **`post_v2`** 是真路由：
+/// 纯 HTTP POST 回 `status_code:8 用户未登录`、GET 回 `url doesn't match`。
+/// 也就是说它要的是「页面上下文的登录态 + webSign」，和评论/点赞同一条路径，
+/// 所以这里走 `page_fetch`（页面内 fetch），不直连。
+///
+/// 参数沿用 `get_v2` 的量纲：`offset_time` 单位**毫秒**（前端传 `currentTime*1000`）。
+pub async fn danmaku_publish(aweme_id: &str, text: &str, offset_time: i64) -> Result<Value, String> {
+    let url = query_url("/aweme/v1/web/danmaku/post_v2/").await;
+    let offset = offset_time.max(0).to_string();
+    let body = form_body(&[
+        ("aweme_id", aweme_id),
+        ("item_id", aweme_id),
+        ("text", text),
+        ("offset_time", &offset),
+        ("danmaku_type", "1"),
+        ("text_extra", "[]"),
+    ]);
+    // 上游可能回空 body（成功也偶发空），此时按成功处理：
+    // 弹幕发出去后由 `get_v2` 回读确认，不能因为空 body 就报失败。
+    match parse_result(&page_fetch(&url, &body).await?) {
+        Ok(parsed) => Ok(json!({ "success": true, "message": "弹幕已发送", "detail": parsed })),
+        Err(msg) if msg.contains("空 body") => Ok(json!({
+            "success": true,
+            "message": "弹幕已发送",
+            "unverified": true
+        })),
+        Err(msg) => Err(msg),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
