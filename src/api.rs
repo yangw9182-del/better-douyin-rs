@@ -889,6 +889,13 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
         Err(err) => return fail(format!("获取用户作品失败: {err}")),
     };
     if resp.needs_auth_action() {
+        // ★ 2026-12-12：webSign 这条路在 `aweme/post` 上会偶发 need_verify
+        // （实测同一 Cookie：HTTP+webSign 回「需要完成滑块验证后重试」，而动作
+        // 代理窗页面里 fetch 同一个 URL 正常回 20 条 `aweme_list`）。作品 Tab 是
+        // 纯读操作，先走页面上下文兜底，只有它也拿不到才把验证提示交给前端。
+        if let Some(page_resp) = user_videos_via_page(&sec_uid, cursor, count).await {
+            return page_resp;
+        }
         return auth_error(&resp);
     }
     let videos: Vec<Value> = resp
@@ -904,6 +911,68 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
         "cursor": resp.body.get("max_cursor").cloned().unwrap_or(json!(0)),
         "has_more": resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
     }))
+}
+
+/// 作者作品列表的页面上下文兜底：`aweme/post` 属 webSign 保护族，纯 HTTP 会被
+/// Argus 判 need_verify；在动作代理窗（真实 douyin.com 页面 + 登录态）里 fetch
+/// 同一个 URL 则照常返回 `status_code:0` + `aweme_list`。
+///
+/// 返回 `None` 表示兜底也没拿到（代理窗起不来 / 页面未就绪 / 上游仍拒），
+/// 调用方应保留原来的鉴权错误提示。
+async fn user_videos_via_page(sec_uid: &str, cursor: u64, count: u64) -> Option<Response> {
+    if !crate::action_api::ensure_action_proxy().await {
+        eprintln!("[user_videos] 动作代理窗拉起失败，无法用页面上下文兜底");
+        return None;
+    }
+    let url = format!(
+        "https://www.douyin.com/aweme/v1/web/aweme/post/?device_platform=webapp&aid=6383\
+         &channel=channel_pc_web&sec_user_id={}&max_cursor={}&count={}\
+         &publish_video_strategy_type=2&locate_query=false&need_time_list=0&time_list_query=0",
+        urlencoding::encode(sec_uid),
+        cursor,
+        count
+    );
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        }
+        let Ok(v) = crate::page_proxy::page_fetch_get(&url).await else {
+            continue;
+        };
+        let http_status = v.get("http_status").and_then(|x| x.as_u64()).unwrap_or(0);
+        let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+        if http_status != 200 {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+            continue;
+        };
+        let sc = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+        if sc != 0 {
+            continue;
+        }
+        let Some(list) = parsed.get("aweme_list").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let videos: Vec<Value> = list
+            .iter()
+            .filter_map(|a| format::recommended_video(a))
+            .collect();
+        eprintln!(
+            "[user_videos] webSign 被判验证，页面上下文兜底成功：{} 条",
+            videos.len()
+        );
+        return Some(ok(json!({
+            "success": true,
+            "videos": videos,
+            "count": videos.len(),
+            "cursor": parsed.get("max_cursor").cloned().unwrap_or(json!(0)),
+            "has_more": parsed.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+            "via": "page",
+        })));
+    }
+    eprintln!("[user_videos] 页面上下文兜底 3 次均未拿到列表");
+    None
 }
 
 /// aweme_id 有时是字符串、有时是数字，两种都要能比上。
