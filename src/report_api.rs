@@ -122,17 +122,24 @@ pub fn start_pending_flush(handle: tokio::runtime::Handle) {
                 let take = q.len().min(20);
                 q.drain(..take).collect()
             };
-            for body in batch {
+            for (bi, body) in batch.iter().enumerate() {
                 let result =
-                    handle.block_on(crate::page_proxy::history_write(HISTORY_WRITE, &body));
+                    handle.block_on(crate::page_proxy::history_write(HISTORY_WRITE, body));
                 match result {
                     Ok(_) => {}
                     Err(msg) => {
                         eprintln!("[history] 补报失败：{msg}");
-                        if msg.contains("代理窗未运行") || msg.contains("Failed to fetch") {
-                            enqueue(body);
-                            break;
+                        // 失败的 + 这批还没发的一起塞回队列（顺序不变），
+                        // 不能在会话/窗口抖动时把用户播过的条目吃掉。
+                        for rest in batch.iter().skip(bi) {
+                            enqueue(rest.clone());
                         }
+                        if msg.contains("status_code=8") || msg.contains("未登录") {
+                            // 会话失效：长退避 5 分钟。用户重新扫码后会话自愈，届时
+                            // 这批发出去；在那之前每 20s 重试只是白烧请求、加速风控。
+                            std::thread::sleep(Duration::from_secs(300));
+                        }
+                        break;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(1200));
