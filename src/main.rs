@@ -203,6 +203,8 @@ async fn serve(web_dir: std::path::PathBuf, port: u16) -> anyhow::Result<()> {
     // 动作代理窗空闲回收：常驻代理窗占 380~880MB，写操作低频，空闲 5 分钟就关掉省内存
     // （下次写操作由 `ensure_action_proxy` 自动冷启，实测 7~8s）。
     crate::page_proxy::start_idle_reaper();
+    // 官方播放历史补报：代理窗因别的原因热起来时，把「窗口没跑时跳过」的条目补发。
+    crate::report_api::start_pending_flush(tokio::runtime::Handle::current());
     let static_files = ServeDir::new(&web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
 
     let app = api::router(state)

@@ -19,7 +19,9 @@
 //! ## 走页面上下文而不是纯 HTTP
 //! 与 `page_proxy` 其余写接口同理：纯 HTTP 会被 Argus 判「非真实页面上下文」。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
@@ -40,6 +42,87 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/history/write", post(write_handler))
         .route("/api/history/read", get(read_handler))
+}
+
+/// 待补报的官方历史（代理窗没跑时先攒着）。
+///
+/// ★ 2026-12-12：用户反馈「播放历史为什么仅本机显示，应该同步抖音官方的」。
+/// 上报链路本来就是通的（页面上下文 POST `www-hj` 恒 `status_code:0`），但为了
+/// 遵守「代理窗按需起、用完即关」，上报在代理窗没跑时会直接跳过 —— 而播放恰好
+/// 大多数时候发生在「代理窗没跑」的时段，于是官方历史基本只有手动点赞那几条。
+/// 修法不是为上报冷启（那会让「用完即关」失效），而是**攒起来补报**：跳过时入队，
+/// 等代理窗因为别的原因（写操作/合集读取）热起来时，后台线程一次性补发。
+/// 队列只在内存里（最多 [`PENDING_MAX`] 条），进程重启丢一次增量 —— 代价可接受，
+/// 因为播放历史本来就是「印象级」数据，不值得为它落盘加一套持久化。
+const PENDING_MAX: usize = 200;
+
+fn pending() -> &'static Mutex<VecDeque<String>> {
+    static Q: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// 入队（aweme_id + author_id + 前一条，按 write 的 body 顺序拼好）。
+fn enqueue(body: String) {
+    let mut q = pending().lock().unwrap_or_else(|e| e.into_inner());
+    // 同一条重复排队没意义，靠 body 前缀里的 aweme_id 去重。
+    let aweme = body
+        .split("&aweme_id=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .unwrap_or("")
+        .to_string();
+    if !aweme.is_empty() && q.iter().any(|b| b.contains(&format!("aweme_id={aweme}&"))) {
+        return;
+    }
+    if q.len() >= PENDING_MAX {
+        q.pop_front();
+    }
+    q.push_back(body);
+}
+
+/// 后台补报线程（幂等；`main::serve` 调一次）。
+///
+/// 只在代理窗**已经在跑**的时候发：`page_target_ws_blocking()` 探一下，没有就
+/// 睡到下一次 tick。补报本身不触发冷启，所以不会与「用完即关」打架。
+pub fn start_pending_flush(handle: tokio::runtime::Handle) {
+    std::thread::Builder::new()
+        .name("history-pending".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(20));
+            let has_work = pending()
+                .lock()
+                .map(|q| !q.is_empty())
+                .unwrap_or(false);
+            if !has_work {
+                continue;
+            }
+            if crate::page_proxy::page_target_ws_blocking().is_none() {
+                continue;
+            }
+            // 一次最多补 20 条，避免刚热起来的窗被补报独占；失败的（窗口中途被回收）
+            // 重新入队，下一轮继续。
+            let batch: Vec<String> = {
+                let mut q = pending().lock().unwrap_or_else(|e| e.into_inner());
+                let take = q.len().min(20);
+                q.drain(..take).collect()
+            };
+            for body in batch {
+                let result =
+                    handle.block_on(crate::page_proxy::history_write(HISTORY_WRITE, &body));
+                match result {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        eprintln!("[history] 补报失败：{msg}");
+                        if msg.contains("代理窗未运行") || msg.contains("Failed to fetch") {
+                            enqueue(body);
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        })
+        .ok();
 }
 
 /// `POST /api/history/write`
@@ -88,7 +171,20 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
             "detail": detail,
         }))
         .into_response(),
-        Err(message) => Json(json!({ "success": false, "message": message })).into_response(),
+        Err(message) => {
+            // ★ 2026-12-12：代理窗没跑时不再「静默丢弃」，而是攒进补报队列。
+            // 这样用户播过的每一条最终都会进官方历史，同时不违反「窗口按需起」。
+            let already_running = page_proxy::page_target_ws_blocking().is_some();
+            if !already_running {
+                enqueue(body);
+            }
+            Json(json!({
+                "success": false,
+                "queued": !already_running,
+                "message": message,
+            }))
+            .into_response()
+        }
     }
 }
 
