@@ -1392,7 +1392,7 @@ pub async fn get_recent_user_messages(
     let legacy = std::env::var("BD_IM_RECENT").ok().as_deref() == Some("1");
     if !legacy {
         anyhow::bail!(
-            "「最近消息」聚合接口（cmd=128）已被抖音服务端下线，无法拉取全局最近消息；             请指定好友（to_user_id）或会话 id 按会话读取（该路径正常，实测 0.5~1.0s）"
+            "「最近消息」聚合接口（cmd=128）已被抖音服务端下线，无法拉取全局最近消息；请指定好友（to_user_id）或会话 id 按会话读取（该路径正常，实测 0.5~1.0s）"
         );
     }
     let body = im_proto::get_user_message_body(cursor);
