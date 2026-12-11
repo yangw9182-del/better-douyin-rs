@@ -68,6 +68,14 @@ struct Snapshot {
 
 static SNAPSHOT: OnceLock<Arc<Mutex<Snapshot>>> = OnceLock::new();
 
+/// 现场补采的「单飞」闸门。
+///
+/// ★ 2026-12-11 实测：HUD 冷启时页面会同时发 4 个 `/api/perf`（`Co()` 首屏 +
+/// 4s 轮询 + 设置页性能 Tab 各自一份），原来每个请求都各自 `spawn_blocking`
+/// 跑一次 powershell —— 实测 7 个 powershell 进程抢 CPU、每个都要 **14.9s**
+/// 才返回，串行只需 7.5s。加闸门后只有第一个真跑，其余排队复用它的结果。
+static SAMPLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
 pub fn routes() -> Router<SharedState> {
     Router::new().route("/api/perf", get(perf_handler))
 }
@@ -182,6 +190,14 @@ fn run_sample(script: &std::path::Path) -> Value {
     }
 }
 
+/// 缓存是否「没有可用数据」（空闲态的 `{"ok":false,"idle":true}` 也算）。
+fn is_stale(cell: &Arc<Mutex<Snapshot>>) -> Result<bool, ()> {
+    let guard = cell.lock().map_err(|_| ())?;
+    Ok(guard.at_ms == 0
+        || guard.data.get("ok").and_then(Value::as_bool) != Some(true)
+        || guard.data.get("total").is_none())
+}
+
 async fn perf_handler() -> Json<Value> {
     // 有人来读数据 → 唤醒采样线程（见 IDLE_STOP_MS 注释）。
     touch();
@@ -197,25 +213,26 @@ async fn perf_handler() -> Json<Value> {
     // 以前这里直接返回它 → 用户刚打开 HUD 的第一屏永远是空的（`ageMs:-1`），
     // 看起来像「统计不到内核进程」。现在改成现场补采一次：脚本本身约 1~2s，
     // 用 spawn_blocking 避免堵住 axum 的 async worker。
-    let stale = {
-        let guard = match cell.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return Json(json!({ "ok": false, "error": "perf snapshot lock poisoned" }));
-            }
-        };
-        guard.at_ms == 0
-            || guard.data.get("ok").and_then(Value::as_bool) != Some(true)
-            || guard.data.get("total").is_none()
+    let stale = match is_stale(cell) {
+        Ok(v) => v,
+        Err(_) => {
+            return Json(json!({ "ok": false, "error": "perf snapshot lock poisoned" }));
+        }
     };
     if stale {
-        let script = std::env::temp_dir().join("better-douyin-perf.ps1");
-        if script.exists() {
-            if let Ok(data) = tokio::task::spawn_blocking(move || run_sample(&script)).await {
-                let at_ms = now_ms();
-                if let Ok(mut guard) = cell.lock() {
-                    guard.data = data;
-                    guard.at_ms = at_ms;
+        // 单飞：并发请求里只有一个真正起 powershell，其余拿到锁后因为缓存已经
+        // 变新鲜而直接复用（见 `SAMPLE_LOCK` 注释里的实测数据）。
+        let lock = SAMPLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+        let _guard = lock.lock().await;
+        if is_stale(cell).unwrap_or(false) {
+            let script = std::env::temp_dir().join("better-douyin-perf.ps1");
+            if script.exists() {
+                if let Ok(data) = tokio::task::spawn_blocking(move || run_sample(&script)).await {
+                    let at_ms = now_ms();
+                    if let Ok(mut guard) = cell.lock() {
+                        guard.data = data;
+                        guard.at_ms = at_ms;
+                    }
                 }
             }
         }

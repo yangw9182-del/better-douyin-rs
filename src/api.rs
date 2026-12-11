@@ -249,7 +249,26 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::perf::routes())
         .merge(crate::watch_store::routes())
         .merge(crate::report_api::routes())
+        // ★ 2026-12-11：未知 `/api/*` 必须回 404 JSON，不能落到静态目录。
+        //
+        // 主路由在 `main.rs` 上挂了 `ServeDir::fallback(index.html)` —— 那是给
+        // 前端 SPA 路由用的，可它连着 `/api/` 一起兜了。实测 `/api/nonexistent_xyz`、
+        // `/api/get_friend_list`（前端里确实存在的历史调用）都返回
+        // `200 text/html 6242B`（整份 index.html），前端 `await r.json()` 直接抛
+        // `SyntaxError: Unexpected token '<'`，报错文案离「接口不存在」十万八千里。
+        //
+        // 这里显式接住 `/api/` 前缀未命中的请求，让它们回结构化 404。通配路由
+        // 优先级低于全部精确路由，所以不会影响任何已注册接口。
+        .route("/api/{*rest}", axum::routing::any(api_not_found))
         .with_state(state)
+}
+
+/// `/api/*` 未命中任何接口时的统一回包。
+async fn api_not_found(uri: axum::http::Uri) -> Response {
+    fail_with_code(
+        StatusCode::NOT_FOUND,
+        format!("接口不存在: {}（请检查前端调用与后端路由是否一致）", uri.path()),
+    )
 }
 
 async fn health() -> Response {
@@ -2266,6 +2285,36 @@ mod ratio_variant_tests {
         let heights: Vec<u32> = variants.iter().filter_map(|u| douyin_play_ratio(u)).collect();
         assert_eq!(heights, vec![720, 540, 480]);
         assert!(variants.iter().all(|v| !v.contains("ratio=ratio=")));
+    }
+
+    #[test]
+    fn unknown_api_path_returns_404_json() {
+        // 回归：主路由挂了 `ServeDir(index.html)` 兜底，未知 `/api/*` 曾回
+        // `200 text/html`，前端 `r.json()` 抛 `Unexpected token '<'`。
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let uri: axum::http::Uri = "/api/nonexistent_xyz?x=1".parse().expect("uri");
+        let resp = rt.block_on(api_not_found(uri));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(ct.starts_with("application/json"), "content-type={ct}");
+        let body = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), 64 * 1024))
+            .expect("body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("接口不存在"), "body={text}");
+        assert!(text.contains("/api/nonexistent_xyz"), "body={text}");
+        assert!(
+            !text.contains("<html") && !text.contains("<!DOCTYPE"),
+            "不应回前端页面: {text}"
+        );
     }
 
     #[test]
