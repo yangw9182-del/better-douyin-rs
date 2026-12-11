@@ -672,6 +672,34 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
                     "has_more": resp.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
                 }));
             }
+            // ★ 2026-12-11：空列表要分两种，不能一律当「参数没热」去重试。
+            //
+            // 实测（15 个收藏合集逐个打 webSign）：13 个命中 4~15 条，响应里都带
+            // `cursor` 与 `item_id_to_episode`；另 2 个（`7303058686602119219`
+            // 「朱耳虫创建的合集」、`7188767021683705911`「《长视频小故事》」）
+            // 回 `status_code:0` + `aweme_list: []`，**且整份 JSON 里没有 `cursor` 键**，
+            // 连打 3 次都是 0 条，`mix/detail` 也是 `ids: []`、`updated_to_episode: 0`
+            // —— 这个合集本身就是空的（或作者已设为不可见）。
+            //
+            // 旧实现把它当竞态：3 次页面 fetch（每次都要冷启代理窗 20~40s）+ 后续
+            // 回退，实测同一个请求 **42.83s** 才回一个空列表。用户看到的就是
+            // 「点开合集转圈快一分钟，然后什么都没有」。
+            //
+            // 判据用「有没有 `cursor` 键」而不是「列表为空」：真正被风控/未就绪的
+            // 响应不会是 `status_code:0` 的完整成功体；而空合集恰好缺这个键。
+            // 误判代价只是「该合集暂无视频」提前 40s 出现，仍然可以说清。
+            if mix_empty_is_conclusive(&resp) {
+                eprintln!(
+                    "[mix_videos] 合集 {series_id} 服务端回空且无 cursor 键 → 判为真空合集，跳过页面重试"
+                );
+                return ok(json!({
+                    "success": true,
+                    "data": Vec::<Value>::new(),
+                    "cursor": 0,
+                    "has_more": false,
+                    "empty": true,
+                }));
+            }
             websign_err = format!("webSign 未取到列表: http {} {}", resp.status, resp.message());
             eprintln!("[mix_videos] {websign_err}，回落页面上下文");
         }
@@ -806,6 +834,20 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
             if websign_err.is_empty() { "无" } else { &websign_err }
         )),
     }
+}
+
+/// 「webSign 回了空列表」是否已经是**终态**（真空合集），不必再花 40s 去试页面上下文。
+///
+/// 判据来自实测（15 个收藏合集逐个打）：正常合集回 `status_code:0` 且响应里带
+/// `cursor` + `item_id_to_episode`；空合集回 `status_code:0`、`aweme_list: []`、
+/// **整份 JSON 没有 `cursor` 键**，连打 3 次都一样，`mix/detail` 的 `ids` 也是空。
+/// 而被风控/未登录的响应会带 `status_code != 0` 或 `needs_auth_action()`，不走这条。
+fn mix_empty_is_conclusive(resp: &crate::http::ApiResponse) -> bool {
+    resp.status == 200
+        && !resp.needs_auth_action()
+        && resp.body.get("status_code").and_then(Value::as_i64) == Some(0)
+        && resp.body.get("cursor").is_none()
+        && mix_items(&resp.body).is_empty()
 }
 
 /// 把 `mix/aweme` 的 `aweme_list` 归一成前端要的结构。
@@ -1062,4 +1104,67 @@ async fn fetch_detail(client: &DouyinClient, aweme_id: &str) -> anyhow::Result<V
         .get("aweme_detail")
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("获取视频详情失败：{}", resp.message()))
+}
+
+#[cfg(test)]
+mod mix_empty_tests {
+    use super::*;
+    use crate::http::ApiResponse;
+
+    fn resp(status: u16, body: Value, blocked: bool) -> ApiResponse {
+        ApiResponse {
+            status,
+            body,
+            need_verify: false,
+            need_login: false,
+            blocked,
+            verify_url: None,
+        }
+    }
+
+    /// 实测样本：空合集 `7303058686602119219` 的 webSign 响应，逐字照抄。
+    /// 没有 `cursor` 键 → 判为终态，不再花 40s 去试页面上下文。
+    #[test]
+    fn empty_mix_without_cursor_is_conclusive() {
+        let body = json!({
+            "aweme_list": [],
+            "has_more": 0,
+            "log_pb": {"impr_id": ""},
+            "status_code": 0
+        });
+        assert!(mix_empty_is_conclusive(&resp(200, body, false)));
+    }
+
+    /// 正常合集样本（15 条）：带 `cursor` + `item_id_to_episode`，绝不能判成终态 ——
+    /// 它根本不进这个分支（列表非空），但判据本身也必须说不。
+    #[test]
+    fn non_empty_mix_with_cursor_is_not_conclusive() {
+        let body = json!({
+            "aweme_list": [{"aweme_id": "1"}],
+            "cursor": 15,
+            "has_more": 1,
+            "item_id_to_episode": {},
+            "status_code": 0
+        });
+        assert!(!mix_empty_is_conclusive(&resp(200, body, false)));
+    }
+
+    /// 成功但空、却带 `cursor`：说明服务端「认这次请求」只是暂时没内容，
+    /// 仍要给页面上下文一次机会（旧行为），不能提前判终态。
+    #[test]
+    fn empty_mix_with_cursor_is_not_conclusive() {
+        let body = json!({"aweme_list": [], "cursor": 0, "has_more": 0, "status_code": 0});
+        assert!(!mix_empty_is_conclusive(&resp(200, body, false)));
+    }
+
+    /// 被风控 / 非 200 / status_code != 0：必须继续走重试与回退，不能被当成「空合集」
+    /// 静默回一个空列表给用户。
+    #[test]
+    fn auth_or_error_responses_are_never_conclusive() {
+        let empty = json!({"aweme_list": [], "status_code": 0});
+        assert!(!mix_empty_is_conclusive(&resp(200, empty.clone(), true)));
+        assert!(!mix_empty_is_conclusive(&resp(403, empty.clone(), false)));
+        let bad = json!({"aweme_list": [], "status_code": 8});
+        assert!(!mix_empty_is_conclusive(&resp(200, bad, false)));
+    }
 }

@@ -504,6 +504,20 @@ fn build_frame(
 /// ⇒ `post_frame` 返回 `Ok` ⇒ 前端显示「发送请求已提交，等待私信通道确认」。
 /// 用户看到的就是「点发送 → 提示成功 → 登录掉了」，正是 m00207 / m08963 报的症状。
 fn reject_non_proto_response(bytes: &[u8], url: &str) -> anyhow::Result<()> {
+    reject_non_proto_response_with_direction(bytes, url, true)
+}
+
+/// 同上，但区分读/写。
+///
+/// ★ 2026-12-11：旧实现无论读写都写「服务端拒绝写入」。读帧（`cmd=301/128`）被判
+/// JSON 拒绝时也给用户看「拒绝写入」，而他根本没在写 —— 文案与操作对不上，
+/// 排查时会误以为是发送链路坏了。方向只影响措辞，判定逻辑完全一致。
+fn reject_non_proto_response_with_direction(
+    bytes: &[u8],
+    url: &str,
+    is_write: bool,
+) -> anyhow::Result<()> {
+    let verb = if is_write { "写入" } else { "读取" };
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
     };
@@ -526,7 +540,7 @@ fn reject_non_proto_response(bytes: &[u8], url: &str) -> anyhow::Result<()> {
             "服务端返回 KICK：本次写操作被判为风险请求，登录态已被作废，请重新登录后再试（接口 {url}）"
         );
     }
-    anyhow::bail!("服务端拒绝写入：{}（接口 {url}）", trimmed);
+    anyhow::bail!("服务端拒绝{verb}：{}（接口 {url}）", trimmed);
 }
 
 /// 发一帧 IM protobuf。
@@ -857,7 +871,7 @@ async fn post_frame(
     }
     // ★★★ 2026-12-06 决定性修复（第十一处）：**必须在解析前识别 KICK，否则会把
     // 「服务端判罚并作废会话」当成「发送成功」上报给用户**。
-    reject_non_proto_response(&bytes, url)?;
+    reject_non_proto_response_with_direction(&bytes, url, is_write)?;
     let parsed = im_proto::parse_response(&bytes);
     if !parsed.error_desc.is_empty() {
         anyhow::bail!("{}", parsed.error_desc);
@@ -1347,11 +1361,40 @@ pub async fn get_history(
     }))
 }
 
+/// 「最近消息」聚合接口（`cmd=128`）。
+///
+/// ★★ 2026-12-11 复测结论：**这条接口在服务端已经不可用了**，而且不是我们签名/
+/// 指纹的问题。四条独立证据：
+///
+///   1. 同一个 `relation_signer`（同一 ticket / ts_sign / client_cert）打
+///      `/v1/message/get_by_conversation`（cmd=301）回**正常 protobuf**；
+///      打 `/v1/message/get_user_message`（cmd=128）回
+///      `{"BaseResp":{},"Header":{},"Method":0,"Service":0}`（50 字节 JSON）。
+///      → 签名链路是好的，是这个 cmd 本身被网关挡了。
+///   2. 把 Rust 的 body 形状换成 Python 参考实现那份（多一层 `field 1` 包裹）
+///      再打，响应逐字相同 → 不是 body 编错。
+///   3. 用裸 HTTP 打同一路径、只带空 body，回 `empty token`；带 ticket 就回上面
+///      那 50 字节 → 网关认得这个路径，只是拒绝这个 cmd。
+///   4. 把 cmd 从 100 暴力试到 340（241 个值）：没有一个返回消息列表，
+///      全部是 `2 `（空 body）或那 50 字节 JSON。
+///
+/// 前端也从来没有走过这条路：`Wg()`（`web/assets/index-*.js`）和
+/// `Fs()`（`friends-status-view-*.js`）**必定**带 `to_user_id`，所以真正在用的
+/// 永远是 cmd=301 的分会话历史。
+///
+/// 于是这里改成**快速失败 + 可操作提示**，不再为它去冷启动作代理（实测冷启
+/// 13.9s，热路径 0.5~1.4s，全是白等）。想要复现旧行为取证可设 `BD_IM_RECENT=1`。
 pub async fn get_recent_user_messages(
     client: &DouyinClient,
     signer: &RelationSigner,
     cursor: i64,
 ) -> anyhow::Result<Value> {
+    let legacy = std::env::var("BD_IM_RECENT").ok().as_deref() == Some("1");
+    if !legacy {
+        anyhow::bail!(
+            "「最近消息」聚合接口（cmd=128）已被抖音服务端下线，无法拉取全局最近消息；             请指定好友（to_user_id）或会话 id 按会话读取（该路径正常，实测 0.5~1.0s）"
+        );
+    }
     let body = im_proto::get_user_message_body(cursor);
     let page_fp = crate::page_proxy::page_fingerprint().await;
     let frame = build_frame(
@@ -1945,6 +1988,28 @@ mod tests {
             text.contains("登录态已被作废"),
             "必须提示用户登录态已作废，否则他会继续点发送：{text}"
         );
+    }
+
+    /// 读帧被判 JSON 拒绝时文案要写「读取」，不能写「写入」——
+    /// 用户在看历史消息，提示他「服务端拒绝写入」会把人带到发送链路去查。
+    #[test]
+    fn read_frame_rejection_says_read_not_write() {
+        let raw = br#"{"BaseResp":{},"Header":{},"Method":0,"Service":0}"#;
+        let err = reject_non_proto_response_with_direction(raw, "u", false)
+            .expect_err("空 BaseResp 必须判失败");
+        let text = err.to_string();
+        assert!(text.contains("读取"), "读帧要提示「读取」：{text}");
+        assert!(!text.contains("写入"), "读帧不该提示「写入」：{text}");
+    }
+
+    /// 写帧保持原文案（历史日志/文档都按这句查），并保留 KICK 专属提示。
+    #[test]
+    fn write_frame_rejection_keeps_write_wording() {
+        let raw = br#"{"decision":"PASS"}"#;
+        let text = reject_non_proto_response_with_direction(raw, "u", true)
+            .expect_err("必须判失败")
+            .to_string();
+        assert!(text.contains("拒绝写入"), "写帧文案不能变：{text}");
     }
 
     #[test]
