@@ -450,6 +450,58 @@ fn dash_audio_url(video: &Value) -> String {
     String::new()
 }
 
+/// 「带货/购物车」锚点判定。
+///
+/// ★ 2026-12-11 实测：web tab/feed 的 `status` 里**根本没有** `with_goods` /
+/// `with_fusion_goods`（36 条样本全为 None），所以前端原来那套
+/// `_b(e)=status.with_goods||with_fusion_goods` 永远不会命中 —— 开关形同虚设。
+/// 真正带商品的位置是顶层 `anchor_info`（`{type, title, title_tag, extra, icon}`），
+/// `extra` 是 JSON **字符串**（少数接口是对象），里面出现
+/// `product_id` / `promotion_id` / `elastic_title` / `shop_draft_id` 就是商品锚点；
+/// 同一条 `anchor_info` 也承载 POI（`poi_id/poi_name`，type=2，`is_life_item=true`）
+/// 和游戏推广（`game_id`，type=13017/14），那两类**不是**带货，不能一起杀。
+///
+/// `is_ad` 取 `is_ads`（实测恒为 false，仍透传以免以后下发）+ `raw_ad_data` 非空
+/// + `ad_aweme_source=1`（实测真实会出现的广告来源标记）。
+fn anchor_goods_info(aweme: &Value) -> (bool, String, String, String) {
+    let Some(anchor) = aweme.get("anchor_info").filter(|v| v.is_object()) else {
+        return (false, String::new(), String::new(), String::new());
+    };
+    let extra = match anchor.get("extra") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
+    };
+    const GOODS_KEYS: [&str; 6] = [
+        "product_id",
+        "promotion_id",
+        "product_title",
+        "elastic_title",
+        "shop_draft_id",
+        "product_price",
+    ];
+    let is_goods = extra
+        .as_object()
+        .map(|map| GOODS_KEYS.iter().any(|key| map.get(*key).is_some()))
+        .unwrap_or(false);
+    let title = anchor.get("title").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+    // `elastic_title` 是商品短名（实测「防滑保暖手套」），比 `title` 更适合直接展示。
+    let goods_title = extra
+        .get("elastic_title")
+        .or_else(|| extra.get("product_title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let title_tag = anchor
+        .get("title_tag")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    (is_goods, title, goods_title, title_tag)
+}
+
 /// 推荐流单条视频（对齐 `/api/recommended_feed` 的 videos[]）。
 pub fn recommended_video(aweme: &Value) -> Option<Value> {
     let aweme_id = aweme.get("aweme_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -540,6 +592,20 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
     // （web 接口不下发），仍保留一次兼容解析，字段真有值时优先用它。
     let author_declaration = declaration_value(aweme);
 
+    // ★ 2026-12-11：带货/购物车 + 广告标记（前端「过滤带货/购物车作品」开关真正的输入）。
+    // 见 `anchor_goods_info` 的注释：`status.with_goods` 在 web feed 里从来不下发。
+    let (anchor_is_goods, anchor_title, anchor_goods_title, anchor_title_tag) =
+        anchor_goods_info(aweme);
+    // 广告：`is_ads` / `raw_ad_data` 实测恒为 false/null，但 `ad_aweme_source=1`
+    // 在 96 条样本里出现过 2 次（且 `is_ads` 仍为 false）—— 它才是真实信号。
+    let is_ad = truthy(aweme.get("is_ads"))
+        || truthy(aweme.get("ad_aweme_source"))
+        || aweme.get("raw_ad_data").map(|v| !v.is_null()).unwrap_or(false);
+    // 高斯模糊封面：抖音原生就带一张已经降过采样的模糊图（uri 形如
+    // `…~tplv-tsj2vxp0zn-gaosi:40.jpeg`），拿它当「空白区填充」比把 512px 封面
+    // 放大 110% 干净得多，而且体积小、解码便宜。
+    let gaussian_cover = first_url(&video.get("gaussian_cover").cloned().unwrap_or(Value::Null));
+
     // 图文作品（`images` 非空且没有视频直链）→ `media_type="image"`，
     // `media_urls` 每条都带着自己的 `type`，前端 `as()`/`Ls()` 直接按 type 分派，
     // 下载侧 `pick_media_url(payload, "image")` 也能一次挑到图集里的每一张。
@@ -581,8 +647,18 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
             "collect_count": count_value(statistics.get("collect_count")),
         },
         "status": aweme.get("status").cloned().unwrap_or_else(|| json!({})),
+        // 前端 `_b(e)` 读这两个（`status.with_goods` 在 web 接口不下发，见
+        // `anchor_goods_info`），保留 status 口径兼容旧数据，同时补上实测信号。
+        "is_ad": is_ad,
+        "anchor": json!({
+            "is_goods": anchor_is_goods,
+            "title": anchor_title,
+            "goods_title": anchor_goods_title,
+            "title_tag": anchor_title_tag,
+        }),
         "video": {
             "cover": cover,
+            "gaussian_cover": gaussian_cover,
             "dynamic_cover": first_url(&video.get("dynamic_cover").cloned().unwrap_or(Value::Null)),
             "origin_cover": first_url(&video.get("origin_cover").cloned().unwrap_or(Value::Null)),
             "play_addr": selected,
@@ -948,6 +1024,53 @@ mod tests {
         let video = recommended_video(&aweme).expect("video");
         // 前端 rl(e) 读它拼 aweme/v1/play/?video_id=…&ratio=1080p&line=0
         assert_eq!(video["video"]["play_addr_uri"], "v0200best");
+    }
+
+    #[test]
+    fn recommended_video_exposes_anchor_goods_and_gaussian_cover() {
+        // 2026-12-11 实测样本：带货作品的信号只在 `anchor_info.extra` 里，
+        // `extra` 还是 JSON 字符串；`status.with_goods` 恒为 None。
+        let aweme = json!({
+            "aweme_id": "555",
+            "video": {
+                "play_addr": {"url_list": ["https://v/p.mp4"]},
+                "gaussian_cover": {"url_list": ["https://p/gaosi.jpeg"]}
+            },
+            "anchor_info": {
+                "type": 6,
+                "title": "商品",
+                "title_tag": "购物",
+                "extra": "{\"promotion_id\":\"3650580941333783781\",\"product_id\":\"3650299893639152330\",\"elastic_title\":\"防滑保暖手套\"}"
+            }
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert_eq!(video["anchor"]["is_goods"], true);
+        assert_eq!(video["anchor"]["goods_title"], "防滑保暖手套");
+        assert_eq!(video["video"]["gaussian_cover"], "https://p/gaosi.jpeg");
+        // POI（type=2，只有 poi_id）不能被当成带货误杀。
+        let poi = json!({
+            "aweme_id": "556",
+            "video": {"play_addr": {"url_list": ["https://v/p.mp4"]}},
+            "anchor_info": {"type": 2, "extra": {"poi_id": "6601", "poi_name": "中华广场"}}
+        });
+        // 游戏推广（type=13017）也不是带货。
+        let game = json!({
+            "aweme_id": "557",
+            "video": {"play_addr": {"url_list": ["https://v/p.mp4"]}},
+            "anchor_info": {"type": 13017, "extra": {"simple_game_info_msg": "[]"}}
+        });
+        for aweme in [poi, game] {
+            let video = recommended_video(&aweme).expect("video");
+            assert_eq!(video["anchor"]["is_goods"], false, "{} 不该判成带货", aweme["aweme_id"]);
+        }
+        // 广告：`is_ads` 恒 false，真实信号是 `ad_aweme_source=1`。
+        let ad = json!({
+            "aweme_id": "558",
+            "is_ads": false,
+            "ad_aweme_source": 1,
+            "video": {"play_addr": {"url_list": ["https://v/p.mp4"]}}
+        });
+        assert_eq!(recommended_video(&ad).expect("video")["is_ad"], true);
     }
 
     #[test]
