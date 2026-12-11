@@ -653,16 +653,9 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
         .await
     {
         Ok(resp) => {
-            let items: Vec<Value> = resp
-                .body
-                .get("aweme_list")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(crate::format::recommended_video)
-                        .collect()
-                })
-                .unwrap_or_default();
+            // ★ 2026-12-12：走 mix_items 而不是裸 recommended_video —— 后者拿不到
+            // 顶层 `item_id_to_episode`，合集里每条视频就没有集数。
+            let items = mix_items(&resp.body);
             if !items.is_empty() {
                 eprintln!("[mix_videos] webSign 纯 HTTP 命中 {} 条，无需页面上下文", items.len());
                 return ok(json!({
@@ -738,15 +731,7 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
                     if let Ok(parsed) = serde_json::from_str::<Value>(body) {
                         let sc = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
                         if sc == 0 {
-                            let items: Vec<Value> = parsed
-                                .get("aweme_list")
-                                .and_then(|v| v.as_array())
-                                .map(|list| {
-                                    list.iter()
-                                        .filter_map(crate::format::recommended_video)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let items = mix_items(&parsed);
                             // ⑧ 合集「有时打开没视频」：页面上下文偶尔返回 status_code=0 但
                             // aweme_list 为空（参数还没热 / 抖音偶发空列表）。此时若直接返回
                             // 空数组，前端只会显示「该合集暂无视频」。改成重试/落到下面的 HTTP
@@ -851,12 +836,48 @@ fn mix_empty_is_conclusive(resp: &crate::http::ApiResponse) -> bool {
 }
 
 /// 把 `mix/aweme` 的 `aweme_list` 归一成前端要的结构。
+///
+/// ★ 2026-12-12：`mix/aweme` 顶层有 `item_id_to_episode`（`{aweme_id: 集数}`，
+/// 1 基），这是**权威集数**：`mix_info.statis.current_episode` 也带同样的值，
+/// 但分页时偶尔缺失/滞后。这里用 map 覆盖一遍，前端就不必靠标题正则猜集数
+/// （实测「AI宝藏工具」14 集标题里 0 集带「第N集」，正则方案必然失败）。
 fn mix_items(body: &Value) -> Vec<Value> {
+    let episode_map: std::collections::HashMap<String, i64> = body
+        .get("item_id_to_episode")
+        .and_then(|v| {
+            // 上游可能是对象，也可能被序列化成 JSON 字符串（实测两种都出现过）。
+            if v.is_object() {
+                Some(v.clone())
+            } else {
+                v.as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            }
+        })
+        .and_then(|v| v.as_object().cloned())
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(k, v)| v.as_i64().map(|n| (k, n)))
+                .collect()
+        })
+        .unwrap_or_default();
     body.get("aweme_list")
         .and_then(|v| v.as_array())
         .map(|list| {
             list.iter()
-                .filter_map(crate::format::recommended_video)
+                .filter_map(|aweme| {
+                    let mut item = crate::format::recommended_video(aweme)?;
+                    let aweme_id = item
+                        .get("aweme_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(ep) = episode_map.get(&aweme_id).copied() {
+                        if let Some(mix) = item.get_mut("mix_info").and_then(|v| v.as_object_mut()) {
+                            mix.insert("episode".into(), Value::from(ep));
+                        }
+                    }
+                    Some(item)
+                })
                 .collect()
         })
         .unwrap_or_default()

@@ -555,12 +555,41 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
     // 全空则 null（前端徽章逻辑在 mixId 为空时自动不渲染）。
     let mut mix_info = json!({});
     if let Some(obj) = aweme.get("mix_info").and_then(|v| v.as_object()) {
+        // ★ 2026-12-12：**集数就在这里**，以前整块被丢掉。
+        //
+        // 实测（feed 12 条 / mix/aweme 14 集，真实 Cookie + webSign）：
+        //   `mix_info.statis = {"current_episode":7,"updated_to_episode":39}`
+        //      · `current_episode`    = **这条视频是第几集**（1 基）
+        //      · `updated_to_episode` = 合集当前总集数
+        //   `mix/aweme` 顶层另有 `item_id_to_episode` 把每个 aweme_id 映射到集数
+        //   （authoritative，比 statis 更可靠，见 action_api::mix_items）。
+        // 旧实现只搬 mix_id/mix_name/cover_url/type/statistics，`statis` 被丢掉，
+        // 前端只能拿标题正则「第N集」去猜 —— 实测该合集 14 集标题里 0 集带「第N集」，
+        // 于是「自动识别集数 / 正序倒序」全线失效。
+        let statis = obj
+            .get("statis")
+            .or_else(|| obj.get("statistics"))
+            .filter(|v| !v.is_null());
+        let episode = statis
+            .and_then(|s| s.get("current_episode"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let total_episodes = statis
+            .and_then(|s| s.get("updated_to_episode"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         mix_info = json!({
             "mix_id": mix_info_str(obj.get("mix_id")),
             "mix_name": mix_info_str(obj.get("mix_name")),
             "cover_url": first_url(&obj.get("cover_url").cloned().unwrap_or(Value::Null)),
             "type": obj.get("type").cloned().unwrap_or(Value::Null),
-            "statistics": obj.get("statistics").cloned().unwrap_or(Value::Null),
+            // 1 基集数（0 = 上游没给）。前端优先用它，标题正则只作兜底。
+            "episode": episode,
+            // 合集总集数（0 = 未知）。
+            "total_episodes": total_episodes,
+            // 双份别名：老前端读 `statistics`，新代码读 `statis`。
+            "statis": statis.cloned().unwrap_or(Value::Null),
+            "statistics": statis.cloned().unwrap_or(Value::Null),
         });
     } else {
         mix_info = json!({
@@ -568,6 +597,9 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
             "mix_name": mix_info_str(aweme.get("mix_name")),
             "cover_url": "",
             "type": Value::Null,
+            "episode": 0,
+            "total_episodes": 0,
+            "statis": Value::Null,
             "statistics": Value::Null,
         });
     }

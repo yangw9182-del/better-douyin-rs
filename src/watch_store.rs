@@ -53,10 +53,17 @@ const FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 /// 后台检查间隔：最坏落盘延迟 ≈ TICK + DEBOUNCE。
 const FLUSH_TICK: Duration = Duration::from_secs(1);
 
-/// 一条记录。三种 `kind` 共用同一个结构（字段精简，序列化快）：
+/// 一条记录。几种 `kind` 共用同一个结构（字段精简，序列化快）：
 /// - `mix`：合集进度，`id` = mix_id，`index` = 看到第几集，`aweme_id` = 那一集
+/// - `mixep`：★逐集进度，`id` = `mix_id|aweme_id`（分隔符 `|`），`index` = 集下标(0 基)
 /// - `video`：单条视频进度，`id` = aweme_id
 /// - `history`：播放历史，`id` = aweme_id，同一 id 只留最新一条
+///
+/// `mixep` 是给「合集播放历史面板」用的：抖音官方的合集进度只有一个「当前第 N 集」，
+/// 你在推荐流里刷到第 6 集就会把它冲掉，于是第 3 集看了一半这件事永久丢失。
+/// 逐集记一条才能真正回答「哪些看完了、哪一集停在 50%」。
+/// 体积代价：一条约 120 字节（title/cover 留空），40 集的合集 ≈ 5KB，
+/// 和已有 2000 条上限、5 秒去抖批量落盘完全在一个量级，不需要新存储引擎。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchEntry {
     /// "mix" | "video" | "history"
@@ -232,6 +239,14 @@ pub fn remove_entry(kind: &str, id: &str) -> usize {
     } else if guard.map.remove(&key_of(kind, id)).is_some() {
         removed = 1;
     }
+    // 删合集（或按 id 跨类删）时，把它名下的逐集进度一并带走，
+    // 否则 `mixep` 行会变成没有父级的孤儿，永远没人再读它。
+    if kind.is_empty() || kind == "mix" {
+        let prefix = format!("mixep\u{1}{id}|");
+        let before = guard.map.len();
+        guard.map.retain(|k, _| !k.starts_with(&prefix));
+        removed += before - guard.map.len();
+    }
     if removed > 0 {
         guard.seq += 1;
     }
@@ -247,6 +262,10 @@ pub fn clear(kind: &str) -> usize {
         guard.map.clear();
     } else {
         guard.map.retain(|_, v| v.kind != kind);
+        // 清合集顺带清空它的逐集进度（见 `remove_entry` 的说明）。
+        if kind == "mix" {
+            guard.map.retain(|_, v| v.kind != "mixep");
+        }
     }
     let removed = before - guard.map.len();
     if removed > 0 {
@@ -412,13 +431,13 @@ struct UpsertBody {
 }
 
 fn valid_kind(kind: &str) -> bool {
-    matches!(kind, "mix" | "video" | "history")
+    matches!(kind, "mix" | "mixep" | "video" | "history")
 }
 
 /// `POST /api/local/watch` upsert 一条。
 async fn upsert_handler(Json(body): Json<UpsertBody>) -> Response {
     if !valid_kind(&body.kind) {
-        return Json(json!({ "success": false, "message": "kind 必须是 mix / video / history" })).into_response();
+        return Json(json!({ "success": false, "message": "kind 必须是 mix / mixep / video / history" })).into_response();
     }
     if body.id.trim().is_empty() {
         return Json(json!({ "success": false, "message": "id 不能为空" })).into_response();
