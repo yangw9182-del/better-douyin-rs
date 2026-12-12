@@ -2002,6 +2002,11 @@ pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
     };
     let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
+    // ★ 2026-12-12：页面停在 `about:blank` 时这次上报必然失败。上报是周期性的，
+    // 直接跳过比再导航一次更省（导航会打断页面里正在跑的东西）。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(format!("历史上报跳过：{msg}"));
+    }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let js = format!(
@@ -2061,6 +2066,10 @@ pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String>
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-12：先把页面落到抖音文档上（`about:blank` 上的 fetch 必失败）。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // ★ 2026-12-10：等页面真正「能发跨域请求」再发，别在加载期撞 `Failed to fetch`。
     if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
         return Err("代理页加载未就绪（等待安全 SDK 超时），请稍后重试".to_string());
@@ -2122,6 +2131,11 @@ pub async fn page_post_protobuf(url: &str, body: &[u8]) -> Result<Value, String>
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-12：同一处「页面停在 about:blank」的问题在 IM 链路上也必须先落地，
+    // 否则等就绪 50s 也等不到（自测 fetch 在 opaque origin 上必然失败）。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
     // 只等就绪、不重发请求，所以对非幂等的写帧也安全。
     if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
@@ -2224,6 +2238,10 @@ pub async fn page_post_protobuf_bytes(
     if trace { eprintln!("[page_proxy] ws ready"); }
     ensure_session(&ws).await;
     if trace { eprintln!("[page_proxy] session ensured"); }
+    // ★ 2026-12-12：先确保页面在抖音文档上，否则等就绪 50s 也等不到。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // ★ 2026-12-10：私信的建会话/发消息/拉历史全走这里。冷启第一条请求原来会在
     // 页面加载期直接 fetch，拿到 `TypeError: Failed to fetch`（实测单次失败 6.87s，
     // 紧接着重试 0.88s 就成功）。先等页面就绪再发，且**不重发请求** ——
@@ -2507,6 +2525,10 @@ pub async fn page_fetch_get_with_headers(url: &str) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-12：先确保页面真的在抖音文档上（`about:blank` 上 fetch 必失败）。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // ★ 2026-12-10：冷启时首页还在加载，页面内 fetch 会抛 `TypeError: Failed to fetch`
     // （读接口同样中招，实测私信读冷启第一条就失败）。等页面就绪再发。
     if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
@@ -2619,6 +2641,11 @@ pub async fn page_fetch_get(url: &str) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     ensure_session(&ws).await;
+    // ★ 2026-12-12：读接口同样得先落到抖音文档 —— 停在 `about:blank` 时连自测
+    // 探测都会 `Failed to fetch`，等 50s 也等不到就绪。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // ★ 2026-12-10：冷启时页面还在加载，跨域 fetch 会抛 `TypeError: Failed to fetch`。
     // 读接口只等就绪、不重发，安全。
     if !wait_page_ready(&ws, std::time::Duration::from_secs(50)).await {
