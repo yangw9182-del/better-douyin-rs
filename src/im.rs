@@ -1376,7 +1376,7 @@ pub async fn get_history(
 ///   3. 用裸 HTTP 打同一路径、只带空 body，回 `empty token`；带 ticket 就回上面
 ///      那 50 字节 → 网关认得这个路径，只是拒绝这个 cmd。
 ///   4. 把 cmd 从 100 暴力试到 340（241 个值）：没有一个返回消息列表，
-///      全部是 `2 `（空 body）或那 50 字节 JSON。
+///      全部是 `2`（空 body）或那 50 字节 JSON。
 ///
 /// 前端也从来没有走过这条路：`Wg()`（`web/assets/index-*.js`）和
 /// `Fs()`（`friends-status-view-*.js`）**必定**带 `to_user_id`，所以真正在用的

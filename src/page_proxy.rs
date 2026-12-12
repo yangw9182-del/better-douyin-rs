@@ -392,6 +392,67 @@ async fn ws_or_spawn() -> Result<String, String> {
 /// ★ 2026-11-29 实测根因：`login.rs` 的 `inject_cookies_via_manager`（WebView2
 /// CookieManager）调用 `AddOrUpdateCookie` 之后**没有回读校验**，它打印的「已注入 75 条」
 /// 只统计了调用发起次数；实测 `Network.getCookies` 里 `sessionid`/`sid_tt` 全部缺席，
+/// 确保代理页当前文档真的落在 `douyin.com` 上（不是 `about:blank` / 别的域）。
+///
+/// ★ 2026-12-12 实测：代理窗冷启时 CDP target 会先以 `about:blank` 出现
+/// （`{href:"about:blank", ready:"complete"}` + `document.cookie.length:0`），
+/// 这时 `Network.getCookies` 已经能读到 62 条含 sessionid 的 Cookie，但页面在
+/// opaque origin 上，`credentials:'include'` 的跨域 fetch 一条都不会带 —— 门禁与
+/// 写请求全部收到 `status_code:8 用户未登录`。旧实现把它当成「会话失效」并让用户
+/// 重新扫码，是彻底的误诊。
+///
+/// 处理：导航到首页（`?recommend=1` 能强制一次完整加载），最多等 ~20s 出现
+/// 抖音域上的 `complete` 文档。导航本身可能被同 URL 短路，所以还要求
+/// `document.cookie.length > 0` 或 SDK 已挂载才算落地。
+async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
+    const NAV_BUDGET_MS: u64 = 20_000;
+    let probe = "JSON.stringify({ href: location.href, rs: document.readyState, \
+        ck: (document.cookie || '').length, \
+        sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK) })";
+    let mut on_src = false;
+    let mut navigated = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(NAV_BUDGET_MS);
+    loop {
+        let mut href = String::new();
+        let mut done = false;
+        if let Ok(v) = eval_in_page(ws_url, probe).await {
+            if let Some(txt) = v
+                .get("result")
+                .and_then(|x| x.get("value"))
+                .and_then(|x| x.as_str())
+            {
+                if let Ok(p) = serde_json::from_str::<Value>(txt) {
+                    href = p.get("href").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    done = p.get("rs").and_then(|x| x.as_str()) == Some("complete");
+                    let ck = p.get("ck").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let sdk = p.get("sdk").and_then(|x| x.as_bool()).unwrap_or(false);
+                    on_src = href.contains("douyin.com") && done && (ck > 0 || sdk);
+                }
+            }
+        }
+        if on_src {
+            return Ok(());
+        }
+        if !navigated {
+            eprintln!("[page_proxy] 代理页不在抖音源上（{href}），先导航到首页再发请求");
+            let _ = cdp_call(
+                ws_url,
+                "Page.navigate",
+                json!({ "url": "https://www.douyin.com/?recommend=1" }),
+            )
+            .await;
+            navigated = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "动作代理页面停在非抖音文档（{href}），页面上下文里没有登录态，\
+                 写请求会被判未登录。请稍后重试（代理窗会自动重新加载首页）"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    }
+}
+
 /// 页面 `self` 接口回 `status_code:8 用户未登录`。而 `config.json` 里那份 cookie 是好的
 /// （纯 HTTP 打 self 能拿到昵称）。
 ///
@@ -1645,6 +1706,20 @@ async fn eval_in_page_retry(ws_url: &str, expression: &str, attempts: u32) -> Re
 /// 生效前页面是未登录的），此时盲发写请求会拿到 403 甚至把会话打残。所以先打一次
 /// self 读接口确认页面上下文真的带着登录态，再执行写操作。
 async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
+    page_fetch_typed(url, body, "application/x-www-form-urlencoded; charset=UTF-8").await
+}
+
+/// 页面内 POST，`Content-Type: application/json`。
+///
+/// ★ 2026-12-12 实测：抖音前端的请求层有两条路径 —— 同文件里 `digg` 走 `U2()`（表单），
+/// `post_v2`（发弹幕）走 `v_()`（JSON body）。之前弹幕也按表单发，服务端回
+/// **HTTP 200 + 空 body**：既不是 `status_code≠0` 也不是 403，看起来像「成功但没返回」，
+/// 实际是参数没被解析到。所以按内容类型分开，别再用一种编码套所有接口。
+async fn page_fetch_json(url: &str, body: &str) -> Result<Value, String> {
+    page_fetch_typed(url, body, "application/json").await
+}
+
+async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<Value, String> {
     // ★ 2026-12-09：守卫必须**先于** `ws_or_spawn` 成立。原来它建在 spawn 之后，
     // 于是冷启那 20~40s 里 `INFLIGHT == 0`，空闲回收线程按「窗在跑但 LAST_USE 为空」
     // 把刚拉起的窗杀掉 —— 实测单次写请求内部连拉两个窗、日志两行「已回收」，
@@ -1657,9 +1732,20 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     };
     // 登录态自愈：CookieManager 注入没落库时，这里用 CDP 把 config.json 的会话种回去。
     ensure_session(&ws).await;
+    // ★★ 2026-12-12 实测缺陷：冷启窗的文档可能还停在 `about:blank`（实测采样
+    // `{href:"about:blank", ready:"complete", document.cookie.length:0}`，而
+    // `Network.getCookies` 那边已经有 62 条含 sessionid）。opaque origin 上发
+    // `credentials:'include'` 的跨域 fetch **不会带上这批 Cookie**，于是门禁和写请求
+    // 都收到 `status_code:8 用户未登录` —— 用户明明刚扫码登录过。
+    // 更糟的是旧实现把这种失败报成「请在登录窗口重新扫码」，把用户引向无谓的重登。
+    // 所以先把页面落到真实抖音文档上，落不下去就如实说页面没起来。
+    if let Err(msg) = ensure_page_on_douyin(&ws).await {
+        return Err(msg);
+    }
     // 三处字面量都用 JSON 字符串序列化嵌入 JS，彻底避开引号/换行/% 的转义坑。
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let ctype_lit = serde_json::to_string(content_type).map_err(|e| e.to_string())?;
 
     // 门禁：页面上下文得先确认已登录。
     //
@@ -1878,7 +1964,7 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
            const r = await fetch({url_lit}, {{ \
              method: 'POST', \
              headers: {{ \
-               'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', \
+               'Content-Type': {ctype_lit}, \
                'x-secsdk-csrf-token': csrf \
              }}, \
              credentials: 'include', \
@@ -2713,29 +2799,38 @@ pub async fn comment_publish(
 /// 也就是说它要的是「页面上下文的登录态 + webSign」，和评论/点赞同一条路径，
 /// 所以这里走 `page_fetch`（页面内 fetch），不直连。
 ///
-/// 参数沿用 `get_v2` 的量纲：`offset_time` 单位**毫秒**（前端传 `currentTime*1000`）。
+/// 参数以**真实前端**为准（`_dy_js/client-entry~399aacbc.33d618f0.js` 里的
+/// `async function S(e)`）：`{item_id, offset_time, text, user_id, enter_from,
+/// previous_page}`，走 `v_()`（JSON body）。之前的 `aweme_id`/`danmaku_type`/
+/// `text_extra` 是照 `get_v2` 的读参数猜的，服务端不认 —— 回 **HTTP 200 + 空 body**，
+/// 而旧实现把空 body 当成功（`unverified:true`），于是界面上「弹幕已发送」、
+/// 回读却一条也没有。现在按真实参数发，且空 body 一律算失败，不再假成功。
+///
+/// `offset_time` 单位**毫秒**（前端传 `currentTime*1000`）。
 pub async fn danmaku_publish(aweme_id: &str, text: &str, offset_time: i64) -> Result<Value, String> {
     let url = query_url("/aweme/v1/web/danmaku/post_v2/").await;
-    let offset = offset_time.max(0).to_string();
-    let body = form_body(&[
-        ("aweme_id", aweme_id),
-        ("item_id", aweme_id),
-        ("text", text),
-        ("offset_time", &offset),
-        ("danmaku_type", "1"),
-        ("text_extra", "[]"),
-    ]);
-    // 上游可能回空 body（成功也偶发空），此时按成功处理：
-    // 弹幕发出去后由 `get_v2` 回读确认，不能因为空 body 就报失败。
-    match parse_result(&page_fetch(&url, &body).await?) {
-        Ok(parsed) => Ok(json!({ "success": true, "message": "弹幕已发送", "detail": parsed })),
-        Err(msg) if msg.contains("空 body") => Ok(json!({
-            "success": true,
-            "message": "弹幕已发送",
-            "unverified": true
-        })),
-        Err(msg) => Err(msg),
-    }
+    let user_id = {
+        let cfg = crate::config::Config::load();
+        crate::im::current_uid_of(&cfg)
+    };
+    let body = danmaku_post_body(aweme_id, text, offset_time, &user_id);
+    let parsed = parse_result(&page_fetch_json(&url, &body).await?)?;
+    // `post_v2` 回的是 `{status_code:0, danmaku_id:..., log_pb:...}`。没有 danmaku_id
+    // 也放行（不同版本字段有差异），但 status_code 必须为 0 才算发出去了。
+    Ok(json!({ "success": true, "message": "弹幕已发送", "detail": parsed }))
+}
+
+/// `post_v2` 的请求体，字段集合必须和真实前端一字不差。
+fn danmaku_post_body(aweme_id: &str, text: &str, offset_time: i64, user_id: &str) -> String {
+    json!({
+        "item_id": aweme_id,
+        "offset_time": offset_time.max(0),
+        "text": text,
+        "user_id": user_id,
+        "enter_from": "",
+        "previous_page": "",
+    })
+    .to_string()
 }
 #[cfg(test)]
 mod tests {
@@ -2790,6 +2885,31 @@ mod tests {
         let msg = gate_verdict(-1, false, &json!({})).unwrap_err();
         assert!(msg.contains("-1"), "应带 status_code：{msg}");
         assert!(msg.contains("null"), "应说明 user 缺失：{msg}");
+    }
+
+    /// 回归锁：发弹幕的请求体必须和真实前端一致。
+    ///
+    /// 前端原函数（`_dy_js/client-entry~399aacbc.33d618f0.js`）：
+    /// `async function S(e){let{item_id:t="",offset_time:n=0,text:o="",user_id:s=""}=e,
+    ///  f=await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/", {... {item_id:t,
+    ///  offset_time:n,text:o,user_id:s,enter_from:...,previous_page:...}})`。
+    /// 用 `aweme_id`/`danmaku_type`/`text_extra` 发会被服务端回 HTTP 200 + 空 body，
+    /// 旧实现把空 body 当成功，于是「提示已发送、回读一条也没有」。
+    #[test]
+    fn danmaku_publish_body_matches_real_frontend() {
+        let body = danmaku_post_body("7710874095159708962", "测试", 3000, "1091189360050631");
+        let v: Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(v.get("item_id").and_then(|x| x.as_str()), Some("7710874095159708962"));
+        assert_eq!(v.get("offset_time").and_then(|x| x.as_i64()), Some(3000));
+        assert_eq!(v.get("text").and_then(|x| x.as_str()), Some("测试"));
+        assert_eq!(v.get("user_id").and_then(|x| x.as_str()), Some("1091189360050631"));
+        // 真实前端没有这两个字段；带上会改变服务端解析分支。
+        assert!(v.get("aweme_id").is_none(), "不应再发 aweme_id：{body}");
+        assert!(v.get("danmaku_type").is_none(), "不应再发 danmaku_type：{body}");
+        // 负数偏移要夹到 0，别把 -1 发给服务端。
+        let neg = danmaku_post_body("1", "x", -5, "");
+        let nv: Value = serde_json::from_str(&neg).expect("json body");
+        assert_eq!(nv.get("offset_time").and_then(|x| x.as_i64()), Some(0));
     }
 
     /// 回归锁：代理页必须同时具备 `securitySDK.cryptoSDK` 与 Argus 才算可写。
