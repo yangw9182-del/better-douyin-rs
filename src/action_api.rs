@@ -56,61 +56,31 @@ pub fn routes() -> Router<SharedState> {
 
 /// 页面上下文动作代理的统一入口：把写操作放进 douyin.com 页面上下文执行。
 ///
-/// 请求体：`{ "action": "digg"|"collect"|"follow"|"comment_digg"|"comment_publish", ...动作参数 }`。
+/// 请求体：`{ "action": "digg"|"collect"|"follow"|"comment_digg"|"comment_publish"|"danmaku_publish", ...动作参数 }`。
 /// 说明：纯 HTTP 仿写写请求必被 Argus 弹滑块并烧会话（多轮实测），
 /// 页面内 fetch 则 status_code:0 且会话存活（watcher v14 实测 PASS）。
-/// 此路由要求「动作代理登录窗」在跑（--login BD_LOGIN_ACTION_PROXY=1）。
+/// 代理窗按需存在（--login BD_LOGIN_ACTION_PROXY=1），缺失时本路由自动拉起，
+/// 所以「窗口被空闲回收后的第一次写」也能成功。
 async fn action_via_page(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let action = payload
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let aweme_id = str_field(&payload, &["aweme_id", "awemeId"]);
-    let comment_id = str_field(&payload, &["comment_id", "commentId"]);
-    let user_id = str_field(&payload, &["user_id", "userId", "sec_uid", "secUid"]);
-    let text = str_field(&payload, &["text"]);
 
-    let result = match action.as_str() {
-        "digg" => crate::page_proxy::digg(&aweme_id, bool_field(&payload, &["liked"]).unwrap_or(true)).await,
-        "collect" => crate::page_proxy::collect(&aweme_id, bool_field(&payload, &["collected"]).unwrap_or(true)).await,
-        "follow" => crate::page_proxy::follow(&user_id, bool_field(&payload, &["follow"]).unwrap_or(true)).await,
-        "comment_digg" => crate::page_proxy::comment_digg(
-            &aweme_id,
-            &comment_id,
-            bool_field(&payload, &["liked"]).unwrap_or(true),
-        )
-        .await,
-        "comment_publish" => crate::page_proxy::comment_publish(
-            &aweme_id,
-            &text,
-            &str_field(&payload, &["reply_id"]),
-            &str_field(&payload, &["reply_to_reply_id"]),
-        )
-        .await,
-        // 发弹幕：offset_time 毫秒（前端 currentTime*1000）。
-        "danmaku_publish" => {
-            let offset = payload
-                .get("offset_time")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            crate::page_proxy::danmaku_publish(&aweme_id, &text, offset).await
-        }
-        other => return fail_code(StatusCode::BAD_REQUEST, format!("未知动作: {other}")),
-    };
-
-    match result {
-        Ok(mut fine) => {
-            fine.as_object_mut().map(|map| map.insert("via_page".into(), json!(true)));
-            ok(fine)
-        }
-        Err(msg) => ok(json!({
-            "success": false,
-            "via_page": true,
-            "message": msg,
-            "need_action_proxy": msg.contains("动作代理不可用"),
-        })),
+    // 未知动作先在门口挡掉（400），不要走代理冷启再报错。
+    if !is_known_page_action(&action) {
+        return fail_code(StatusCode::BAD_REQUEST, format!("未知动作: {action}"));
     }
+
+    // ★★ 2026-12-12 实测缺陷：本路由原先直接调 `page_proxy::*`，**没有冷启兜底**。
+    // 代理窗按需回收（空闲 5s）后，用户点「发送弹幕 / 发评论 / 点赞」的第一次请求
+    // 必然回「动作代理不可用：登录窗未运行」——发弹幕实测就是这个形态，提示文案还
+    // 让用户「先在桌面窗口完成登录」，而实际上已经登录了，纯属误导。
+    // 改成和 /api/video_like 等写接口同一条 `via_page_ensure`（缺窗先拉起、等就绪、
+    // 重试一次），并统一走 `page_action_response` 的 need_login / need_verify 分档。
+    let result = via_page_ensure(&payload, &action).await;
+    page_action_response(result)
 }
 
 /// 未登录/需验证/被风控拦截的统一响应。
@@ -242,12 +212,40 @@ async fn via_page_ensure(payload: &Value, action: &str) -> Result<Value, String>
         Ok(v) => Ok(v),
         Err(msg) if msg.contains("动作代理不可用") => {
             if !ensure_action_proxy().await {
-                return Err("动作代理窗口启动超时".to_string());
+                // 保留「动作代理不可用」前缀：前端靠它把 `need_action_proxy` 打开并
+                // 提示「稍后重试」，换成别的文案这条信号就丢了。
+                //
+                // 另一种 false 是「用户正在扫码登录，代理窗主动让路」——
+                // 那时不是超时，也不是真的要用户重新登录，文案必须分开，
+                // 否则用户会以为刚扫的码白扫了。
+                let why = if crate::login_api::user_login_window_running() {
+                    "动作代理不可用：登录窗正在打开，请等登录完成后重试"
+                } else {
+                    "动作代理不可用：代理窗启动超时，请稍后重试"
+                };
+                return Err(why.to_string());
             }
             call_page_proxy(action, payload).await
         }
         Err(msg) => Err(msg),
     }
+}
+
+/// 允许通过 `/api/action_via_page` 分发的动作白名单。
+///
+/// 与 `call_page_proxy` 的 match 分支必须一一对应：漏一个 = 那个动作永远 400；
+/// 多一个 = 白名单放行后落到 `other =>` 分支报「未知动作」（无害但多余）。
+fn is_known_page_action(action: &str) -> bool {
+    matches!(
+        action,
+        "digg"
+            | "collect"
+            | "dislike"
+            | "follow"
+            | "comment_digg"
+            | "comment_publish"
+            | "danmaku_publish"
+    )
 }
 
 fn call_page_proxy<'a>(
@@ -1199,5 +1197,28 @@ mod mix_empty_tests {
         assert!(!mix_empty_is_conclusive(&resp(403, empty.clone(), false)));
         let bad = json!({"aweme_list": [], "status_code": 8});
         assert!(!mix_empty_is_conclusive(&resp(200, bad, false)));
+    }
+
+    /// 回归锁（2026-12-12）：发弹幕这条动作必须被白名单放行。
+    ///
+    /// 事故：前端「发送弹幕」实测回「动作代理不可用：登录窗未运行」并提示用户
+    /// 「先在桌面窗口完成登录」——用户其实已经登录了。根因是 `/api/action_via_page`
+    /// 直接调 `page_proxy::*`，代理窗被空闲回收后再没有冷启兜底。现在改用
+    /// `via_page_ensure`，白名单必须覆盖所有真实动作，漏一个就等于该动作永远 400。
+    #[test]
+    fn danmaku_publish_is_a_known_page_action() {
+        for action in [
+            "digg",
+            "collect",
+            "dislike",
+            "follow",
+            "comment_digg",
+            "comment_publish",
+            "danmaku_publish",
+        ] {
+            assert!(is_known_page_action(action), "白名单漏了动作：{action}");
+        }
+        assert!(!is_known_page_action("danmaku_typo"));
+        assert!(!is_known_page_action(""));
     }
 }
