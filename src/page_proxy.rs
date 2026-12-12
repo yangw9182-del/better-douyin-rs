@@ -406,15 +406,27 @@ async fn ws_or_spawn() -> Result<String, String> {
 /// `document.cookie.length > 0` 或 SDK 已挂载才算落地。
 async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
     const NAV_BUDGET_MS: u64 = 20_000;
-    let probe = "JSON.stringify({ href: location.href, rs: document.readyState, \
-        ck: (document.cookie || '').length, \
-        sdk: !!(window.securitySDK && window.securitySDK.cryptoSDK) })";
+    // ★ 2026-12-12：`document.cookie` 必须包 try/catch。
+    // 页面停在 `about:blank` 时它是 **opaque origin**，读 `document.cookie` 会抛
+    // `SecurityError: Access is denied for this document`，整个探针表达式随之抛错、
+    // 连 `href` 都拿不回来。实测后果：错误文案报出的是上一轮残留的地址
+    // （`…停在非抖音文档（https://www.douyin.com/jingxuan）`），而页面其实还是
+    // `about:blank` —— 提示词把人和后续排查都引向错误方向。
+    // 现在 href 与 SDK 探测都在异常下安全返回，`ck` 用 -1 表示「读不到」。
+    let probe = "(() => { \
+        let href = '', rs = '', ck = -1, sdk = false; \
+        try { href = String(location.href); } catch (e) {} \
+        try { rs = String(document.readyState); } catch (e) {} \
+        try { ck = (document.cookie || '').length; } catch (e) { ck = -1; } \
+        try { sdk = !!(window.securitySDK && window.securitySDK.cryptoSDK); } catch (e) {} \
+        return JSON.stringify({ href: href, rs: rs, ck: ck, sdk: sdk }); \
+    })()";
     let mut on_src = false;
     let mut navigated = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(NAV_BUDGET_MS);
     loop {
         let mut href = String::new();
-        let mut done = false;
+        let mut settled = false;
         if let Ok(v) = eval_in_page(ws_url, probe).await {
             if let Some(txt) = v
                 .get("result")
@@ -423,10 +435,15 @@ async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
             {
                 if let Ok(p) = serde_json::from_str::<Value>(txt) {
                     href = p.get("href").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    done = p.get("rs").and_then(|x| x.as_str()) == Some("complete");
-                    let ck = p.get("ck").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let done = p.get("rs").and_then(|x| x.as_str()) == Some("complete");
+                    // `ck == -1` 是「读不到 document.cookie」（opaque origin），
+                    // 这种情况只能靠 SDK 在不在判断页面是否真的起来了。
+                    let ck = p.get("ck").and_then(|x| x.as_i64()).unwrap_or(-1);
                     let sdk = p.get("sdk").and_then(|x| x.as_bool()).unwrap_or(false);
-                    on_src = href.contains("douyin.com") && done && (ck > 0 || sdk);
+                    settled = href.contains("douyin.com") && done && (ck > 0 || sdk);
+                    if settled {
+                        on_src = true;
+                    }
                 }
             }
         }
@@ -444,8 +461,9 @@ async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
             navigated = true;
         }
         if std::time::Instant::now() >= deadline {
+            let shown = if href.is_empty() { "<空>" } else { &href };
             return Err(format!(
-                "动作代理页面停在非抖音文档（{href}），页面上下文里没有登录态，\
+                "动作代理页面停在非抖音文档（{shown}），页面上下文里没有登录态，\
                  写请求会被判未登录。请稍后重试（代理窗会自动重新加载首页）"
             ));
         }
@@ -2861,8 +2879,28 @@ pub async fn danmaku_publish(aweme_id: &str, text: &str, offset_time: i64) -> Re
 }
 
 /// `post_v2` 的请求体，字段集合必须和真实前端一字不差。
+///
+/// ★ 2026-12-12 二次修正：上一版只发了 `{item_id, offset_time, text, user_id,
+/// enter_from, previous_page}`，**漏了 `COMMON_SEARCH_PARAMS`**。
+/// 前端原码（`client-entry~399aacbc.33d618f0.js` 模块 12256）里：
+///
+/// ```js
+/// let {COMMON_SEARCH_PARAMS: c} = n(566538) || {};
+/// async function S(e){ let {item_id:t="",offset_time:n=0,text:o="",user_id:s=""} = e,
+///   f = await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/",
+///     (0,r._)((0,i._)({}, c), {item_id:t, offset_time:n, text:o, user_id:s, ...}));
+/// ```
+///
+/// 而 `566538` 导出 `COMMON_SEARCH_PARAMS = {device_platform:"webapp", aid:6383,
+/// channel:"channel_pc_web"}`。`r._` 是 Object.assign 语义，也就是**这三个字段
+/// 会一并进 JSON body**，不是只挂在 query 上。少了它们服务端解析不到账号维度，
+/// 实测回 `status_code:5 参数不合法`。
 fn danmaku_post_body(aweme_id: &str, text: &str, offset_time: i64, user_id: &str) -> String {
     json!({
+        // COMMON_SEARCH_PARAMS（必须与前端同源同值）
+        "device_platform": "webapp",
+        "aid": 6383,
+        "channel": "channel_pc_web",
         "item_id": aweme_id,
         "offset_time": offset_time.max(0),
         "text": text,
@@ -2929,16 +2967,26 @@ mod tests {
 
     /// 回归锁：发弹幕的请求体必须和真实前端一致。
     ///
-    /// 前端原函数（`_dy_js/client-entry~399aacbc.33d618f0.js`）：
+    /// 前端原函数（`_dy_js/client-entry~399aacbc.33d618f0.js` 模块 12256）：
     /// `async function S(e){let{item_id:t="",offset_time:n=0,text:o="",user_id:s=""}=e,
-    ///  f=await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/", {... {item_id:t,
-    ///  offset_time:n,text:o,user_id:s,enter_from:...,previous_page:...}})`。
-    /// 用 `aweme_id`/`danmaku_type`/`text_extra` 发会被服务端回 HTTP 200 + 空 body，
-    /// 旧实现把空 body 当成功，于是「提示已发送、回读一条也没有」。
+    ///  f=await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/", (0,r._)((0,i._)({},c),
+    ///  {item_id:t, offset_time:n,text:o,user_id:s,enter_from:...,previous_page:...}))}`。
+    /// 注意 `c` 就是 `COMMON_SEARCH_PARAMS`（模块 566538：
+    /// `{device_platform:"webapp", aid:6383, channel:"channel_pc_web"}`），
+    /// `r._` 是 Object.assign，所以这三个字段**也会进 JSON body**。
+    ///
+    /// 实测对照：
+    /// - 只发 6 个业务字段（无 COMMON_SEARCH_PARAMS）→ `status_code:5 参数不合法`
+    /// - 带上 COMMON_SEARCH_PARAMS → 进入业务校验分支
+    /// 另外 `aweme_id`/`danmaku_type`/`text_extra` 是照 `get_v2` 的读参数猜的，服务端不认。
     #[test]
     fn danmaku_publish_body_matches_real_frontend() {
         let body = danmaku_post_body("7710874095159708962", "测试", 3000, "1091189360050631");
         let v: Value = serde_json::from_str(&body).expect("json body");
+        // COMMON_SEARCH_PARAMS：前端会把它们并入 body，缺了服务端回「参数不合法」。
+        assert_eq!(v.get("device_platform").and_then(|x| x.as_str()), Some("webapp"));
+        assert_eq!(v.get("aid").and_then(|x| x.as_i64()), Some(6383));
+        assert_eq!(v.get("channel").and_then(|x| x.as_str()), Some("channel_pc_web"));
         assert_eq!(v.get("item_id").and_then(|x| x.as_str()), Some("7710874095159708962"));
         assert_eq!(v.get("offset_time").and_then(|x| x.as_i64()), Some(3000));
         assert_eq!(v.get("text").and_then(|x| x.as_str()), Some("测试"));
@@ -2946,6 +2994,7 @@ mod tests {
         // 真实前端没有这两个字段；带上会改变服务端解析分支。
         assert!(v.get("aweme_id").is_none(), "不应再发 aweme_id：{body}");
         assert!(v.get("danmaku_type").is_none(), "不应再发 danmaku_type：{body}");
+        assert!(v.get("text_extra").is_none(), "不应再发 text_extra：{body}");
         // 负数偏移要夹到 0，别把 -1 发给服务端。
         let neg = danmaku_post_body("1", "x", -5, "");
         let nv: Value = serde_json::from_str(&neg).expect("json body");
