@@ -1740,16 +1740,6 @@ async fn page_fetch(url: &str, body: &str) -> Result<Value, String> {
     page_fetch_typed(url, body, "application/x-www-form-urlencoded; charset=UTF-8").await
 }
 
-/// 页面内 POST，`Content-Type: application/json`。
-///
-/// ★ 2026-12-12 实测：抖音前端的请求层有两条路径 —— 同文件里 `digg` 走 `U2()`（表单），
-/// `post_v2`（发弹幕）走 `v_()`（JSON body）。之前弹幕也按表单发，服务端回
-/// **HTTP 200 + 空 body**：既不是 `status_code≠0` 也不是 403，看起来像「成功但没返回」，
-/// 实际是参数没被解析到。所以按内容类型分开，别再用一种编码套所有接口。
-async fn page_fetch_json(url: &str, body: &str) -> Result<Value, String> {
-    page_fetch_typed(url, body, "application/json").await
-}
-
 async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<Value, String> {
     // ★ 2026-12-09：守卫必须**先于** `ws_or_spawn` 成立。原来它建在 spawn 之后，
     // 于是冷启那 20~40s 里 `INFLIGHT == 0`，空闲回收线程按「窗在跑但 LAST_USE 为空」
@@ -2907,58 +2897,72 @@ pub async fn comment_publish(
 /// 也就是说它要的是「页面上下文的登录态 + webSign」，和评论/点赞同一条路径，
 /// 所以这里走 `page_fetch`（页面内 fetch），不直连。
 ///
-/// 参数以**真实前端**为准（`_dy_js/client-entry~399aacbc.33d618f0.js` 里的
-/// `async function S(e)`）：`{item_id, offset_time, text, user_id, enter_from,
-/// previous_page}`，走 `v_()`（JSON body）。之前的 `aweme_id`/`danmaku_type`/
-/// `text_extra` 是照 `get_v2` 的读参数猜的，服务端不认 —— 回 **HTTP 200 + 空 body**，
-/// 而旧实现把空 body 当成功（`unverified:true`），于是界面上「弹幕已发送」、
-/// 回读却一条也没有。现在按真实参数发，且空 body 一律算失败，不再假成功。
+/// 参数以**真实前端**为准（`_dy_js/client-entry~399aacbc.33d618f0.js` 模块 12256
+/// 的 `async function S(e)`）：
+///
+/// ```js
+/// let {COMMON_SEARCH_PARAMS:c} = n(566538)||{};
+/// async function S(e){ let {item_id:t="",offset_time:n=0,text:o="",user_id:s=""}=e,
+///   f = await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/",
+///     (0,r._)((0,i._)({}, c), {item_id:t, offset_time:n, text:o, user_id:s,
+///       enter_from:(0,u.vM)(), previous_page:(0,d.yW)()}));
+/// ```
+///
+/// ★★★ 2026-12-13 决定性实测：**这些参数走 query string，body 是空的**。
+///
+/// 之前两版都把参数塞进 body（先表单、后 JSON），一直回 `status_code:5 参数不合法`。
+/// 原因在 `v_()` 的签名（模块 599090）：`F(url, params, data, ...)` 里
+/// **`params` 是 axios 的 `params`（挂在 URL 上）**，只有第三个参数 `data` 才进 body。
+/// `S(e)` 只传了 `params`，没传 `data` —— 所以真实请求是「URL 带一串参数 + 空 body」。
+///
+/// 同一个代理窗里做的 A/B（Cookie/SDK/六头全同，只改形态）：
+///
+/// | 形态                                  | 服务端响应 |
+/// |---------------------------------------|-----------|
+/// | JSON body（上一版实现）                | `status_code:5 参数不合法` |
+/// | 参数全在 query + 空 body（真实前端）   | `status_code:0, danmaku_id:7718481139979387685` |
+///
+/// `COMMON_SEARCH_PARAMS = {device_platform:"webapp", aid:6383, channel:"channel_pc_web"}`
+/// 确实要带，但同样在 query（`base_query` 已经含这三个字段）。
 ///
 /// `offset_time` 单位**毫秒**（前端传 `currentTime*1000`）。
 pub async fn danmaku_publish(aweme_id: &str, text: &str, offset_time: i64) -> Result<Value, String> {
-    let url = query_url("/aweme/v1/web/danmaku/post_v2/").await;
     let user_id = {
         let cfg = crate::config::Config::load();
         crate::im::current_uid_of(&cfg)
     };
-    let body = danmaku_post_body(aweme_id, text, offset_time, &user_id);
-    let parsed = parse_result(&page_fetch_json(&url, &body).await?)?;
+    let url = danmaku_post_url(aweme_id, text, offset_time, &user_id).await;
+    // body 必须为空字符串：见上面 v_() 的说明。
+    let parsed = parse_result(&page_fetch(&url, "").await?)?;
     // `post_v2` 回的是 `{status_code:0, danmaku_id:..., log_pb:...}`。没有 danmaku_id
     // 也放行（不同版本字段有差异），但 status_code 必须为 0 才算发出去了。
     Ok(json!({ "success": true, "message": "弹幕已发送", "detail": parsed }))
 }
 
-/// `post_v2` 的请求体，字段集合必须和真实前端一字不差。
-///
-/// ★ 2026-12-12 二次修正：上一版只发了 `{item_id, offset_time, text, user_id,
-/// enter_from, previous_page}`，**漏了 `COMMON_SEARCH_PARAMS`**。
-/// 前端原码（`client-entry~399aacbc.33d618f0.js` 模块 12256）里：
-///
-/// ```js
-/// let {COMMON_SEARCH_PARAMS: c} = n(566538) || {};
-/// async function S(e){ let {item_id:t="",offset_time:n=0,text:o="",user_id:s=""} = e,
-///   f = await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/",
-///     (0,r._)((0,i._)({}, c), {item_id:t, offset_time:n, text:o, user_id:s, ...}));
-/// ```
-///
-/// 而 `566538` 导出 `COMMON_SEARCH_PARAMS = {device_platform:"webapp", aid:6383,
-/// channel:"channel_pc_web"}`。`r._` 是 Object.assign 语义，也就是**这三个字段
-/// 会一并进 JSON body**，不是只挂在 query 上。少了它们服务端解析不到账号维度，
-/// 实测回 `status_code:5 参数不合法`。
-fn danmaku_post_body(aweme_id: &str, text: &str, offset_time: i64, user_id: &str) -> String {
-    json!({
-        // COMMON_SEARCH_PARAMS（必须与前端同源同值）
-        "device_platform": "webapp",
-        "aid": 6383,
-        "channel": "channel_pc_web",
-        "item_id": aweme_id,
-        "offset_time": offset_time.max(0),
-        "text": text,
-        "user_id": user_id,
-        "enter_from": "",
-        "previous_page": "",
-    })
-    .to_string()
+/// 拼 `post_v2` 的完整 URL：`base_query` 在前，弹幕业务参数追加在后（全部 query）。
+fn danmaku_query_string(aweme_id: &str, text: &str, offset_time: i64, user_id: &str) -> String {
+    [
+        ("item_id", aweme_id.to_string()),
+        ("offset_time", offset_time.max(0).to_string()),
+        ("text", text.to_string()),
+        ("user_id", user_id.to_string()),
+        ("enter_from", String::new()),
+        ("previous_page", String::new()),
+    ]
+    .iter()
+    .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+    .collect::<Vec<_>>()
+    .join("&")
+}
+
+async fn danmaku_post_url(
+    aweme_id: &str,
+    text: &str,
+    offset_time: i64,
+    user_id: &str,
+) -> String {
+    let base = query_url("/aweme/v1/web/danmaku/post_v2/").await;
+    format!("{base}&{}", danmaku_query_string(aweme_id, text, offset_time, user_id))
 }
 #[cfg(test)]
 mod tests {
@@ -3015,40 +3019,37 @@ mod tests {
         assert!(msg.contains("null"), "应说明 user 缺失：{msg}");
     }
 
-    /// 回归锁：发弹幕的请求体必须和真实前端一致。
+    /// 回归锁：发弹幕的请求形态必须和真实前端一致 —— **参数在 query，body 为空**。
     ///
     /// 前端原函数（`_dy_js/client-entry~399aacbc.33d618f0.js` 模块 12256）：
-    /// `async function S(e){let{item_id:t="",offset_time:n=0,text:o="",user_id:s=""}=e,
+    /// ```js
+    /// async function S(e){let{item_id:t="",offset_time:n=0,text:o="",user_id:s=""}=e,
     ///  f=await (0,l.v_)("/aweme/v1/web/danmaku/post_v2/", (0,r._)((0,i._)({},c),
-    ///  {item_id:t, offset_time:n,text:o,user_id:s,enter_from:...,previous_page:...}))}`。
-    /// 注意 `c` 就是 `COMMON_SEARCH_PARAMS`（模块 566538：
-    /// `{device_platform:"webapp", aid:6383, channel:"channel_pc_web"}`），
-    /// `r._` 是 Object.assign，所以这三个字段**也会进 JSON body**。
+    ///  {item_id:t, offset_time:n,text:o,user_id:s,enter_from:...,previous_page:...}))}
+    /// ```
+    /// `v_` 的签名是 `F(url, params, data, ...)`（模块 599090）：**第二个参数进
+    /// URL query，第三个 `data` 才进 body**，而 `S(e)` 只传了第二个。所以真实请求是
+    /// 「query 一串参数 + 空 body」。
     ///
-    /// 实测对照：
-    /// - 只发 6 个业务字段（无 COMMON_SEARCH_PARAMS）→ `status_code:5 参数不合法`
-    /// - 带上 COMMON_SEARCH_PARAMS → 进入业务校验分支
-    /// 另外 `aweme_id`/`danmaku_type`/`text_extra` 是照 `get_v2` 的读参数猜的，服务端不认。
+    /// 2026-12-13 同窗 A/B 实测（Cookie/SDK/六头相同，只改形态）：
+    /// - 参数放 JSON body → `status_code:5 参数不合法`
+    /// - 参数放 query + 空 body → `status_code:0, danmaku_id:...`
     #[test]
-    fn danmaku_publish_body_matches_real_frontend() {
-        let body = danmaku_post_body("7710874095159708962", "测试", 3000, "1091189360050631");
-        let v: Value = serde_json::from_str(&body).expect("json body");
-        // COMMON_SEARCH_PARAMS：前端会把它们并入 body，缺了服务端回「参数不合法」。
-        assert_eq!(v.get("device_platform").and_then(|x| x.as_str()), Some("webapp"));
-        assert_eq!(v.get("aid").and_then(|x| x.as_i64()), Some(6383));
-        assert_eq!(v.get("channel").and_then(|x| x.as_str()), Some("channel_pc_web"));
-        assert_eq!(v.get("item_id").and_then(|x| x.as_str()), Some("7710874095159708962"));
-        assert_eq!(v.get("offset_time").and_then(|x| x.as_i64()), Some(3000));
-        assert_eq!(v.get("text").and_then(|x| x.as_str()), Some("测试"));
-        assert_eq!(v.get("user_id").and_then(|x| x.as_str()), Some("1091189360050631"));
-        // 真实前端没有这两个字段；带上会改变服务端解析分支。
-        assert!(v.get("aweme_id").is_none(), "不应再发 aweme_id：{body}");
-        assert!(v.get("danmaku_type").is_none(), "不应再发 danmaku_type：{body}");
-        assert!(v.get("text_extra").is_none(), "不应再发 text_extra：{body}");
+    fn danmaku_publish_params_go_in_query_not_body() {
+        let qs = danmaku_query_string("7710874095159708962", "测试 弹幕&1", 3000, "1091189360050631");
+        assert!(qs.contains("item_id=7710874095159708962"), "{qs}");
+        assert!(qs.contains("offset_time=3000"), "{qs}");
+        // 中文与空格必须百分号编码，且 `&` 不能原样穿出去把参数截断。
+        assert!(qs.contains("text=%E6%B5%8B%E8%AF%95%20%E5%BC%B9%E5%B9%95%261"), "{qs}");
+        assert!(qs.contains("user_id=1091189360050631"), "{qs}");
+        assert!(qs.contains("enter_from=&previous_page="), "{qs}");
         // 负数偏移要夹到 0，别把 -1 发给服务端。
-        let neg = danmaku_post_body("1", "x", -5, "");
-        let nv: Value = serde_json::from_str(&neg).expect("json body");
-        assert_eq!(nv.get("offset_time").and_then(|x| x.as_i64()), Some(0));
+        let neg = danmaku_query_string("1", "x", -5, "");
+        assert!(neg.contains("offset_time=0"), "{neg}");
+        // 真实前端不带这些字段：`aweme_id`/`danmaku_type`/`text_extra` 是照读接口猜的。
+        for bad in ["aweme_id=", "danmaku_type=", "text_extra="] {
+            assert!(!qs.contains(bad), "不应再发 {bad}：{qs}");
+        }
     }
 
     /// 回归锁：代理页必须同时具备 `securitySDK.cryptoSDK` 与 Argus 才算可写。
