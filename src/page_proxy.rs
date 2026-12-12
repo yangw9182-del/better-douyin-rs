@@ -1996,9 +1996,12 @@ async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<V
     // `fetch_patched:false`），拦截器根本没挂上 —— 于是我们页内 fetch 出去的每个写
     // 请求都只有 `Content-Type` + `x-secsdk-csrf-token`，六个 ticket-guard 头**一个都没有**。
     //
-    // 后果实测（本轮）：`danmaku/post_v2` 在页面里回 `status_code:8 用户未登录`，
-    // 并且会话在几分钟内被服务端作废（登录后 10 分钟内 `profile/self` 从 sc=0 变 sc=8）。
-    // 也就是说「带 sessionid、不带票签名」的写请求本身就会烧掉会话。
+    // 后果实测（本轮）：`danmaku/post_v2` 在页面里回 `status_code:8 用户未登录`；
+    // 同一份 Cookie 拿去纯 HTTP 打 `profile/self` 也是 8，说明**会话已被服务端作废**
+    // （sid_guard 上的 60 天 TTL 还在，但服务端不认了）。高度怀疑就是这些
+    // 「带 sessionid、不带票签名」的写请求被判重放所致 —— 这也是本轮之前反复出现
+    // 「登录十来分钟就失效」的机制。没有同批活会话可做对照实验，故此处按推断处理，
+    // 但无论推断是否成立，补上这六个头都是**必须**的：真实前端每次写请求都带它们。
     //
     // 好在这件事可以自己做：实测页内直接调
     // `securitySDK.getBdTicketGuardHeader({certType:'header',scene:'web_protect',
