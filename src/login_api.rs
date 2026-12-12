@@ -264,6 +264,67 @@ fn merge_device_cookies(cookie: &str, previous: &str) -> String {
     format!("{cookie}; {}", extra.join("; "))
 }
 
+/// 从 Cookie 头里取 `sessionid`（登录批次标识）。
+fn sessionid_of(cookie: &str) -> Option<String> {
+    cookie.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        if name.trim() == "sessionid" && !value.trim().is_empty() {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// 同一 `sessionid` 的回传缺认证票时，把上一份配置里的票补回来。
+///
+/// ★ 2026-12-12 线上事故根因：动作代理窗（CDP 9233）每 1.5s 把自己的 Cookie 回传到
+/// `status_sync`，而注入时 `is_auth_ticket_cookie` 会把 `bd_ticket_guard_*` 全部过滤掉
+/// （注入的是上一批票，跨批会烧会话）。于是回传的是「有 sessionid、没有票」的会话，
+/// `status_sync` 校验通过后**原样落盘覆盖 config** —— 一份完整的登录态就这样被降级成
+/// 无票会话。实测日志：117 次 `poll #`、16 次代理窗冷启、58 次 `accepted=false`，之后
+/// `config.json` 里只剩 `bd_ticket_guard_core_version`，`profile/self` 从 sc=0 变成
+/// `sc=8 用户未登录`，点赞 / 弹幕 / 私信全部失败。
+///
+/// 判据只用 `sessionid`：相同 = 同一批登录，票必须补齐；不同 = 换了批次，旧票**绝不**
+/// 续传（那才会被判重放并作废会话）。
+fn carry_auth_tickets(cookie: &str, previous: &str) -> String {
+    if previous.trim().is_empty() {
+        return cookie.to_string();
+    }
+    let same_batch = match (sessionid_of(cookie), sessionid_of(previous)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if !same_batch {
+        return cookie.to_string();
+    }
+    let present: Vec<&str> = cookie
+        .split(';')
+        .filter_map(|part| part.split_once('=').map(|(k, _)| k.trim()))
+        .collect();
+    let mut extra: Vec<String> = Vec::new();
+    for part in previous.split(';') {
+        let part = part.trim();
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if !is_auth_ticket_cookie(name) || present.contains(&name) {
+            continue;
+        }
+        extra.push(format!("{name}={value}"));
+    }
+    if extra.is_empty() {
+        return cookie.to_string();
+    }
+    format!("{cookie}; {}", extra.join("; "))
+}
+
 /// 把 `relation_signer` 校正到与 Cookie 里的登录票**同一批**。
 ///
 /// 为什么必须做：`bd-ticket-guard-*` 写保护头是「票据 + 本批 ts_sign + ECDH 密钥」
@@ -452,6 +513,22 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
         return ok(json!({ "success": true, "accepted": false }));
     }
 
+    // ★★ 2026-12-12：动作代理窗的回传**绝不能落盘**。
+    //
+    // 事故现场（本轮线上）：代理窗每 1.5s 回传一次自己的 Cookie，而它在
+    // `inject_cookies_via_manager` 里是被过滤后注入的（认证票故意不灌，跨批会烧会话），
+    // 于是回传的是「有 sessionid、没有 bd_ticket_guard_*」的降级会话。旧实现把它
+    // 校验通过后原样写进 config —— 一份完整登录态就这样被自己的代理窗覆盖没了。
+    // 实测：`config.json` 里只剩 `bd_ticket_guard_core_version`，`profile/self` 从
+    // sc=0 变成 `sc=8 用户未登录`，点赞 / 弹幕 / 私信全部失效（日志 58 次
+    // `accepted=false`、16 次代理窗冷启）。
+    //
+    // 代理窗只是写操作的页面载体，主会话永远以登录窗（或用户手动录入）落盘的那份为准。
+    // 这里直接接受（让代理窗隐藏）但一个字节都不改 config。
+    if body.get("action_proxy").and_then(|v| v.as_bool()) == Some(true) {
+        return ok(json!({ "success": true, "accepted": true }));
+    }
+
     emit(&state, "pending", "已检测到登录 Cookie，正在校验登录状态", false);
 
     // ★ 2026-12-06：票必须从**登录窗口原始 entries** 里取，不能从过滤后的 Cookie 头取。
@@ -465,9 +542,16 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
         return ok(json!({ "success": true, "accepted": false }));
     }
     // 补齐 HttpOnly 设备 Cookie，否则 query/user 会报「DeviceId 异常」。
+    // 同批（sessionid 相同）→ 再把上一份配置里的认证票补回来。
+    //
+    // ★ 2026-12-12：扫码登录窗自己在两次回传之间也会「掉票」——登录页刷新后
+    // CookieManager 读到的票可能先消失再出现；只要 `sessionid` 没变，那些票就是
+    // 同一批的，缺了必须补，否则 config 会被降级成「有 sessionid、无票」的会话
+    // （`profile/self` 立刻 sc=8）。sessionid 变了则一律不补（跨批票会烧会话）。
     {
         let previous = state.config.read().await.cookie.clone();
         cookie = merge_device_cookies(&cookie, &previous);
+        cookie = carry_auth_tickets(&cookie, &previous);
     }
     // ★ 2026-11-19：「须点「一键登录」确认才发正式会话」。
     // 抖音扫码是两步：扫码只授权，弹层里的「<昵称> 一键登录」确认按钮点掉后才
@@ -772,6 +856,10 @@ async fn verify_status_sync(State(state): State<SharedState>, Json(body): Json<V
     {
         let previous = state.config.read().await.cookie.clone();
         cookie = merge_device_cookies(&cookie, &previous);
+        // ★ 2026-12-12：验证窗是独立 profile，它回传的 Cookie 同样可能缺认证票
+        // （注入时被过滤）。同批（sessionid 相同）必须补齐，否则会把主会话降级成
+        // 「有 sessionid、无票」，滑块过完反而变成「未登录」。
+        cookie = carry_auth_tickets(&cookie, &previous);
     }
 
     let client = match DouyinClient::new(cookie.clone()) {
@@ -1072,6 +1160,39 @@ mod tests {
         let fresh = serde_json::json!({ "ticket": "ANY", "ts_sign": "T" });
         reconcile_relation_signer(&mut cfg, Some(&fresh));
         assert!(cfg.relation_signer.is_some());
+    }
+
+    // ── carry_auth_tickets：代理窗回传不得把会话降级 ────────────────────
+    //
+    // 回归锁（2026-12-12 线上事故）：代理窗注入时过滤掉认证票，回传的 Cookie
+    // 只有 sessionid 没有票；旧实现直接落盘覆盖 config，登录态被降级为
+    // `profile/self → sc=8 用户未登录`，点赞/弹幕/私信全部失效。
+
+    #[test]
+    fn same_session_backfills_missing_auth_tickets() {
+        let previous = "sessionid=S1; bd_ticket_guard_ticket=hash.T1; bd_ticket_guard_tssign=ts.2.T1; ttwid=T";
+        let incoming = "sessionid=S1; uid_tt=U";
+        let merged = carry_auth_tickets(incoming, previous);
+        assert!(merged.contains("bd_ticket_guard_ticket=hash.T1"), "同批票必须补回：{merged}");
+        assert!(merged.contains("bd_ticket_guard_tssign=ts.2.T1"), "同批票必须补回：{merged}");
+        assert!(merged.contains("sessionid=S1"));
+        assert!(!merged.contains("ttwid=T"), "只补认证票，设备 Cookie 归 merge_device_cookies：{merged}");
+    }
+
+    #[test]
+    fn different_session_never_backfills_auth_tickets() {
+        let previous = "sessionid=OLD; bd_ticket_guard_ticket=hash.OLD";
+        let incoming = "sessionid=NEW; uid_tt=U";
+        let merged = carry_auth_tickets(incoming, previous);
+        assert_eq!(merged, incoming, "换批后旧票绝不续传（会被判重放并烧会话）");
+    }
+
+    #[test]
+    fn incoming_ticket_is_not_overwritten() {
+        let previous = "sessionid=S1; bd_ticket_guard_ticket=hash.OLD";
+        let incoming = "sessionid=S1; bd_ticket_guard_ticket=hash.NEW";
+        let merged = carry_auth_tickets(incoming, previous);
+        assert_eq!(merged, incoming, "本轮已带票时不覆盖");
     }
 
     // ── 换 Cookie 的旁路（2026-12-09 线上错配事故的回归锁） ──────────────

@@ -855,6 +855,11 @@ fn handle_cookie_header(
             .collect::<Vec<_>>();
         let body = serde_json::json!({
             "event": "cookies_polled",
+            // ★ 2026-12-12：代理窗只是写操作的页面载体，它注入时被过滤掉了认证票，
+            // 回传的是一份降级会话。主进程据此判断「只接受、绝不落盘」，否则
+            // 代理窗每 1.5s 就把 config 里的完整登录态覆盖成无票会话（实测
+            // profile/self 从 sc=0 变 sc=8，点赞/弹幕/私信全废）。
+            "action_proxy": action_proxy_mode(),
             "cookies": entries,
         });
         // 关键：不能只看 HTTP 状态码，也不能只看 `success`。
@@ -900,6 +905,12 @@ fn handle_cookie_header(
             eprintln!(
                 "[login] 登录成功（accepted=true）→ 动作代理常驻模式：窗口保持，CDP 由外部 action proxy 使用"
             );
+            // ★ 2026-12-12：代理窗**不需要**再证明自己「签名就绪」—— 它回传的 Cookie
+            // 现在只被接受、绝不落盘（见 `status_sync` 的 `action_proxy` 分支）。
+            // 旧实现没有 signer 就每 1.5s 重发一次，单次代理窗生命周期实测 117 次
+            // `poll #`；这些回传既无意义，又会用「无票会话」去打 verify 接口。
+            // 置位后 `handle_cookie_header` 直接跳过，轮询彻底安静。
+            shared2.signer_saved.store(true, Ordering::Relaxed);
             // 用事件告诉事件循环隐藏窗口（如果它还没隐藏过）。posting 已复位，后续
             // Cookie 变化仍会被 handle_cookie_header 处理，但窗口隐藏后用户看不到页面。
             // ★ 2026-12-10：只发一次。隐藏动作里带 `location.replace(ACTION_PROXY_URL)`，
