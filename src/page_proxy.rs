@@ -513,6 +513,19 @@ async fn refresh_session(ws_url: &str) -> Result<(), String> {
         if name.is_empty() {
             continue;
         }
+        // ★★ 2026-12-12 实测缺陷：这里原来把 config 的 Cookie **全部**种进页面，
+        // 包括 `bd_ticket_guard_*` / `bd-web-sign-*` 这些「批次票」。票绑定签发的
+        // 那一批会话，页面随后又会用自己的 cryptoSDK 生成新票，于是同一个页面里
+        // 同时存在「旧票 Cookie + 新票」——服务端判重放并把刚登录的会话作废
+        // （现象：登录成功几分钟后 `profile/self` 变 `status_code:8`，写接口全废）。
+        // 登录窗注入路径（`login.rs::inject_cookies_via_manager`）一直有这道过滤，
+        // 这条自愈路径漏了，等于给「登录后被踢」留了一个入口。
+        if crate::login_api::is_auth_ticket_cookie(name)
+            || name == "dy_relation_signer"
+            || name == "dy_current_user_profile"
+        {
+            continue;
+        }
         calls.push((
             "Network.setCookie".to_string(),
             json!({
