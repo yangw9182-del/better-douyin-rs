@@ -1986,23 +1986,63 @@ async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<V
         );
     }
 
+    // ★★★ 2026-12-13 决定性修复：**写请求必须自己带 `bd-ticket-guard-*` 六头**。
+    //
+    // 前端（`_dy_js/74222.9bcf0a37.js`）的请求层不是「自己拼头」：它把请求交给
+    // `securitySDK` 的 fetch/XHR 拦截器，拦截器内部调 `getBdTicketGuardHeader`
+    // 算出 `bd-ticket-guard-client-data`（一段 base64，里面含 `ts_sign` + 签名）再塞进
+    // headers。代理窗是 **CookieManager 注入**出来的会话（没有走真实登录流程），
+    // `String(window.fetch)` 里没有 SDK 的包装、`window.fetch` 未被 patch（实测
+    // `fetch_patched:false`），拦截器根本没挂上 —— 于是我们页内 fetch 出去的每个写
+    // 请求都只有 `Content-Type` + `x-secsdk-csrf-token`，六个 ticket-guard 头**一个都没有**。
+    //
+    // 后果实测（本轮）：`danmaku/post_v2` 在页面里回 `status_code:8 用户未登录`，
+    // 并且会话在几分钟内被服务端作废（登录后 10 分钟内 `profile/self` 从 sc=0 变 sc=8）。
+    // 也就是说「带 sessionid、不带票签名」的写请求本身就会烧掉会话。
+    //
+    // 好在这件事可以自己做：实测页内直接调
+    // `securitySDK.getBdTicketGuardHeader({certType:'header',scene:'web_protect',
+    //  path:'/aweme/v1/web/danmaku/post_v2/', ticket, ts_sign})`
+    // 就能拿到完整六头（含 372 字节 client-data、`algoType=hmac`、`isPubKeySign=ts.2`）。
+    // 所以这里在发请求前就地签一次，把结果并进 headers。
+    //
+    // 注意：**签名失败绝不能挡住请求**。没有签名的写请求只是会被判未登录，而有签名
+    // 却抛异常会让整个动作代理不可用 —— 所以整段包在 try/catch 里，失败就照旧发。
     let js = format!(
         "(async () => {{ \
          try {{ \
            const csrf = (document.cookie.match(/(?:^|;\\s*)passport_csrf_token=([^;]+)/) || [,''])[1] \
              || (document.cookie.match(/(?:^|;\\s*)passport_csrf_token_default=([^;]+)/) || [,''])[1] \
              || 'DOWNGRADE'; \
+           const headers = {{ 'Content-Type': {ctype_lit}, 'x-secsdk-csrf-token': csrf }}; \
+           let guard = 'none'; \
+           try {{ \
+             const sdk = window.securitySDK; \
+             const c = sdk && sdk.cryptoSDK; \
+             if (sdk && c && typeof sdk.getBdTicketGuardHeader === 'function') {{ \
+               const info = await c.getKeysInfoWithOrigin({{ certType: 'header', scene: 'web_protect' }}); \
+               const sign = (info && info.sign) || {{}}; \
+               const path = (() => {{ try {{ return new URL({url_lit}).pathname; }} catch (e) {{ return ''; }} }})(); \
+               if (sign.ticket && sign.ts_sign && path) {{ \
+                 const res = await sdk.getBdTicketGuardHeader({{ \
+                   certType: 'header', scene: 'web_protect', path: path, \
+                   ticket: sign.ticket, ts_sign: sign.ts_sign \
+                 }}); \
+                 const h = (res && res.bdTicketGuardHeaders) || {{}}; \
+                 let n = 0; \
+                 for (const k of Object.keys(h)) {{ headers[k] = String(h[k]); n += 1; }} \
+                 guard = n ? ('ok:' + n) : 'empty'; \
+               }} else {{ guard = 'no-ticket'; }} \
+             }} else {{ guard = 'no-sdk'; }} \
+           }} catch (e) {{ guard = 'error:' + String(e).slice(0, 80); }} \
            const r = await fetch({url_lit}, {{ \
              method: 'POST', \
-             headers: {{ \
-               'Content-Type': {ctype_lit}, \
-               'x-secsdk-csrf-token': csrf \
-             }}, \
+             headers: headers, \
              credentials: 'include', \
              body: {body_lit} \
            }}); \
            const t = await r.text(); \
-           return JSON.stringify({{ http_status: r.status, body: t.slice(0, 20000) }}); \
+           return JSON.stringify({{ http_status: r.status, guard: guard, body: t.slice(0, 20000) }}); \
          }} catch (e) {{ \
            return JSON.stringify({{ error: String(e) }}); \
          }} \
@@ -2014,7 +2054,14 @@ async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<V
         .and_then(|v| v.get("value"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| "CDP 未返回值".to_string())?;
-    serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))
+    let parsed: Value = serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}"))?;
+    // 签名链路留痕：`ok:6` = 六头齐；其它值说明页面 SDK 没给出签名，此时服务端会
+    // 把请求判成未登录（而不是「缺票但已登录」），必须能从日志一眼看出来。
+    let guard = parsed.get("guard").and_then(|v| v.as_str()).unwrap_or("");
+    if guard != "ok:6" {
+        eprintln!("[page_proxy] ticket-guard 签名未就绪（guard={guard}）");
+    }
+    Ok(parsed)
 }
 
 /// 官方播放历史上报（`history/write`）。
