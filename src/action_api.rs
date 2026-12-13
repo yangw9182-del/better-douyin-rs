@@ -610,11 +610,31 @@ async fn get_collected_mixes(
     }
 }
 
+/// 合集 id 是否为上游认得的形态：纯数字、15~24 位（真实 snowflake 是 19 位）。
+///
+/// 只做形态校验，不校验存在性 —— 目的是拦住 `"0"` / `"abc"` 这类注定空转的输入，
+/// 让它们立刻 400，而不是把整条降级链（webSign → 冷启动代理窗 → 3 次页面重试 →
+/// sign_mode 3/1 各一轮）走满 45.7 秒再回一个空列表。
+fn valid_mix_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && (15..=24).contains(&id.len())
+}
+
 /// 某个合集里的作品列表。
 async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let series_id = str_field(&payload, &["series_id", "seriesId", "mix_id", "mixId"]);
     if series_id.is_empty() {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 series_id");
+    }
+    // ★ 2026-12-13：非法 id 不要进降级链。
+    //
+    // 实测 `mix_id:"0"` 要 **45.7 秒**才回一个空列表：webSign 拿不到 → 冷启动作代理窗 →
+    // 页面上下文重试 3 次（每次隔 1.5s）→ 再按 sign_mode 3/1 各打一轮，每一层都是
+    // 「成功但空」，于是整条链走满。真实合集 id 是 19 位 snowflake，纯数字；
+    // 不满足就直接 400，省掉一次 45 秒空转。
+    if !valid_mix_id(&series_id) {
+        return fail_code(StatusCode::BAD_REQUEST, "合集 id 不合法");
     }
     let count = payload
         .get("count")
@@ -1197,6 +1217,30 @@ mod mix_empty_tests {
         assert!(!mix_empty_is_conclusive(&resp(403, empty.clone(), false)));
         let bad = json!({"aweme_list": [], "status_code": 8});
         assert!(!mix_empty_is_conclusive(&resp(200, bad, false)));
+    }
+
+    /// 回归锁（2026-12-13）：非法合集 id 必须在进入降级链之前被拦下。
+    ///
+    /// 实测 `mix_id:"0"` 白等 45.7s（webSign 失败 → 冷启代理窗 → 3 次页面重试 →
+    /// sign_mode 3/1 各一轮，每层「成功但空」）。真实 id 是 19 位 snowflake。
+    #[test]
+    fn valid_mix_id_accepts_snowflake_and_rejects_junk() {
+        assert!(valid_mix_id("7703852540084881462"), "19 位真实 id 必须放行");
+        assert!(
+            valid_mix_id("7303058686602119219"),
+            "另一个真实合集 id 必须放行"
+        );
+        for bad in [
+            "",
+            "0",
+            "abc",
+            "12a4",
+            " 7703852540084881462",
+            "7703852540084881462\n",
+            "1234567890123456789012345",
+        ] {
+            assert!(!valid_mix_id(bad), "非法 id 不该放行：{bad:?}");
+        }
     }
 
     /// 回归锁（2026-12-12）：发弹幕这条动作必须被白名单放行。

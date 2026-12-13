@@ -1060,6 +1060,51 @@ async fn fetch_aweme_from_post(
     anyhow::bail!("{}", last_error)
 }
 
+/// 已删除 / 无权限作品的判定：上游用 `filter_detail` 说明「为什么这条没了」，
+/// 而不是用认证类错误。
+///
+/// 只从 body 读，不冷启代理窗 —— 这条判定必须零成本。实测（2026-12-13）：
+/// id `7298145681699622182` 在纯 HTTP detail 上落进 `need_verify`（响应里带
+/// 「验证」字样），而同一 URL 在页面上下文里回 `status_code:0` +
+/// `filter_detail.detail_msg = "因作品权限或已被删除，无法观看，去看看其他作品吧"`。
+/// 以前这里一律报「详情接口要求验证」，用户去点滑块验证永远不可能成功。
+fn filter_detail_msg(body: &Value) -> Option<String> {
+    let fd = body.get("filter_detail")?;
+    // 上游可能把整段 filter_detail 序列化成 JSON 字符串。
+    let fd = if fd.is_string() {
+        serde_json::from_str::<Value>(fd.as_str()?).ok()?
+    } else if fd.is_object() {
+        fd.clone()
+    } else {
+        return None;
+    };
+    for key in ["detail_msg", "detailMsg", "notice", "tips"] {
+        if let Some(msg) = fd.get(key).and_then(|v| v.as_str()) {
+            let msg = msg.trim();
+            if !msg.is_empty() {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `filter_detail` 是否已经是**定论**：服务端完整接受了这次请求（`status_code == 0`）、
+/// 却仍没给出可播的 `aweme_detail`，那 `filter_detail` 就是最终答案，不必再换签名模式重试。
+fn filter_detail_conclusive(body: &Value) -> Option<String> {
+    if body.get("status_code").and_then(|v| v.as_i64()) != Some(0) {
+        return None;
+    }
+    let has_video = body
+        .get("aweme_detail")
+        .map(|d| !d.is_null() && d.get("video").is_some())
+        .unwrap_or(false);
+    if has_video {
+        return None;
+    }
+    filter_detail_msg(body)
+}
+
 /// 取视频详情：详情接口按 Python 端策略先 skip_sign(0) 再签名(1) 双试，
 /// 都失败时回退到 `aweme/post`（见 [`fetch_aweme_from_post`]）。
 async fn fetch_aweme_detail(
@@ -1075,6 +1120,10 @@ async fn fetch_aweme_detail(
     params.insert("os".into(), "windows".into());
 
     let mut detail_error = String::new();
+    // `filter_detail` = 服务端明确说的「作品已删除 / 无权查看」。只记录不立刻返回：
+    // 万一某个 sign_mode 被风控塞了过滤说明、另一个模式仍可取到，就不能误判成已删除。
+    // 整条链（两种 sign_mode + `aweme/post` 回退）都失败后才拿它当结论。
+    let mut filter_msg: Option<String> = None;
     // sign_mode=3 是 webSign（`aweme/detail` 同样在受保护清单里）。
     for sign_mode in [3u8, 1u8] {
         match client
@@ -1088,14 +1137,30 @@ async fn fetch_aweme_detail(
             .await
         {
             Ok(resp) => {
+                // 能拿到可播详情就先返回 —— 哪怕 body 里也带了 `filter_detail`
+                // （实测活视频回 `filter_detail: null`，但没有理由假设上游永远如此）。
+                let detail = resp.body.get("aweme_detail").cloned().unwrap_or(Value::Null);
+                if !detail.is_null() && detail.get("video").is_some() {
+                    return Ok(detail);
+                }
+                // 再看「作品为什么没了」：它比认证类判断更具体，也绝不该引导用户去验证。
+                //
+                // `status_code == 0` 表示服务端**完整接受了这次请求**，此时 `filter_detail`
+                // 就是定论，可以立刻收尾，省掉后面一次注定 403 的 sign_mode=1 与一次
+                // `aweme/post` 回退。反之（风控响应里夹了过滤说明）只记下来，等整条链走完再用。
+                //
+                // 实测（2026-12-13）：已删除 id 在 sign_mode=3 就走到了这里 —— 旧代码只判
+                // `needs_auth_action()`，于是白白再打一次 sign_mode=1 并报「详情接口要求验证」。
+                if let Some(msg) = filter_detail_conclusive(&resp.body) {
+                    anyhow::bail!("作品已删除或无权查看：{msg}");
+                }
+                if let Some(msg) = filter_detail_msg(&resp.body) {
+                    filter_msg.get_or_insert(msg);
+                }
                 // 详情端点被风控时不当作「Cookie 失效」，继续换模式 / 走回退。
                 if resp.needs_auth_action() {
                     detail_error = format!("详情接口要求验证（sign_mode={sign_mode}）");
                     continue;
-                }
-                let detail = resp.body.get("aweme_detail").cloned().unwrap_or(Value::Null);
-                if !detail.is_null() && detail.get("video").is_some() {
-                    return Ok(detail);
                 }
                 detail_error = format!("详情接口未返回 aweme_detail（sign_mode={sign_mode}）");
             }
@@ -1103,18 +1168,23 @@ async fn fetch_aweme_detail(
         }
     }
 
-    match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid).await {
-        Ok(item) => Ok(item),
-        Err(post_err) => anyhow::bail!(
-            "获取视频详情失败：{}；作品列表回退失败：{}",
-            if detail_error.is_empty() {
-                "详情接口无返回"
-            } else {
-                detail_error.as_str()
-            },
-            post_err
-        ),
+    let post_err = match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid).await {
+        Ok(item) => return Ok(item),
+        Err(err) => err.to_string(),
+    };
+    // 作品确实没了：直接说清楚，不要拼「要求验证」把用户引去点滑块。
+    if let Some(msg) = filter_msg {
+        anyhow::bail!("作品已删除或无权查看：{msg}");
     }
+    anyhow::bail!(
+        "获取视频详情失败：{}；作品列表回退失败：{}",
+        if detail_error.is_empty() {
+            "详情接口无返回"
+        } else {
+            detail_error.as_str()
+        },
+        post_err
+    )
 }
 
 async fn video_detail(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
@@ -2398,5 +2468,137 @@ mod ratio_variant_tests {
         assert!(douyin_play_ratio_variants("https://x/aweme/v1/play/?video_id=abc&ratio=0p").is_empty());
         // 已经是 480p 时没有更低的档，不该生成任何候选。
         assert!(douyin_play_ratio_variants("https://x/aweme/v1/play/?ratio=480p").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod filter_detail_tests {
+    use super::*;
+
+    /// 实测样本（2026-12-13，id `7298145681699622182`，页面上下文回包）：
+    /// 上游用 `filter_detail` 说明「这条为什么没了」，纯 HTTP 下同一个 id 却落进
+    /// `need_verify`，于是前端提示「详情接口要求验证」并弹出验证引导 —— 用户无论
+    /// 怎么验证都看不到这条作品。必须先把 `filter_detail` 读出来。
+    #[test]
+    fn object_form_yields_deleted_message() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "filter_detail": {
+                "detail_msg": "因作品权限或已被删除，无法观看，去看看其他作品吧",
+                "notice": "",
+                "filter_reason": "status_deleted"
+            }
+        });
+        assert_eq!(
+            filter_detail_msg(&body).as_deref(),
+            Some("因作品权限或已被删除，无法观看，去看看其他作品吧")
+        );
+    }
+
+    /// 上游有时把整段 filter_detail 序列化成 JSON 字符串塞回来，同样要认。
+    #[test]
+    fn json_string_form_is_parsed() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "filter_detail": "{\"detail_msg\":\"作品已删除\"}"
+        });
+        assert_eq!(filter_detail_msg(&body).as_deref(), Some("作品已删除"));
+    }
+
+    /// 备用字段名与空白值：`detail_msg` 为空时继续往后找 `notice`，全空则不算命中。
+    #[test]
+    fn falls_back_across_keys_and_ignores_blank() {
+        let body = serde_json::json!({
+            "filter_detail": {"detail_msg": "   ", "notice": "无权查看"}
+        });
+        assert_eq!(filter_detail_msg(&body).as_deref(), Some("无权查看"));
+        let blank = serde_json::json!({"filter_detail": {"detail_msg": "  ", "notice": "\t"}});
+        assert_eq!(filter_detail_msg(&blank), None);
+    }
+
+    /// 正常视频（没有 filter_detail）不能被误判成已删除 —— 这条锁住「零误报」。
+    #[test]
+    fn missing_or_odd_filter_detail_yields_none() {
+        let cases = [
+            serde_json::json!({"status_code": 0, "aweme_detail": {}}),
+            serde_json::json!({"filter_detail": null}),
+            serde_json::json!({"filter_detail": 0}),
+            serde_json::json!({"filter_detail": {}}),
+            // 非法 JSON 字符串：不能 panic，也不能返回垃圾消息。
+            serde_json::json!({"filter_detail": "{not json"}),
+        ];
+        for body in cases {
+            assert_eq!(filter_detail_msg(&body), None, "body={body}");
+        }
+    }
+
+    /// `status_code == 0` + 无可播详情 + 有 `filter_detail` = 定论，立刻收尾。
+    ///
+    /// 这是实测到的真实路径：已删除 id 在 **sign_mode=3 就** 回了 200 +
+    /// `filter_detail`，旧代码却继续打 sign_mode=1（注定 403）和 `aweme/post`
+    /// 回退，最后把「要求验证」报给用户，多花两次请求还指错方向。
+    #[test]
+    fn conclusive_only_when_accepted_and_no_video() {
+        let deleted = serde_json::json!({
+            "status_code": 0,
+            "filter_detail": {"detail_msg": "因作品权限或已被删除，无法观看，去看看其他作品吧"}
+        });
+        assert_eq!(
+            filter_detail_conclusive(&deleted).as_deref(),
+            Some("因作品权限或已被删除，无法观看，去看看其他作品吧")
+        );
+
+        // 真拿到可播详情时，filter_detail 再怎么说也不能判成已删除。
+        let live = serde_json::json!({
+            "status_code": 0,
+            "aweme_detail": {"video": {"play_addr": {"url_list": []}}},
+            "filter_detail": {"detail_msg": "不该被采纳"}
+        });
+        assert_eq!(filter_detail_conclusive(&live), None);
+
+        // 非 0 的 status_code 是风控/异常，不是定论 —— 必须继续走后续模式。
+        let risky = serde_json::json!({
+            "status_code": 8,
+            "filter_detail": {"detail_msg": "已删除"}
+        });
+        assert_eq!(filter_detail_conclusive(&risky), None);
+        assert_eq!(
+            filter_detail_conclusive(&serde_json::json!({"status_code": 0})),
+            None
+        );
+    }
+
+    /// 逐字照抄的真实回包（2026-12-13，`7298145681699622182`，webSign 纯 HTTP 200）。
+    /// 这就是修复前后的分界线：旧代码在这里落进 `needs_auth_action()` 分支，
+    /// 一路打到 sign_mode=1 并回「详情接口要求验证」。
+    #[test]
+    fn real_deleted_response_body() {
+        let body = serde_json::json!({
+            "aweme_detail": null,
+            "filter_detail": {
+                "aweme_id": "7298145681699622182",
+                "detail_msg": "因作品权限或已被删除，无法观看，去看看其他作品吧",
+                "filter_reason": "status_self_see",
+                "icon": "https://p3.douyinpic.com/aweme-server-static-resource/reflow_notice_icon1.png~tplv-obj.image",
+                "notice": "抱歉，作品不见了"
+            },
+            "log_pb": {"impr_id": "202612130913469D6F23B759FEA8AA4C52"},
+            "status_code": 0
+        });
+        assert_eq!(
+            filter_detail_conclusive(&body).as_deref(),
+            Some("因作品权限或已被删除，无法观看，去看看其他作品吧")
+        );
+        let resp = crate::http::ApiResponse {
+            status: 200,
+            body,
+            need_verify: false,
+            need_login: false,
+            blocked: false,
+            verify_url: None,
+        };
+        // 这条 200 响应本身不触发认证分支；旧代码因此只记下「未返回 aweme_detail」，
+        // 接着去打 sign_mode=1（那次才 403 → need_verify），把结论带偏成「要求验证」。
+        assert!(!resp.needs_auth_action());
     }
 }
