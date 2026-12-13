@@ -1473,15 +1473,87 @@ async fn recommended_feed(State(state): State<SharedState>, Json(payload): Json<
     }))
 }
 
+/// 「我的列表」接口（点赞视频 / 点赞作者 / 收藏视频）的统一检查。
+///
+/// ★ 2026-12-13 实测（真机 CDP，同一代理页同一 Cookie）：
+///
+/// | 请求形态 | 上游响应 | 旧代码渲染成 |
+/// | --- | --- | --- |
+/// | `aweme/favorite` **不带** `sec_user_id` | `{"aweme_list":null}`（19 字节，连 `status_code` 都没有） | `success:true, count:0` |
+/// | `aweme/favorite` 带真实 `sec_user_id` | `status_code:0` + `aweme_list:null`（该用户没有点赞） | 同上（正常） |
+/// | `aweme/listcollection` | `status_code:5` + `aweme_list:null` + `uid:"0"` | `success:true, count:0` |
+///
+/// 也就是说：只要上游没给可用列表，旧代码就 `.unwrap_or_default()` 成空数组 ——
+/// 用户看到的是「我的点赞/收藏是空的」，于是以为账号里本来就没数据。
+/// 跟 get_comments / parse_profile_body 是同一条约定：
+/// **没有可用数据、上游又没明确说 0，就不能当成功**。
+///
+/// 诚实边界：`favorite` 那条（不带 `sec_user_id` → 19 字节 `{"aweme_list":null}`）
+/// 与登录态无关，是**确定的参数缺陷**；`listcollection` 的 `status_code:5` 是在
+/// 会话已失效时测到的，无法区分「参数不对」还是「未登录」，所以这里只统一成
+/// 「上游没给 0 且没列表 ⇒ 报错」，不臆断成因。
+fn list_or_error(
+    body: &Value,
+    key: &str,
+    what: &str,
+    message: &str,
+) -> anyhow::Result<Vec<Value>> {
+    if let Some(list) = body.get(key).and_then(|v| v.as_array()) {
+        return Ok(list.clone());
+    }
+    match body.get("status_code").and_then(|v| v.as_i64()) {
+        // 明确 0：上游认可这次请求，只是列表为空（例如用户还没点过赞）。
+        Some(0) => Ok(Vec::new()),
+        Some(code) => anyhow::bail!("获取{what}失败（status_code={code}）{}", status_suffix(message)),
+        // 连 status_code 都没有：请求形态不对（实测就是漏了 sec_user_id）。
+        None => anyhow::bail!(
+            "获取{what}失败：上游未返回列表（可能缺少 sec_user_id 或登录态失效）{}",
+            status_suffix(message)
+        ),
+    }
+}
+
+/// 点赞列表必须指明「谁」的点赞。上游对缺省 `sec_user_id` 的响应是
+/// `{"aweme_list":null}`（19 字节、无 status_code），任何登录态都一样。
+///
+/// 优先用调用方给的 sec_uid；没给就用当前登录账号（`config.current_sec_uid`，
+/// 与 `video_detail` 的回退口径一致）。
+fn my_sec_uid(payload_sec_uid: &str, current_sec_uid: &str) -> anyhow::Result<String> {
+    let own = payload_sec_uid.trim();
+    if !own.is_empty() {
+        return Ok(own.to_string());
+    }
+    let current = current_sec_uid.trim();
+    if current.is_empty() {
+        anyhow::bail!("请先登录，再查看点赞列表");
+    }
+    Ok(current.to_string())
+}
+
 async fn liked_videos(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let count = payload.get("count").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100);
     let cursor = payload.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0);
+    let payload_sec_uid = payload
+        .get("sec_uid")
+        .or_else(|| payload.get("secUid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let Some(client) = state.client().await else {
         return ok(json!({ "success": false, "need_login": true, "message": "请先登录后使用点赞视频" }));
     };
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let sec_uid = match my_sec_uid(&payload_sec_uid, &current_sec_uid) {
+        Ok(v) => v,
+        Err(err) => return fail(err.to_string()),
+    };
     let mut params = BTreeMap::new();
+    params.insert("sec_user_id".into(), sec_uid);
     params.insert("count".into(), count.to_string());
     params.insert("max_cursor".into(), cursor.to_string());
+    params.insert("min_cursor".into(), "0".into());
+    params.insert("whale_cut_token".into(), String::new());
+    params.insert("cut_version".into(), "1".into());
     let headers = vec![(
         "Referer",
         "https://www.douyin.com/user/self?from_tab_name=main&showTab=favorite_collection",
@@ -1494,7 +1566,10 @@ async fn liked_videos(State(state): State<SharedState>, Json(payload): Json<Valu
     if resp.needs_auth_action() {
         return auth_error(&resp);
     }
-    let list = resp.body.get("aweme_list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let list = match list_or_error(&resp.body, "aweme_list", "点赞视频", &resp.message()) {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
     let videos: Vec<Value> = list.iter().filter_map(|a| format::recommended_video(a)).collect();
     ok(json!({
         "success": true,
@@ -1507,10 +1582,22 @@ async fn liked_videos(State(state): State<SharedState>, Json(payload): Json<Valu
 
 async fn liked_authors(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let count = payload.get("count").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100);
+    let payload_sec_uid = payload
+        .get("sec_uid")
+        .or_else(|| payload.get("secUid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let Some(client) = state.client().await else {
         return ok(json!({ "success": false, "need_login": true, "message": "请先登录后使用点赞作者" }));
     };
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let sec_uid = match my_sec_uid(&payload_sec_uid, &current_sec_uid) {
+        Ok(v) => v,
+        Err(err) => return fail(err.to_string()),
+    };
     let mut params = BTreeMap::new();
+    params.insert("sec_user_id".into(), sec_uid);
     params.insert("count".into(), count.to_string());
     params.insert("max_cursor".into(), "0".into());
     let resp = match client
@@ -1523,12 +1610,10 @@ async fn liked_authors(State(state): State<SharedState>, Json(payload): Json<Val
     if resp.needs_auth_action() {
         return auth_error(&resp);
     }
-    let list = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let list = match list_or_error(&resp.body, "aweme_list", "点赞作者", &resp.message()) {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
     let mut seen = std::collections::HashSet::new();
     let mut authors = Vec::new();
     for aweme in &list {
@@ -1571,12 +1656,26 @@ async fn collected_videos(State(state): State<SharedState>, Json(payload): Json<
         return auth_error(&resp);
     }
     // 收藏接口的列表在 aweme_list 或 data[].aweme_info
-    let mut raw: Vec<Value> = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let mut raw: Vec<Value> = match list_or_error(&resp.body, "aweme_list", "收藏视频", &resp.message()) {
+        Ok(list) => list,
+        Err(err) => {
+            // 上游也可能把列表藏在 data[].aweme_info 里，先看一眼再决定报不报错。
+            let nested: Vec<Value> = resp
+                .body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|data| {
+                    data.iter()
+                        .filter_map(|item| item.get("aweme_info").cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if nested.is_empty() {
+                return fail(err.to_string());
+            }
+            nested
+        }
+    };
     if raw.is_empty() {
         if let Some(data) = resp.body.get("data").and_then(|v| v.as_array()) {
             raw = data
@@ -2849,5 +2948,77 @@ mod link_and_comment_body_tests {
         });
         let list = parse_comments_body(&body, "").unwrap();
         assert_eq!(list.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod list_body_tests {
+    use super::*;
+
+    /// 上游对「不带 sec_user_id 的 favorite」回的**完整**响应体就是这么 19 字节
+    /// （2026-12-13 真机 CDP 实测）：连 status_code 都没有。旧代码 → `success:true, count:0`。
+    #[test]
+    fn favorite_without_sec_user_id_is_rejected() {
+        let body = serde_json::json!({"aweme_list": null});
+        let err = list_or_error(&body, "aweme_list", "点赞视频", "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("点赞视频"), "{err}");
+        assert!(err.contains("sec_user_id"), "要提示可能的成因：{err}");
+    }
+
+    /// 带真实 sec_user_id 但该用户没有点赞：上游回 `status_code:0` + `aweme_list:null`，
+    /// 这是**正常空列表**，绝不能报错。
+    #[test]
+    fn favorite_with_real_sec_uid_and_empty_list_is_ok() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "uid": "2609569633152361",
+            "aweme_list": null,
+            "sec_uid": "MS4wLjABAAAAAdkJOtOOpwsCEcJ_mlYprjl9pZMTk8NuQej2PAemTcNlqx5cxhJ4LIae5fi4_0oB",
+            "log_pb": {"impr_id": "20261213114742DADE96810ADACBFFEDBE"}
+        });
+        assert!(list_or_error(&body, "aweme_list", "点赞视频", "").unwrap().is_empty());
+    }
+
+    /// 收藏列表上游整条回 `status_code:5` + `aweme_list:null` + `uid:"0"`
+    /// （2026-12-13 实测，逐字照抄）。旧代码渲染成 `success:true, count:0`。
+    #[test]
+    fn collection_status_5_is_rejected() {
+        let body = serde_json::json!({
+            "aweme_list": null,
+            "extra": {"fatal_item_ids": [], "logid": "2026121311224458859812CA4BE02493E1",
+                      "now": 1797132164000i64},
+            "log_pb": {"impr_id": "2026121311224458859812CA4BE02493E1"},
+            "sec_uid": "",
+            "status_code": 5,
+            "uid": "0"
+        });
+        let err = list_or_error(&body, "aweme_list", "收藏视频", "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("status_code=5"), "{err}");
+        assert!(err.contains("收藏视频"), "{err}");
+    }
+
+    /// 正常有数据时照常放行（不误伤）。
+    #[test]
+    fn list_with_items_is_returned() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "aweme_list": [{"aweme_id": "1"}, {"aweme_id": "2"}]
+        });
+        assert_eq!(
+            list_or_error(&body, "aweme_list", "点赞视频", "").unwrap().len(),
+            2
+        );
+    }
+
+    /// 「谁」的点赞列表：payload 优先，其次当前登录账号，都没有才报错。
+    #[test]
+    fn my_sec_uid_prefers_payload_then_current() {
+        assert_eq!(my_sec_uid("MS4w payload", "MS4w current").unwrap(), "MS4w payload");
+        assert_eq!(my_sec_uid("  ", "MS4w current").unwrap(), "MS4w current");
+        assert!(my_sec_uid("", "").is_err());
     }
 }
