@@ -1593,12 +1593,15 @@ async fn recommended_feed(State(state): State<SharedState>, Json(payload): Json<
     if resp.needs_auth_action() {
         return auth_error(&resp);
     }
-    let list = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // ★ 2026-12-13：以前 `.get("aweme_list").and_then(as_array).unwrap_or_default()`，
+    // 上游没给列表（0 字节 / status_code 非 0）时压成空列表，紧接着又**写死**
+    // `has_more: true` —— 前端拿到 `success:true, videos:[], has_more:true` 就会
+    // 一直往下翻，翻多少次都还是空，转圈永远不停。与 §3.77 起定下的约定一致：
+    // 没有可用数据、上游又没明确说 0，必须如实报错。
+    let list = match list_or_error(&resp.body, "aweme_list", "推荐视频", &resp.message()) {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
     let videos: Vec<Value> = list.iter().filter_map(|a| format::recommended_video(a)).collect();
     let next_cursor = resp
         .body
@@ -1606,14 +1609,27 @@ async fn recommended_feed(State(state): State<SharedState>, Json(payload): Json<
         .or_else(|| resp.body.get("max_cursor"))
         .and_then(|v| v.as_i64())
         .unwrap_or_else(|| if videos.is_empty() { cursor as i64 } else { (cursor + 1) as i64 });
+    // 上游明确给了 has_more 就听它的；没给时，有数据才继续翻页 ——
+    // 空列表绝不能声称「还有更多」，否则前端会空转翻页。
+    let has_more = feed_has_more(&resp.body, videos.len());
     ok(json!({
         "success": true,
         "videos": videos,
         "count": videos.len(),
         "cursor": next_cursor,
-        "has_more": true,
+        "has_more": has_more,
         "feed_type": if home { "recommended" } else { "featured" },
     }))
+}
+
+/// 「还能不能继续翻页」。旧实现恒回 `has_more: true`，而前端是
+/// `hasMore: u.has_more ?? m.length > 0`（`web/assets/index-B4PgFG0T.js`）——
+/// 拿到 `true` 就一直翻。上游空回包时这就成了无限空翻。
+fn feed_has_more(body: &Value, video_count: usize) -> bool {
+    body.get("has_more")
+        .and_then(|v| v.as_i64())
+        .map(|v| v == 1)
+        .unwrap_or(video_count > 0)
 }
 
 /// 「我的列表」接口（点赞视频 / 点赞作者 / 收藏视频）的统一检查。
@@ -3292,6 +3308,37 @@ mod list_body_tests {
         assert!(!empty_my_list_needs_login(&http::CookieState::Valid(
             serde_json::json!({"nickname": "小水怪"})
         )));
+    }
+
+    /// 推荐流的上游回包没有 `aweme_list`、也没有 `status_code`（0 字节 / HTML
+    /// 被 `http::finish` 合成 `status_code:200`）时，旧代码回
+    /// `success:true, videos:[], has_more:true`，前端 `hasMore: u.has_more ?? …`
+    /// 于是永远认为还有下一页。空列表必须配 `has_more:false`。
+    #[test]
+    fn feed_has_more_is_false_for_empty_result() {
+        let empty = serde_json::json!({ "status_code": 0, "aweme_list": [] });
+        assert!(!feed_has_more(&empty, 0));
+        let missing = serde_json::json!({ "status_code": 200, "status_msg": "请求失败" });
+        assert!(!feed_has_more(&missing, 0));
+        let with_items = serde_json::json!({ "status_code": 0, "aweme_list": [{"aweme_id": "1"}] });
+        assert!(feed_has_more(&with_items, 1));
+        // 上游明确给了就一直听它的，不自行改写。
+        assert!(!feed_has_more(
+            &serde_json::json!({ "status_code": 0, "has_more": 0 }),
+            5
+        ));
+        assert!(feed_has_more(
+            &serde_json::json!({ "status_code": 0, "has_more": 1 }),
+            0
+        ));
+    }
+
+    /// 上游空回包不能当「推荐流空了」：必须报错，让前端把 `success:false` 显示出来，
+    /// 而不是渲染一个空列表+继续翻页。
+    #[test]
+    fn feed_empty_body_is_rejected_not_empty_success() {
+        let body = serde_json::json!({ "status_code": 200, "status_msg": "请求失败" });
+        assert!(list_or_error(&body, "aweme_list", "推荐视频", "请求失败").is_err());
     }
 }
 
