@@ -3,6 +3,9 @@
 !/.github/
 !/src/
 !/web/
+# 前端手工补丁的采集/施加脚本 + hunk 数据。web/assets 里 5 个文件是手改的
+# minified 产物（+26KB），前端源码树里没有对应代码；这份数据是重建后不丢功能的唯一保险。
+!/tools/
 !/Cargo.toml
 !/Cargo.lock
 !/README.md

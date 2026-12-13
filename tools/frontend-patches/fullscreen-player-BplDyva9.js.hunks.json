@@ -1,0 +1,616 @@
+[
+ {
+  "at": 58,
+  "drop": 1,
+  "ins": [
+   "return Math.max(80*O,p*1.25/d*O)}"
+  ]
+ },
+ {
+  "at": 221,
+  "drop": 1,
+  "ins": [
+   "Math.abs(i.delay)>.001?`${"
+  ]
+ },
+ {
+  "at": 253,
+  "drop": 1,
+  "ins": [
+   "items:o,currentTime:i,enabled:m,playing:p,settings:d,onReply:O,replyingToId:v,topOffset:A=Cl,rate:bdRate=1}"
+  ]
+ },
+ {
+  "at": 292,
+  "drop": 1,
+  "ins": [
+   "offsets:q,laneCount:V,containerWidth:E.width,avgTextWidth:F/S.length,baseDurations:Qo,speed:1*bdRate}"
+  ]
+ },
+ {
+  "at": 294,
+  "drop": 2,
+  "ins": [
+   ",[C.fontSize,V,E.height,E.width,j,bdRate]);",
+   "const dmSig=C.fontSize+\"|\"+V+\"|\"+Math.round(E.width);",
+   "D.sig!==dmSig&&(D.sig=dmSig,D.current=null),D.current===null&&ne>1&&(D.current=ne);"
+  ]
+ },
+ {
+  "at": 318,
+  "drop": 1,
+  "ins": [
+   "textWidth:Y,containerWidth:ce,height:k,laneCount:V,rowHeight:g,baseDurations:Qo,speed:C.speed*ue*bdRate,now:q,topOffset:A}"
+  ]
+ },
+ {
+  "at": 327,
+  "drop": 1,
+  "ins": [
+   ",[C.fontSize,C.speed,ue,k,V,E.height,E.width,g,A,bdRate]);"
+  ]
+ },
+ {
+  "at": 378,
+  "drop": 1,
+  "ins": [
+   "J.current.some(U=>Math.abs(U.topPx-q(U.lane))>.5||S>0&&Math.abs(U.travelPx-F(U))>.5||Math.abs(U.speedPx-ui(S,Qo[U.lane%Qo.length],C.speed*ue*bdRate))>.01)&&Q(U=>{"
+  ]
+ },
+ {
+  "at": 380,
+  "drop": 1,
+  "ins": [
+   "const le=S>0?F(ce):ce.travelPx,de=ui(S,Qo[ce.lane%Qo.length],C.speed*ue*bdRate),dd=Math.max(1.2,le/Math.max(1,de)),el=w.current-ce.startAt,dl=el<=0?Math.max(0,-el):el-Math.min(1,el/Math.max(.01,ce.duration))*dd;"
+  ]
+ },
+ {
+  "at": 382,
+  "drop": 1,
+  "ins": [
+   "...ce,topPx:q(ce.lane),travelPx:le,speedPx:de,duration:dd,delay:dl}"
+  ]
+ },
+ {
+  "at": 387,
+  "drop": 1,
+  "ins": [
+   ",[k,V,E.height,E.width,g,A,C.speed,C.fontSize,ue,bdRate]),!m)return null;"
+  ]
+ },
+ {
+  "at": 1023,
+  "drop": 0,
+  "ins": [
+   "async function bdFlushOutbox(){",
+   "const q=_i();",
+   "if(!q.length)return;",
+   "const keep=[];",
+   "for(const it of q){",
+   "try{",
+   "const r=await fetch(\"/api/action_via_page\",{",
+   "method:\"POST\",credentials:\"same-origin\",headers:{",
+   "\"Content-Type\":\"application/json\"}",
+   ",body:JSON.stringify({",
+   "action:\"danmaku_publish\",aweme_id:it.aweme_id,text:it.text,offset_time:it.offset_time||0}",
+   ")}",
+   ");",
+   "const j=await r.json().catch(()=>null);",
+   "if(!j||!j.success)keep.push(it)}",
+   "catch{",
+   "keep.push(it)}",
+   "}",
+   "try{",
+   "window.localStorage.setItem(ki,JSON.stringify(keep.slice(-ju)))}",
+   "catch{",
+   "}",
+   "}"
+  ]
+ },
+ {
+  "at": 1038,
+  "drop": 2,
+  "ins": [
+   "if(!i||!i.mix_id)return null;",
+   "const st=i.statistics||i.statis||{",
+   "}",
+   ",tt=Number(i.total_episodes||st.updated_to_episode||0);",
+   "return{",
+   "name:i.mix_name||\"合集\",total:Number.isFinite(tt)&&tt>0?tt:0}"
+  ]
+ },
+ {
+  "at": 1053,
+  "drop": 1,
+  "ins": [
+   "videos:o,initialIndex:i=0,initialMediaIndex:m=0,initialPositionMs:p=0,open:d,onClose:O,onDownload:v,onLoadMore:A,onShowDetail:C,onAuthor:I,onVideoUpdate:K,openComments:E=!1,initialComment:te=null,startMuted:G=!1,mixInfo:Q=null,mixEpisodes:bdMixV=null,mixIndex:bdMixI=0,onPickMixEpisode:bdPickMix=null,onOpenWorks:bdOpenWorks=null,onOpenMixHistory:bdOpenHistory=null,onToggleMixOrder:J,mixOrderLabel:L,mixOrderState:bdOR=null,mixManual:bdOM=!1,mixDetected:bdOD=null,onSetMixOrder:bdSO=null,onVideoIndexChange:$}"
+  ]
+ },
+ {
+  "at": 1060,
+  "drop": 1,
+  "ins": [
+   "px, calc(100vw - 24px))`,Jt=n.useRef(null),[bt,ls]=n.useState(Cu),[Qe,us]=n.useState(Kl),[Jr,ds]=n.useState(\"\"),[Ri,or]=n.useState([]),[lt,Qr]=n.useState(null),[ir,cr]=n.useState(\"\"),[Mi,Zr]=n.useState(!1),fs=n.useRef(null),[bdDmOpen,bdDmSetOpen]=n.useState(!1),[bdDmText,bdDmSetText]=n.useState(\"\"),[bdDmBusy,bdDmSetBusy]=n.useState(!1),bdDmRef=n.useRef(null),[bdTab,bdSetTab]=n.useState(\"comments\"),[bdWorks,bdSetWorks]=n.useState(null),[bdWorksBusy,bdSetWorksBusy]=n.useState(!1),[Qt,ut]=n.useState([]),[dt,On]=n.useState(!1),[lr,Vr]=n.useState(\"\"),[ms,Wn]=n.useState(0),[ea,Zt]=n.useState(!1),[hs,Vt]=n.useState(0),[ta,en]=n.useState(\"\"),[Hn,yt]=n.useState({"
+  ]
+ },
+ {
+  "at": 1192,
+  "drop": 1,
+  "ins": [
+   ",[]),bdLoadWorks=n.useCallback(async()=>{",
+   "const a=s&&s.author&&s.author.sec_uid;",
+   "if(!a||bdWorksBusy)return;",
+   "bdSetWorksBusy(!0);",
+   "try{",
+   "const r=await fetch(\"/api/user_videos\",{",
+   "method:\"POST\",credentials:\"same-origin\",headers:{",
+   "\"Content-Type\":\"application/json\"}",
+   ",body:JSON.stringify({",
+   "sec_uid:a,count:20,cursor:0}",
+   ")}",
+   ");",
+   "const j=await r.json().catch(()=>null);",
+   "if(j&&Array.isArray(j.videos))bdSetWorks({",
+   "videos:j.videos,cursor:j.cursor||0,has_more:!!j.has_more}",
+   ");",
+   "else N((j&&(j.message||j.error))||\"作品加载失败\")}",
+   "catch(err){",
+   "N(\"作品加载失败：\"+String(err).slice(0,60))}",
+   "finally{",
+   "bdSetWorksBusy(!1)}",
+   "}",
+   ",[s,bdWorksBusy,N]),bdSend=n.useCallback(async()=>{",
+   "const t=bdDmText.trim();",
+   "if(!t)return;",
+   "const e=de||\"\";",
+   "if(!e){",
+   "N(\"当前视频缺少 aweme_id，无法发送弹幕\");",
+   "return}",
+   "bdDmSetBusy(!0);",
+   "try{",
+   "const r=await fetch(\"/api/action_via_page\",{",
+   "method:\"POST\",credentials:\"same-origin\",headers:{",
+   "\"Content-Type\":\"application/json\"}",
+   ",body:JSON.stringify({",
+   "action:\"danmaku_publish\",aweme_id:e,text:t,offset_time:Math.max(0,Math.round(_r.current*1e3))}",
+   ")}",
+   ");",
+   "const j=await r.json().catch(()=>null);",
+   "if(j&&j.success){",
+   "var c={",
+   "danmaku_id:\"local-\"+Date.now()+\"-\"+Math.random().toString(36).slice(2,8),text:t,offset_time:Math.max(0,Math.round(_r.current*1e3)),user_id:\"local\",nickname:\"我\",pending:!1}",
+   ";",
+   "or(u=>[...u,c]),bdDmSetText(\"\"),bdDmSetOpen(!1),N(\"弹幕已发送\"),bdFlushOutbox()}",
+   "else N((j&&(j.message||j.error))||\"弹幕发送失败\")}",
+   "catch(err){",
+   "N(\"弹幕发送失败：\"+String(err).slice(0,60))}",
+   "finally{",
+   "bdDmSetBusy(!1)}",
+   "}",
+   ",[bdDmText,de,N]),$s=n.useCallback(async()=>{"
+  ]
+ },
+ {
+  "at": 1198,
+  "drop": 0,
+  "ins": [
+   "const a=va(e),w=`回复 @${",
+   "a}",
+   "：${",
+   "t}",
+   "`,o=Math.max(0,Math.round(_r.current*1e3));"
+  ]
+ },
+ {
+  "at": 1199,
+  "drop": 1,
+  "ins": [
+   "try{",
+   "const r=await fetch(\"/api/action_via_page\",{",
+   "method:\"POST\",credentials:\"same-origin\",headers:{",
+   "\"Content-Type\":\"application/json\"}",
+   ",body:JSON.stringify({",
+   "action:\"danmaku_publish\",aweme_id:de||\"\",text:w,offset_time:o}",
+   ")}",
+   ");",
+   "const j=await r.json().catch(()=>null);",
+   "if(j&&j.success){",
+   "const c={"
+  ]
+ },
+ {
+  "at": 1204,
+  "drop": 1,
+  "ins": [
+   "`,text:t,offset_time:o,user_id:\"local\",nickname:\"我\",reply_to_danmaku_id:e.danmaku_id,reply_to_user_name:a,pending:!1}"
+  ]
+ },
+ {
+  "at": 1206,
+  "drop": 3,
+  "ins": [
+   "or(u=>[...u,c]),Qr(null),cr(\"\"),N(`已回复 @${"
+  ]
+ },
+ {
+  "at": 1210,
+  "drop": 1,
+  "ins": [
+   "`),bdFlushOutbox()}",
+   "else{",
+   "Su({",
+   "aweme_id:de||\"\",text:w,offset_time:o,created_at:Date.now()}",
+   "),N((j&&(j.message||j.error))||\"弹幕回复失败，已存入待发队列\")}",
+   "}",
+   "catch(err){",
+   "Su({",
+   "aweme_id:de||\"\",text:w,offset_time:o,created_at:Date.now()}",
+   "),N(\"弹幕回复失败，已存入待发队列：\"+String(err).slice(0,50))}",
+   "finally{",
+   "Zr(!1)}",
+   "}"
+  ]
+ },
+ {
+  "at": 1379,
+  "drop": 1,
+  "ins": [
+   "if(X.current=!0,!gt){",
+   "return}",
+   "if(gt&&o.length>1){",
+   "if(T<o.length-1){"
+  ]
+ },
+ {
+  "at": 1381,
+  "drop": 0,
+  "ins": [
+   "return}",
+   "/*★2026-12-13 列表末尾不再停死：先拉更多，拉不到就从头重播当前条*/var bdLen=o.length,bdN=0,bdReplay=function(){",
+   "try{",
+   "var e=re.current||st(_e.current);",
+   "e&&typeof e.play==\"function\"&&(e.currentTime=0,X.current=!0,w(!0),e.play().catch(function(){",
+   "}",
+   "))}",
+   "catch(x){",
+   "}",
+   "}",
+   ";",
+   "if(A&&typeof A==\"function\"){",
+   "N(\"正在加载更多视频…\");",
+   "try{",
+   "A()}",
+   "catch(x){",
+   "}",
+   "}",
+   "else N(\"已经是最后一个视频，继续播放当前视频\");",
+   "var bdTry=function(){",
+   "if(((As.current&&As.current.length)||o.length)>bdLen){",
+   "Kt(Math.min(T+1,((As.current&&As.current.length)||o.length)-1));",
+   "return}",
+   "if(++bdN>11){",
+   "bdReplay();",
+   "return}",
+   "window.setTimeout(bdTry,400)}",
+   ";",
+   "window.setTimeout(bdTry,400);"
+  ]
+ },
+ {
+  "at": 1394,
+  "drop": 1,
+  "ins": [
+   ",[gt,fe,B,Xe,Nn,Pt,o.length,Xs,A,Kt,T,N,re,_e,st,w,As]),Gs=n.useCallback(()=>{"
+  ]
+ },
+ {
+  "at": 1399,
+  "drop": 4,
+  "ins": [
+   ",[]),/*★2026-12-12 顺序三态已拆到底栏独立按钮，这个开关只负责自动播放下一条*/\nEa=n.useCallback(()=>{"
+  ]
+ },
+ {
+  "at": 1404,
+  "drop": 1,
+  "ins": [
+   ",[N,Gs]),Js=n.useCallback(()=>{"
+  ]
+ },
+ {
+  "at": 1434,
+  "drop": 0,
+  "ins": [
+   "window.__bdUserPause=!0}",
+   "catch{",
+   "}",
+   ";",
+   "try{"
+  ]
+ },
+ {
+  "at": 1436,
+  "drop": 0,
+  "ins": [
+   "}",
+   ";",
+   "try{",
+   "document.querySelectorAll(\"audio\").forEach(function(x){",
+   "try{",
+   "x.pause()}",
+   "catch(_){",
+   "}",
+   "}",
+   ")}",
+   "catch(_){"
+  ]
+ },
+ {
+  "at": 1990,
+  "drop": 1,
+  "ins": [
+   "return t!==wa.current&&u!==c&&(X.current=!0,ie.current=!0,ve.current=!0,we(),Z(t),Y(0),Be(0),Ct.current=0,w(!0)),()=>window.clearTimeout(e)}"
+  ]
+ },
+ {
+  "at": 2347,
+  "drop": 4,
+  "ins": [
+   "const ga=s&&s.video&&s.video.gaussian_cover;",
+   "if((f==null?void 0:f.type)===\"image\")return{",
+   "src:xt(f.url||\"\",\"image\",{",
+   "mx:2048}",
+   "),soft:!1}",
+   ";",
+   "if(ga)return{",
+   "src:xt(ga,\"image\",{",
+   "mx:2048}",
+   "),soft:!1}",
+   ";",
+   "const ev=(s==null?void 0:s.cover_url)||qc(s);",
+   "if(At&&At.key&&At.key===((f==null?void 0:f.url)||\"\")&&At.src)return{",
+   "src:At.src,soft:!0}",
+   ";",
+   "return{",
+   "src:ev?xt(ev,\"image\",{",
+   "mx:1024}",
+   "):\"\",soft:!0}",
+   "}"
+  ]
+ },
+ {
+  "at": 2523,
+  "drop": 2,
+  "ins": [
+   ",children:[(wo==null?void 0:wo.src)&&r.jsx(\"div\",{",
+   "\"aria-hidden\":!0,\"data-letterbox-fill\":\"\",className:\"pointer-events-none absolute inset-0 scale-125 bg-cover bg-center bg-no-repeat transition-opacity duration-300 ease-out\",style:{"
+  ]
+ },
+ {
+  "at": 2526,
+  "drop": 2,
+  "ins": [
+   "wo.src}",
+   "\")`,opacity:xr?.2:.92,filter:wo.soft?\"blur(18px) saturate(1.3) brightness(0.82)\":undefined}"
+  ]
+ },
+ {
+  "at": 2550,
+  "drop": 1,
+  "ins": [
+   "Re();",
+   "const up=window.__bdUserPause===!0;",
+   "window.__bdUserPause=!1;",
+   "Ir();",
+   "if(!up&&Ot.current&&X.current&&!document.hidden&&document.hasFocus()){"
+  ]
+ },
+ {
+  "at": 2572,
+  "drop": 1,
+  "ins": [
+   "items:Ri,currentTime:U,enabled:bt,playing:D,settings:Qe,onReply:Xi,replyingToId:(Ro=lt==null?void 0:lt.danmaku_id)!=null?Ro:null,rate:it}"
+  ]
+ },
+ {
+  "at": 2611,
+  "drop": 0,
+  "ins": [
+   "className:\"flex flex-col items-center gap-1\",children:[r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":\"发弹幕\",\"data-danmaku-open\":!0,onClick:e=>{",
+   "e.stopPropagation(),bdDmSetOpen(u=>!u),window.setTimeout(()=>{",
+   "var t;",
+   "(t=bdDmRef.current)==null||t.focus()}",
+   ",60)}",
+   ",className:H(\"flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white transition-colors hover:bg-black/72\",bdDmOpen&&\"bg-white/18\"),children:r.jsx(\"span\",{",
+   "className:\"text-[0.85rem] font-bold leading-none\",children:\"弹\"}",
+   ")}",
+   "),r.jsx(\"span\",{",
+   "className:\"text-[0.72rem] font-semibold text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.8)]\",children:\"弹幕\"}",
+   ")]}",
+   "),r.jsxs(\"div\",{"
+  ]
+ },
+ {
+  "at": 2670,
+  "drop": 24,
+  "ins": [
+   "),,r.jsxs(\"div\",{"
+  ]
+ },
+ {
+  "at": 2709,
+  "drop": 8,
+  "ins": [
+   "),lt&&!Me&&r.jsxs(\"div\",{",
+   "\"data-danmaku-reply-bar\":!0,className:\"mx-2 flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-white/[0.12] bg-black/80 px-2 shadow-[0_12px_32px_rgba(0,0,0,0.45)]\",onClick:e=>e.stopPropagation(),children:[r.jsxs(\"span\",{",
+   "className:\"hidden shrink-0 text-[0.72rem] font-semibold text-white/50 sm:inline\",children:[\"回复 @\",va(lt)]}",
+   "),r.jsx(\"textarea\",{",
+   "ref:fs,rows:1,value:ir,placeholder:\"说点什么…（Enter 发送，Esc 取消）\",onChange:e=>cr(e.target.value),onKeyDown:e=>{",
+   "if(e.key===\"Escape\"){",
+   "e.preventDefault(),e.stopPropagation(),qn();",
+   "return}",
+   "e.key===\"Enter\"&&!e.shiftKey&&(e.preventDefault(),e.stopPropagation(),$s())}",
+   ",className:\"h-6 min-w-0 flex-1 resize-none rounded-md border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[0.76rem] leading-5 text-white outline-none placeholder:text-white/30 focus:border-white/18\"}",
+   "),r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":\"发送弹幕回复\",disabled:!ir.trim()||Mi,onClick:()=>$s(),className:\"shrink-0 rounded-md bg-accent px-2.5 py-0.5 text-[0.72rem] font-semibold text-white transition-opacity disabled:opacity-40\",children:\"发送\"}",
+   "),r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":\"取消弹幕回复\",onClick:()=>qn(),className:\"shrink-0 rounded-md bg-white/[0.06] p-1 text-white/60 transition-colors hover:bg-white/[0.12] hover:text-white\",children:r.jsx(Zn,{",
+   "className:\"h-3.5 w-3.5\"}"
+  ]
+ },
+ {
+  "at": 2718,
+  "drop": 1,
+  "ins": [
+   ")]}",
+   "),bdDmOpen&&!lt&&!Me&&r.jsxs(\"div\",{",
+   "\"data-danmaku-composer\":!0,className:\"mx-2 flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-white/[0.12] bg-black/80 px-2 shadow-[0_12px_32px_rgba(0,0,0,0.45)]\",onClick:e=>e.stopPropagation(),children:[r.jsx(\"span\",{",
+   "className:\"hidden shrink-0 text-[0.72rem] font-semibold text-white/50 sm:inline\",children:\"弹幕\"}",
+   "),r.jsx(\"textarea\",{",
+   "ref:bdDmRef,rows:1,value:bdDmText,placeholder:\"发条弹幕…（Enter 发送，Esc 关闭）\",onChange:e=>bdDmSetText(e.target.value),onKeyDown:e=>{",
+   "if(e.key===\"Escape\"){",
+   "e.preventDefault(),e.stopPropagation(),bdDmSetOpen(!1),bdDmSetText(\"\");",
+   "return}",
+   "e.key===\"Enter\"&&!e.shiftKey&&(e.preventDefault(),e.stopPropagation(),bdSend())}",
+   ",className:\"h-6 min-w-0 flex-1 resize-none rounded-md border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[0.76rem] leading-5 text-white outline-none placeholder:text-white/30 focus:border-white/18\"}",
+   "),r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":\"发送弹幕\",disabled:!bdDmText.trim()||bdDmBusy,onClick:()=>bdSend(),className:\"shrink-0 rounded-md bg-accent px-2.5 py-0.5 text-[0.72rem] font-semibold text-white transition-opacity disabled:opacity-40\",children:bdDmBusy?\"发送中\":\"发送\"}",
+   "),r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":\"取消发弹幕\",onClick:()=>{",
+   "bdDmSetOpen(!1),bdDmSetText(\"\")}",
+   ",className:\"shrink-0 rounded-md bg-white/[0.06] p-1 text-white/60 transition-colors hover:bg-white/[0.12] hover:text-white\",children:r.jsx(Zn,{",
+   "className:\"h-3.5 w-3.5\"}",
+   ")}",
+   ")]}",
+   "),!bdDmOpen&&!lt&&r.jsxs(\"div\",{",
+   "className:\"flex min-w-0 max-w-[66vw] items-center gap-1 overflow-visible pb-0.5\",children:[/*★2026-12-12 合集内把「正序/倒序/自动」三态摆进底栏（原来躲在隐藏的 K 快捷键后面），合集外保持只有一个自动播放开关*/\nCe&&bdSO?r.jsx(\"span\",{",
+   "\"data-mix-order-group\":\"\",className:\"flex shrink-0 items-center gap-0.5 rounded-full bg-white/[0.12] p-0.5\",children:[\"asc\",\"desc\",\"auto\"].map(function(_v){",
+   "var _ac=_v===\"auto\"?!bdOM:!!bdOM&&bdOR===_v;",
+   "var _l=_v===\"asc\"?\"正序\":_v===\"desc\"?\"倒序\":\"自动\";",
+   "var _t=_v===\"auto\"?(\"自动识别\"+(bdOD?(bdOD===\"asc\"?\"：正序\":\"：倒序\"):\"：暂无法识别\")):\"手动指定\"+_l;",
+   "return r.jsx(\"button\",{",
+   "type:\"button\",key:_v,\"data-mix-order\":_v,\"data-mix-order-active\":_ac?\"\":void 0,onClick:function(_e){",
+   "_e.stopPropagation(),bdSO(_v)}",
+   ",title:_t,className:H(\"rounded-full px-2 py-0.5 text-[0.68rem] leading-none transition-colors\",_ac?\"bg-accent font-semibold text-white\":\"text-white/70 hover:text-white\"),children:_l}",
+   ")}",
+   ")}",
+   "):null,\nr.jsx(An,{"
+  ]
+ },
+ {
+  "at": 2879,
+  "drop": 2,
+  "ins": [
+   "),r.jsxs(\"div\",{",
+   "className:H(\"relative shrink-0\",!bt&&\"invisible pointer-events-none\"),onPointerEnter:e=>je(\"danmaku\",e),onPointerLeave:e=>Se(\"danmaku\",e),onMouseEnter:()=>he(\"danmaku\"),onMouseLeave:()=>be(\"danmaku\"),children:[r.jsx(ot,{"
+  ]
+ },
+ {
+  "at": 2996,
+  "drop": 3,
+  "ins": [
+   "className:\"min-w-0 flex-1\",children:[r.jsxs(\"div\",{",
+   "className:\"flex items-center gap-1\",\"data-comments-tabs\":!0,children:[r.jsx(\"button\",{",
+   "type:\"button\",\"data-panel-tab\":!0,onClick:e=>{",
+   "e.stopPropagation(),bdSetTab(\"comments\")}",
+   ",className:H(\"rounded-full px-2 py-0.5 text-[0.72rem] font-semibold transition-colors\",bdTab===\"comments\"?\"bg-accent/25 text-accent\":\"text-white/55 hover:bg-white/[0.08] hover:text-white\"),children:\"评论\"}",
+   "),(s&&s.author&&s.author.sec_uid)&&r.jsx(\"button\",{",
+   "type:\"button\",\"data-panel-tab\":!0,onClick:e=>{",
+   "e.stopPropagation(),bdSetTab(\"works\"),bdLoadWorks()}",
+   ",className:H(\"rounded-full px-2 py-0.5 text-[0.72rem] font-semibold transition-colors\",bdTab===\"works\"?\"bg-accent/25 text-accent\":\"text-white/55 hover:bg-white/[0.08] hover:text-white\"),children:\"作品\"}",
+   "),(bdMixV&&bdMixV.length>0)&&r.jsx(\"button\",{",
+   "type:\"button\",\"data-panel-tab\":!0,onClick:e=>{",
+   "e.stopPropagation(),bdSetTab(\"mix\")}",
+   ",className:H(\"rounded-full px-2 py-0.5 text-[0.72rem] font-semibold transition-colors\",bdTab===\"mix\"?\"bg-accent/25 text-accent\":\"text-white/55 hover:bg-white/[0.08] hover:text-white\"),children:\"合集\"}",
+   ")]}",
+   "),bdTab===\"comments\"?r.jsxs(\"div\",{"
+  ]
+ },
+ {
+  "at": 3000,
+  "drop": 0,
+  "ins": [
+   "):bdTab===\"mix\"?r.jsxs(\"div\",{",
+   "className:\"text-[0.64rem] text-white/42\",children:[\"共 \",bdMixV?bdMixV.length:0,\" 集\"]}",
+   "):r.jsx(\"div\",{",
+   "className:\"text-[0.64rem] text-white/42\",children:bdWorksBusy?\"加载中…\":bdWorks?\"共 \"+(bdWorks.videos?bdWorks.videos.length:0)+\" 个作品\":\"作者作品\"}"
+  ]
+ },
+ {
+  "at": 3006,
+  "drop": 1,
+  "ins": [
+   "),bdTab===\"comments\"&&r.jsxs(\"div\",{"
+  ]
+ },
+ {
+  "at": 3146,
+  "drop": 0,
+  "ins": [
+   "),bdTab===\"mix\"&&r.jsxs(\"div\",{",
+   "className:\"flex min-h-0 flex-1 flex-col\",\"data-mix-tab-panel\":!0,children:[r.jsxs(\"div\",{",
+   "className:\"flex shrink-0 items-center justify-between gap-1 px-2 pt-1.5\",children:[r.jsx(\"span\",{",
+   "className:\"text-[0.64rem] text-white/45\",children:\"点击任意一集切换\"}",
+   "),r.jsx(\"button\",{",
+   "type:\"button\",\"data-mix-history-open\":!0,onClick:function(e){",
+   "e.stopPropagation(),bdOpenHistory&&bdOpenHistory()}",
+   ",className:\"rounded-full bg-white/[0.08] px-2 py-0.5 text-[0.64rem] font-semibold text-white/70 transition-colors hover:bg-white/[0.14] hover:text-white\",children:\"播放历史\"}",
+   ")]}",
+   "),r.jsx(\"div\",{",
+   "className:\"min-h-0 flex-1 overflow-y-auto p-1.5\",children:(bdMixV||[]).map(function(bdIt,bdIx){",
+   "var _mi=bdIt.mix_info||{",
+   "}",
+   ";",
+   "var _ep=Number(_mi.episode||(_mi.statistics&&_mi.statistics.current_episode)||0);",
+   "var _cv=(bdIt.video&&bdIt.video.cover)||bdIt.cover_url||\"\";",
+   "var _on=bdIx===bdMixI;",
+   "return r.jsxs(\"button\",{",
+   "type:\"button\",\"data-mix-tab-episode\":!0,onClick:function(e){",
+   "e.stopPropagation(),bdPickMix&&bdPickMix(bdIx),Kt(bdIx)}",
+   ",className:H(\"flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors\",_on?\"bg-accent/20\":\"hover:bg-white/[0.06]\"),children:[r.jsx(\"div\",{",
+   "className:\"relative h-12 w-[84px] shrink-0 overflow-hidden rounded-md bg-white/[0.06]\",children:_cv?r.jsx(\"img\",{",
+   "src:xt(_cv,\"image\"),alt:\"\",loading:\"lazy\",className:\"h-full w-full object-cover\"}",
+   "):null}"
+  ]
+ },
+ {
+  "at": 3147,
+  "drop": 0,
+  "ins": [
+   "className:\"min-w-0 flex-1\",children:[r.jsx(\"div\",{",
+   "className:H(\"truncate text-[0.74rem] leading-snug\",_on?\"text-accent\":\"text-white/90\"),children:bdIt.desc||\"（无标题）\"}",
+   "),r.jsxs(\"div\",{",
+   "className:\"text-[0.62rem] text-white/50\",children:[_ep>0?\"第 \"+_ep+\" 集\":\"第 \"+(bdIx+1)+\" 集\",_on?\" · 正在播放\":\"\"]}",
+   ")]}",
+   ")]}",
+   ")}",
+   ")}",
+   ")]}",
+   "),bdTab===\"works\"&&r.jsx(\"div\",{",
+   "className:\"min-h-0 flex-1 overflow-y-auto p-1.5\",\"data-works-tab-panel\":!0,children:bdWorksBusy?r.jsxs(\"div\",{",
+   "className:\"flex h-24 items-center justify-center gap-2 text-[0.72rem] text-white/55\",children:[r.jsx(qe,{",
+   "className:\"h-4 w-4 animate-spin\"}",
+   "),\"正在加载作品…\"]}",
+   "):(bdWorks&&bdWorks.videos?bdWorks.videos:[]).map(function(bdIt,bdIx){",
+   "var _cv=(bdIt.video&&bdIt.video.cover)||bdIt.cover_url||\"\";",
+   "return r.jsxs(\"button\",{",
+   "type:\"button\",\"data-works-item\":!0,onClick:function(e){",
+   "e.stopPropagation(),bdOpenWorks&&bdOpenWorks(bdWorks.videos,bdIx)}",
+   ",className:\"flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-white/[0.06]\",children:[r.jsx(\"div\",{",
+   "className:\"relative h-12 w-[84px] shrink-0 overflow-hidden rounded-md bg-white/[0.06]\",children:_cv?r.jsx(\"img\",{",
+   "src:xt(_cv,\"image\"),alt:\"\",loading:\"lazy\",className:\"h-full w-full object-cover\"}",
+   "):null}",
+   "),r.jsxs(\"div\",{",
+   "className:\"min-w-0 flex-1\",children:[r.jsx(\"div\",{",
+   "className:\"truncate text-[0.74rem] leading-snug text-white/90\",children:bdIt.desc||\"（无标题）\"}",
+   "),r.jsxs(\"div\",{",
+   "className:\"text-[0.62rem] text-white/50\",children:[bdIt.statistics&&bdIt.statistics.digg_count?Ge(bdIt.statistics.digg_count)+\" 赞\":\"\",bdIt.statistics&&bdIt.statistics.comment_count?\" · \"+Ge(bdIt.statistics.comment_count)+\" 评论\":\"\"]}",
+   ")]}",
+   ")]}",
+   ")}",
+   ")}",
+   "),bdTab===\"comments\"&&r.jsxs(\"div\",{"
+  ]
+ }
+]

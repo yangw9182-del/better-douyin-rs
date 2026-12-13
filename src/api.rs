@@ -1172,8 +1172,15 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
         return fail_with_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
     };
 
+    // ★ 2026-12-14：看自己的作品**不能**带 `publish_video_strategy_type=2`
+    // （带了上游回 status_code=8，详见 `publish_strategy_for`）。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let strategy = publish_strategy_for(&sec_uid, &current_sec_uid);
+
     let mut params = BTreeMap::new();
-    params.insert("publish_video_strategy_type".into(), "2".into());
+    if let Some(strategy) = strategy {
+        params.insert("publish_video_strategy_type".into(), strategy.to_string());
+    }
     params.insert("max_cursor".into(), cursor.to_string());
     params.insert("sec_user_id".into(), sec_uid.clone());
     params.insert("locate_query".into(), "false".into());
@@ -1203,7 +1210,7 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
         // （实测同一 Cookie：HTTP+webSign 回「需要完成滑块验证后重试」，而动作
         // 代理窗页面里 fetch 同一个 URL 正常回 20 条 `aweme_list`）。作品 Tab 是
         // 纯读操作，先走页面上下文兜底，只有它也拿不到才把验证提示交给前端。
-        if let Some(page_resp) = user_videos_via_page(&sec_uid, cursor, count).await {
+        if let Some(page_resp) = user_videos_via_page(&sec_uid, strategy, cursor, count).await {
             return page_resp;
         }
         return auth_error(&resp);
@@ -1220,12 +1227,20 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
             .collect(),
         Err(err) => return fail(err.to_string()),
     };
+    let next_cursor = cursor_field(&resp.body, &["max_cursor", "cursor"]);
     ok(json!({
         "success": true,
         "videos": videos,
         "count": videos.len(),
-        "cursor": resp.body.get("max_cursor").cloned().unwrap_or(json!(0)),
-        "has_more": resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "cursor": next_cursor,
+        // ★ 2026-12-14：`has_more` 必须「上游说还有 **且** 游标真的前进」。
+        // 只看 `has_more == 1` 时，上游在末页之后偶发回 `has_more:1` + 不动的
+        // 游标，前端 `loadMore` 就会把同一页反复追加，列表里同一条无限重复。
+        "has_more": paged_has_more(
+            resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0),
+            cursor,
+            next_cursor,
+        ),
     }))
 }
 
@@ -1235,19 +1250,30 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
 ///
 /// 返回 `None` 表示兜底也没拿到（代理窗起不来 / 页面未就绪 / 上游仍拒），
 /// 调用方应保留原来的鉴权错误提示。
-async fn user_videos_via_page(sec_uid: &str, cursor: u64, count: u64) -> Option<Response> {
+async fn user_videos_via_page(
+    sec_uid: &str,
+    strategy: Option<&str>,
+    cursor: u64,
+    count: u64,
+) -> Option<Response> {
     if !crate::action_api::ensure_action_proxy().await {
         eprintln!("[user_videos] 动作代理窗拉起失败，无法用页面上下文兜底");
         return None;
     }
-    let url = format!(
+    // 兜底必须用与主路径**完全相同**的参数：看自己的作品同样不能带策略
+    // （`publish_strategy_for`），否则兜底也会回 status_code=8，白起一个代理窗。
+    let mut url = format!(
         "https://www.douyin.com/aweme/v1/web/aweme/post/?device_platform=webapp&aid=6383\
-         &channel=channel_pc_web&sec_user_id={}&max_cursor={}&count={}\
-         &publish_video_strategy_type=2&locate_query=false&need_time_list=0&time_list_query=0",
+         &channel=channel_pc_web&sec_user_id={}&max_cursor={}&count={}",
         urlencoding::encode(sec_uid),
         cursor,
         count
     );
+    if let Some(strategy) = strategy {
+        url.push_str("&publish_video_strategy_type=");
+        url.push_str(strategy);
+    }
+    url.push_str("&locate_query=false&need_time_list=0&time_list_query=0");
     for attempt in 0..3u64 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -1311,12 +1337,17 @@ async fn user_videos_via_page(sec_uid: &str, cursor: u64, count: u64) -> Option<
             "[user_videos] webSign 被判验证，页面上下文兜底成功：{} 条",
             videos.len()
         );
+        let next_cursor = cursor_field(&parsed, &["max_cursor", "cursor"]);
         return Some(ok(json!({
             "success": true,
             "videos": videos,
             "count": videos.len(),
-            "cursor": parsed.get("max_cursor").cloned().unwrap_or(json!(0)),
-            "has_more": parsed.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+            "cursor": next_cursor,
+            "has_more": paged_has_more(
+                parsed.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0),
+                cursor,
+                next_cursor,
+            ),
             "via": "page",
         })));
     }
@@ -1335,22 +1366,30 @@ fn aweme_id_matches(item: &Value, aweme_id: &str) -> bool {
 
 /// 回退方案：用 `/aweme/v1/web/aweme/post/`（sign_mode=3 webSign）拉作者作品列表，
 /// 再按 `aweme_id` 找出同一条作品。
+///
+/// `current_sec_uid` 用来判断「这条作品是不是自己的」：看自己的作品不能带
+/// `publish_video_strategy_type=2`（带了上游回 `status_code=8`，
+/// 见 [`publish_strategy_for`]）。空串表示未知，按「别人」处理。
 async fn fetch_aweme_from_post(
     client: &DouyinClient,
     aweme_id: &str,
     sec_uid: &str,
+    current_sec_uid: &str,
 ) -> Result<Value, DetailError> {
     let sec_uid = sec_uid.trim();
     if sec_uid.is_empty() {
         return Err(DetailError::plain("缺少 sec_user_id，无法回退到作品列表"));
     }
+    let strategy = publish_strategy_for(sec_uid, current_sec_uid);
 
     // 作品可能不在最近 20 条里，按 max_cursor 翻最多 3 页（60 条）再放弃。
     let mut max_cursor = "0".to_string();
     let mut last_error = String::new();
     for page in 0..3 {
         let mut params = BTreeMap::new();
-        params.insert("publish_video_strategy_type".into(), "2".into());
+        if let Some(strategy) = strategy {
+            params.insert("publish_video_strategy_type".into(), strategy.to_string());
+        }
         params.insert("max_cursor".into(), max_cursor.clone());
         params.insert("sec_user_id".into(), sec_uid.to_string());
         params.insert("locate_query".into(), "false".into());
@@ -1628,10 +1667,14 @@ impl DetailError {
 
 /// 取视频详情：详情接口按 Python 端策略先 skip_sign(0) 再签名(1) 双试，
 /// 都失败时回退到 `aweme/post`（见 [`fetch_aweme_from_post`]）。
+///
+/// `current_sec_uid` 仅用于回退路径判断「是不是自己的作品」（见
+/// [`publish_strategy_for`]）；空串 = 未知。
 async fn fetch_aweme_detail(
     client: &DouyinClient,
     aweme_id: &str,
     fallback_sec_uid: &str,
+    current_sec_uid: &str,
 ) -> Result<Value, DetailError> {
     let mut params = BTreeMap::new();
     params.insert("aweme_id".into(), aweme_id.to_string());
@@ -1708,7 +1751,9 @@ async fn fetch_aweme_detail(
         }
     }
 
-    let post_auth = match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid).await {
+    let post_auth = match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid, current_sec_uid)
+        .await
+    {
         Ok(item) => return Ok(item),
         Err(err) => {
             // `fetch_aweme_from_post` 的「要求验证」也是认证类信号（以前它同样被压成字符串）。
@@ -1770,7 +1815,8 @@ async fn video_detail(State(state): State<SharedState>, Json(payload): Json<Valu
     } else {
         author_sec_uid
     };
-    match fetch_aweme_detail(&client, &aweme_id, &fallback_sec_uid).await {
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    match fetch_aweme_detail(&client, &aweme_id, &fallback_sec_uid, &current_sec_uid).await {
         Ok(detail) => match format::video_detail(&detail) {
             Some(video) => ok(json!({ "success": true, "video": video })),
             None => fail("无法解析该作品"),
@@ -1798,7 +1844,8 @@ async fn parse_link(State(state): State<SharedState>, Json(payload): Json<Value>
         Ok(id) => id,
         Err(err) => return fail(err.to_string()),
     };
-    match fetch_aweme_detail(&client, &aweme_id, "").await {
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    match fetch_aweme_detail(&client, &aweme_id, "", &current_sec_uid).await {
         Ok(detail) => {
             let video = format::video_detail(&detail);
             let author = detail.get("author").cloned().unwrap_or_else(|| json!({}));
@@ -2062,6 +2109,74 @@ fn feed_has_more(body: &Value, video_count: usize) -> bool {
 /// 与登录态无关，是**确定的参数缺陷**；`listcollection` 的 `status_code:5` 是在
 /// 会话已失效时测到的，无法区分「参数不对」还是「未登录」，所以这里只统一成
 /// 「上游没给 0 且没列表 ⇒ 报错」，不臆断成因。
+/// 拉「某人的作品列表」时该不该带 `publish_video_strategy_type=2`。
+///
+/// ★ 2026-12-14（对照参考客户端 `MyDouyin` 的 `Posts` / `MyPosts` 两个入口，
+/// 其注释记录实测：「看自己的作品带这个策略会回 8 against 0 on 2026-11-16」）：
+/// 同一个 `/aweme/v1/web/aweme/post/`，看**别人**的作品要带 `=2`，
+/// 看**自己**的作品必须**不带** —— 带了上游回 `status_code=8`，一条列表都不给。
+/// 我们原来每个调用点都无条件写死 `"2"`，等于「点开自己的主页」这条路径
+/// 在纯 HTTP 上必然失败，只能靠动作代理窗兜底碰运气。
+///
+/// 判定：`sec_uid` 与当前登录账号一致（两边都非空）即为「自己」。
+/// 拿不到当前账号时（未登录 / 配置尚未回填）按「别人」处理 ——
+/// 保持原有行为，不拿未知状态去赌，避免给别人主页制造回归。
+pub(crate) fn publish_strategy_for(mut sec_uid: &str, mut current_sec_uid: &str) -> Option<&'static str> {
+    sec_uid = sec_uid.trim();
+    current_sec_uid = current_sec_uid.trim();
+    if !current_sec_uid.is_empty() && sec_uid == current_sec_uid {
+        None
+    } else {
+        Some("2")
+    }
+}
+
+/// 翻页 `has_more` 的最终判定：上游说「还有」**且**游标真的变了。
+///
+/// 参考客户端每个 pager 都这么写（评论 / 回复 / 合集 / 点赞 / 收藏 / 观看历史
+/// 完全一致）：`more := r.HasMore != 0 && r.Cursor != cursor`。上游在最后一页
+/// 之后偶尔仍回 `has_more:1` 配一个不动的游标；前端拿到 `hasMore:true` 就继续
+/// 请求，拿回同一批数据 —— 列表里无限重复同一条，每滚一次白打一次接口。
+///
+/// 判的是「变了」而不是「变大了」：`/aweme/v1/web/aweme/post/` 的 `max_cursor`
+/// 是**发布时间的毫秒值**，翻页是往更早的方向走，游标单调**变小**
+/// （参考客户端 `PostsFrom` 注释：「Douyin's cursor is a publish time in ms,
+/// the videos published before it coming next」）。写成 `>` 会让作品列表第二页
+/// 直接判定成「没有更多」。
+///
+/// 另外排除 `next == 0`：游标塌回 0 说明已经走到底，再拿 0 请求只会重来第一页。
+pub(crate) fn paged_has_more(reported: i64, prev_cursor: u64, next_cursor: u64) -> bool {
+    reported != 0 && next_cursor != prev_cursor && next_cursor != 0
+}
+
+/// 从回包里按候选键读游标（数字或数字字符串两种形态都认）。
+///
+/// 各端点的游标字段名不一致（`max_cursor` / `cursor`），类型也不一致
+/// （web 端多数给数字，个别给字符串），统一在这里收口。
+pub(crate) fn cursor_field(body: &Value, keys: &[&str]) -> u64 {
+    for key in keys {
+        match body.get(*key) {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    return v;
+                }
+                if let Some(f) = n.as_f64() {
+                    if f >= 0.0 {
+                        return f as u64;
+                    }
+                }
+            }
+            Some(Value::String(s)) => {
+                if let Ok(v) = s.trim().parse::<u64>() {
+                    return v;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
 pub(crate) fn list_or_error(
     body: &Value,
     key: &str,
@@ -2180,12 +2295,17 @@ async fn liked_videos(State(state): State<SharedState>, Json(payload): Json<Valu
         }
     }
     let videos: Vec<Value> = list.iter().filter_map(|a| format::recommended_video(a)).collect();
+    let next_cursor = cursor_field(&resp.body, &["max_cursor", "cursor"]);
     ok(json!({
         "success": true,
         "data": videos,
         "count": videos.len(),
-        "cursor": resp.body.get("max_cursor").cloned().unwrap_or(json!(0)),
-        "has_more": resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "cursor": next_cursor,
+        "has_more": paged_has_more(
+            resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0),
+            cursor,
+            next_cursor,
+        ),
     }))
 }
 
@@ -2308,8 +2428,12 @@ async fn collected_videos(State(state): State<SharedState>, Json(payload): Json<
         "success": true,
         "data": videos,
         "count": videos.len(),
-        "cursor": resp.body.get("cursor").cloned().unwrap_or(json!(0)),
-        "has_more": resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "cursor": cursor_field(&resp.body, &["cursor", "max_cursor"]),
+        "has_more": paged_has_more(
+            resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0),
+            cursor,
+            cursor_field(&resp.body, &["cursor", "max_cursor"]),
+        ),
     }))
 }
 
@@ -2367,12 +2491,20 @@ async fn get_comments(State(state): State<SharedState>, Json(payload): Json<Valu
         Ok(list) => list,
         Err(err) => return fail(err.to_string()),
     };
+    let next_cursor = cursor_field(&resp.body, &["cursor", "max_cursor"]);
     ok(json!({
         "success": true,
         "comments": comments,
         "total": resp.body.get("total").and_then(|v| v.as_i64()).unwrap_or(comments.len() as i64),
-        "cursor": resp.body.get("cursor").cloned().unwrap_or(json!(0)),
-        "has_more": resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "cursor": next_cursor,
+        // ★ 2026-12-14：评论的 `cursor` 也是「变了才继续」——上游末页之后
+        // 偶发回 `has_more:1` + 同一个 cursor，前端 `loadMore` 会把同一批评论
+        // 无限追加（参考客户端 `Comments` 的 `more := HasMore != 0 && Cursor > cursor`）。
+        "has_more": paged_has_more(
+            resp.body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0),
+            cursor,
+            next_cursor,
+        ),
     }))
 }
 
@@ -4012,6 +4144,84 @@ mod list_body_tests {
         assert_eq!(my_sec_uid("MS4w payload", "MS4w current").unwrap(), "MS4w payload");
         assert_eq!(my_sec_uid("  ", "MS4w current").unwrap(), "MS4w current");
         assert!(my_sec_uid("", "").is_err());
+    }
+
+    /// 看自己的作品**不能**带 `publish_video_strategy_type=2`。
+    ///
+    /// 参考客户端 `MyPosts` 的注释记录实测：「with the strategy the web page asks
+    /// others' with, they come back none (8 against 0 on 2026-11-16)」——
+    /// 带了策略看自己 → `status_code=8`，一条都不给。
+    /// 我们原来每个调用点都硬编码 `"2"`，等于自己的主页在纯 HTTP 上必然失败。
+    #[test]
+    fn own_posts_must_not_send_publish_strategy() {
+        assert_eq!(
+            publish_strategy_for("MS4wMe", "MS4wMe"),
+            None,
+            "自己 → 不能带策略，否则上游 status_code=8"
+        );
+        assert_eq!(
+            publish_strategy_for(" MS4wMe ", "MS4wMe"),
+            None,
+            "两端空白不能破坏「是自己」的判定"
+        );
+        assert_eq!(
+            publish_strategy_for("MS4wOther", "MS4wMe"),
+            Some("2"),
+            "别人 → 必须带策略（网页端就是这么请求的）"
+        );
+    }
+
+    /// 拿不到当前账号时（未登录 / 配置还没回填）按「别人」处理。
+    ///
+    /// 这是 fail-safe 方向：不知道是谁，就保持原有行为，不要凭猜测去掉策略
+    /// —— 去错了会让**别人**的主页直接拿不到作品。
+    #[test]
+    fn unknown_current_user_keeps_publish_strategy() {
+        assert_eq!(publish_strategy_for("MS4wAnyone", ""), Some("2"));
+        assert_eq!(publish_strategy_for("MS4wAnyone", "  "), Some("2"));
+        // 空 sec_uid 不该因为「两边都是空」被判成自己。
+        assert_eq!(publish_strategy_for("", ""), Some("2"));
+        assert_eq!(publish_strategy_for("", "MS4wMe"), Some("2"));
+    }
+
+    /// 「还有下一页」必须要求游标**真的变了**，否则前端会无限拉同一页。
+    #[test]
+    fn has_more_requires_cursor_to_move() {
+        // 正常：上游说还有，游标变小（作品列表按发布时间往更早翻）。
+        assert!(paged_has_more(1, 1_700_000_000_000, 1_690_000_000_000));
+        // 上游说还有但游标不动 → 必须停。继续请求只会拿回同一批。
+        assert!(!paged_has_more(1, 1_700_000_000_000, 1_700_000_000_000));
+        // 上游说没了 → 停，不管游标怎么动。
+        assert!(!paged_has_more(0, 100, 50));
+        // 游标塌回 0 → 停。拿 0 再请求等于从头再来一遍。
+        assert!(!paged_has_more(1, 100, 0));
+        // 首次请求（prev=0）且上游给了游标 → 继续。
+        assert!(paged_has_more(1, 0, 12345));
+    }
+
+    /// 游标字段两种类型（数字 / 数字字符串）都要认，且多候选键按顺序取。
+    #[test]
+    fn cursor_field_accepts_number_and_string() {
+        let number = serde_json::json!({"max_cursor": 1700000000000i64});
+        assert_eq!(cursor_field(&number, &["max_cursor", "cursor"]), 1_700_000_000_000);
+
+        let string = serde_json::json!({"max_cursor": "1700000000000"});
+        assert_eq!(cursor_field(&string, &["max_cursor", "cursor"]), 1_700_000_000_000);
+
+        // 首选键缺失时落到次选键（收藏走 `cursor`，作品走 `max_cursor`）。
+        let fallback = serde_json::json!({"cursor": 42});
+        assert_eq!(cursor_field(&fallback, &["max_cursor", "cursor"]), 42);
+
+        // 全都没有 / 类型不对 → 0，不 panic。
+        assert_eq!(cursor_field(&serde_json::json!({}), &["max_cursor"]), 0);
+        assert_eq!(
+            cursor_field(&serde_json::json!({"max_cursor": null}), &["max_cursor"]),
+            0
+        );
+        assert_eq!(
+            cursor_field(&serde_json::json!({"max_cursor": "abc"}), &["max_cursor"]),
+            0
+        );
     }
 
     /// `aweme/post` 对**不合法/不存在的 sec_uid** 回 `status_code:5` + `aweme_list:null`

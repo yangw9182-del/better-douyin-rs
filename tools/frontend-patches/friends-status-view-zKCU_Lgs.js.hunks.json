@@ -1,0 +1,66 @@
+[
+ {
+  "at": 80,
+  "drop": 1,
+  "ins": [
+   "friend:s,draft:f,messages:v,historyError:k,historyLoading:b,canLoadOlder:A,currentUserAvatar:B,onDraftChange:M,onSendMessage:O,onRetryMessage:R,onSendImage:p,onLoadOlder:E,onOpenProfile:oe,onOpenSharedVideo:ee,sharedPlayerLoadingId:te,flat:K=!1}"
+  ]
+ },
+ {
+  "at": 251,
+  "drop": 1,
+  "ins": [
+   "className:_(\"mt-1 min-h-4 text-[0.62rem] transition-opacity\",o.status===\"error\"?\"visible max-w-[18rem] text-danger opacity-100\":\"invisible text-text-muted opacity-0 peer-hover/bubble:visible peer-hover/bubble:opacity-100\"),children:o.status===\"error\"?e.jsxs(\"span\",{",
+   "className:\"inline-flex max-w-full flex-wrap items-center gap-1.5\",children:[e.jsx(\"span\",{",
+   "children:o.error||\"发送失败\"}",
+   "),o.direction!==\"in\"&&!o.imagePreviewUrl&&!(o.error||\"\").includes(\"缺少好友数字 uid\")?e.jsx(\"button\",{",
+   "type:\"button\",title:\"重新发送这条消息\",onClick:()=>{",
+   "R(s,o)}",
+   ",className:\"shrink-0 rounded-full border border-danger/40 px-1.5 py-0.5 text-[0.6rem] leading-none text-danger transition hover:bg-danger/10\",children:\"重试\"}",
+   "):null]}",
+   "):$t(o.createdAt)}"
+  ]
+ },
+ {
+  "at": 757,
+  "drop": 1,
+  "ins": [
+   ",[fe,at]),sr=a.useCallback((t,n)=>{",
+   "H(i=>{",
+   "const c={",
+   "...i,[t.secUid]:(i[t.secUid]||[]).filter(m=>m.id!==n.id)}",
+   ";",
+   "return ke(c,z.current),c}",
+   "),ss(t,n.text)}",
+   ",[ss]),rs=a.useCallback(async(t,n)=>{"
+  ]
+ },
+ {
+  "at": 896,
+  "drop": 1,
+  "ins": [
+   "return dt(\"im-message\",async r=>{"
+  ]
+ },
+ {
+  "at": 900,
+  "drop": 0,
+  "ins": [
+   "let _su=\"\";",
+   "try{",
+   "_su=String(((await Ls())||{",
+   "}",
+   ").selfUid||\"\")}",
+   "catch{",
+   "}",
+   "if(_su&&i===_su)return;"
+  ]
+ },
+ {
+  "at": 1166,
+  "drop": 1,
+  "ins": [
+   "friend:L,draft:L&&ee[L.secUid]||\"\",messages:Yt,historyError:(G==null?void 0:G.error)||\"\",historyLoading:!!(G!=null&&G.loading),canLoadOlder:!!(L&&(G!=null&&G.nextCursor)&&G.hasMore!==!1),currentUserAvatar:Ge,onDraftChange:at,onSendMessage:ss,onRetryMessage:sr,onSendImage:rs,onLoadOlder:()=>L&&(G!=null&&G.nextCursor)?nt(L,G.nextCursor):Promise.resolve(),onOpenProfile:_t,onOpenSharedVideo:es,sharedPlayerLoadingId:Re,flat:f}"
+  ]
+ }
+]

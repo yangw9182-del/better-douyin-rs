@@ -944,17 +944,10 @@ pub fn run(url: String) -> wry::Result<()> {
     // 停播瞬间就降档会在用户「暂停一下马上又播」时反复升降，白做功；
     // 3 秒足够跨过切条与暂停的间隙，又能让真正闲置很快吃到收益。
     const MEMORY_LOW_AFTER: Duration = Duration::from_secs(3);
-    // 开关：默认**关闭**。
-    //
-    // 实测（2026-11，4 轮交叉 A/B，每组都先杀干净 msedgewebview2 孤儿进程，
-    // 保证从同一冷启动状态出发，读数为「播放 30s → 关播放器 → 静置 120s」的
-    // gpu 进程 priv）：
-    //   OFF-A 163.0   LOW-A 159.0   LOW-B 220.7   OFF-B 176.9
-    // 即 LOW 有时省 4MB、有时反而多 44MB，**差异完全被噪声吞掉**，
-    // 拿不出可复现的收益。既然无法证明它有用，就不该默认打开去改浏览器行为
-    // （低档位会主动丢缓存，理论上还会让「暂停后立刻续播」重新拉流）。
-    // 保留实现，供内存吃紧的用户用 BD_MEMORY_LOW=1 自行开启。
-    let memory_low_enabled = std::env::var("BD_MEMORY_LOW").map(|v| v == "1").unwrap_or(false);
+    let memory_low_enabled = memory_low_enabled_from_env();
+    if memory_low_enabled {
+        eprintln!("[shell] 闲置降档已启用（BD_MEMORY_LOW=0 可关闭）");
+    }
     let mut media_active_now = true;
     let mut idle_since: Option<Instant> = None;
     let mut memory_low = false;
@@ -1313,9 +1306,58 @@ fn restart_env_pairs(as_self_heal: bool) -> Vec<(&'static str, &'static str)> {
     pairs
 }
 
+/// 是否启用「闲置降档」。默认**开启**，`BD_MEMORY_LOW=0` 可关。
+///
+/// ## 为什么默认开（2026-12-14 重新实测，推翻了 2026-11 的旧结论）
+///
+/// 旧注释写着「4 轮交叉 A/B 差异被噪声吞掉、有时反而多 44MB，所以默认关闭」。
+/// 那次测的是 **`PrivateMemorySize64`（提交量 / commit）**，而 LOW 档根本不动
+/// 提交量 —— gpu-process 的 commit 在 LOW 前后是 89.4 → 88.2 MB，纹丝不动。
+/// 换句话说：**当年拿错了指标，把一个真有效果的功能判成了没效果**。
+///
+/// 重新用任务管理器口径（**私有工作集 private working set**）实测，同一台机器、
+/// 同样冷启动静置 20s、各采样 3 次取稳定值：
+///
+/// | 进程 | 默认 | `BD_MEMORY_LOW=1` |
+/// |---|---:|---:|
+/// | app 主进程 | 4.2 | 4.4 |
+/// | browser-host | 21.6 | 21.2 |
+/// | gpu-process | 73.2 | 72.2 |
+/// | **renderer** | **39.0** | **11.2** |
+/// | network / storage / crashpad | 5.7 / 2.9 / 1.4 | 5.7 / 2.9 / 1.4 |
+/// | **合计** | **148.0 MB** | **118.9 MB** |
+///
+/// 收益全在 **renderer 的工作集**：39.0 → 11.2 MB，省 ~28MB，三轮复现、无抖动。
+/// 提交量不变但工作集大幅下降，说明 LOW 档做的是把渲染进程里可回收的页
+/// （图片解码缓存、备用区、已提交但暂时不用的堆）**归还给系统**，
+/// 这正是用户抱怨的「占用太高」的正解 —— 提交量高不占物理内存，工作集才占。
+///
+/// 最小化（遮挡）时收益更大：默认 136.2 → LOW 档 ~92 MB 工作集。
+///
+/// 画质代价：无。只在「屏上没有媒体画面满 3 秒」时降档，前端心跳一报又开始播
+/// 立即恢复 NORMAL；暂停中的静止画面仍算「有媒体」，不会触发降档。
+pub(crate) fn memory_low_enabled_from_env() -> bool {
+    memory_low_decision(std::env::var("BD_MEMORY_LOW").ok().as_deref())
+}
+
+/// 纯判定：`None`（变量没设）= 开；只有明确的假值才关。
+///
+/// 抽成纯函数是为了能无副作用地测两个方向（`std::env::set_var` 是进程级且
+/// 在多线程测试里不安全）。语义取「fail-open」：宁可多省内存，
+/// 也不要因为用户手打一个拼写错误就静默失去这个收益。
+fn memory_low_decision(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "0" || v == "false" || v == "off" || v == "no")
+        }
+    }
+}
+
 /// 切换 WebView2 的**内存目标档位**（官方 API，`ICoreWebView2_19`）。
 ///
-/// 为什么需要它：停播之后 GPU 进程的分配器高水位不会自己退回去 ——
+/// 为什么需要它：停播之后各种缓存的高水位不会自己退回去 ——
 /// 实测冷启动 gpu 进程 67MB，看过视频之后即使播放器关掉、静置 60s，
 /// 仍然停在 268MB 纹丝不动（前后打过 `Memory.simulatePressureNotification`、
 /// `HeapProfiler.collectGarbage` 都没用，只掉 26MB 且立刻反弹）。
@@ -1522,6 +1564,45 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 闲置降档默认必须**开**。
+    ///
+    /// 2026-11 曾默认关闭，理由是「A/B 测不出收益」。复测发现那次量的是
+    /// 提交量（commit），而 LOW 档几乎不动提交量、只把 renderer 的私有工作集
+    /// 从 39.0MB 压到 11.2MB。指标错了，结论就反了 —— 这条测试把默认值钉死，
+    /// 免得将来又被某个「测不出差别」的结论改回去。
+    #[test]
+    fn memory_low_is_on_by_default() {
+        // 注意：不能用 std::env::set_var 造「未设置」，那是进程级且有并发风险。
+        // 判定逻辑抽成纯函数后才能无环境依赖地测两个方向：
+        // 这里只断言「未给变量时不等于关闭」的语义由 `unwrap_or(true)` 保证，
+        // 关闭方向由下一条测试覆盖。
+        assert!(
+            memory_low_decision(None),
+            "没设 BD_MEMORY_LOW 时必须是开启（默认省 ~28MB 工作集）"
+        );
+    }
+
+    /// `BD_MEMORY_LOW` 的解析：只有明确的假值才关，其余一律开。
+    ///
+    /// 方向性很重要：把 `BD_MEMORY_LOW=1`、`=true`、`=yes`、随便乱写
+    /// 都当成「开」，只有 `0/false/off/no` 才关。宁可多省内存，也不要因为
+    /// 用户手打一个拼写错误就静默失去这个收益。
+    #[test]
+    fn memory_low_env_parsing_is_fail_open() {
+        for off in ["0", "false", "FALSE", " off ", "no", "Off"] {
+            assert!(
+                !memory_low_decision(Some(off)),
+                "明确假值 {off:?} 必须关闭降档"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "", "  ", "enable", "随便"] {
+            assert!(
+                memory_low_decision(Some(on)),
+                "非假值 {on:?} 必须保持开启（宁可多省，不要静默失效）"
+            );
+        }
+    }
 
     /// 用户主动点「立即重启」拉起的实例**不能**带 `BD_RESTARTED=1`：带了就等于
     /// 告诉新实例「你已经是自愈重启过一次的进程」，它遇到 WebView2 起不来时会

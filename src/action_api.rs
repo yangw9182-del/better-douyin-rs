@@ -1149,6 +1149,12 @@ async fn get_author_mixes(State(state): State<SharedState>, Json(payload): Json<
         return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
     };
 
+    // ★ 2026-12-14：与 `api.rs::user_videos` 同一口径 —— 看**自己的**作品
+    // 不能带 `publish_video_strategy_type=2`（带了上游回 status_code=8，
+    // 于是一个有合集的自己的账号在这个 Tab 上永远「没有合集」）。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let strategy = crate::api::publish_strategy_for(&sec_uid, &current_sec_uid);
+
     // ★ 2026-11-29：作者合集数据源换掉 listcollection。
     // 实测 /aweme/v1/web/mix/listcollection/ 语义是「收藏的合集」，抖音对普通作者一律回
     // status_code 3002279「该用户已将收藏列表设为私密，收藏的内容不可见」；
@@ -1165,7 +1171,9 @@ async fn get_author_mixes(State(state): State<SharedState>, Json(payload): Json<
     while pages < 5 && mix_ids.len() < max_mixes {
         pages += 1;
         let mut params = BTreeMap::new();
-        params.insert("publish_video_strategy_type".into(), "2".into());
+        if let Some(strategy) = strategy {
+            params.insert("publish_video_strategy_type".into(), strategy.to_string());
+        }
         params.insert("max_cursor".into(), max_cursor.to_string());
         params.insert("sec_user_id".into(), sec_uid.clone());
         params.insert("locate_query".into(), "false".into());

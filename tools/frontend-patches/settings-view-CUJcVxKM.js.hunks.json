@@ -1,0 +1,52 @@
+[
+ {
+  "at": 399,
+  "drop": 1,
+  "ins": [
+   "...L,enabled:!L.enabled,keywords:(L.keywords||[]).slice()}"
+  ]
+ },
+ {
+  "at": 490,
+  "drop": 0,
+  "ins": [
+   "),e.jsxs(\"div\",{",
+   "className:\"space-y-1.5 pt-1\",children:[e.jsx(\"span\",{",
+   "className:\"block px-1 text-[0.74rem] font-semibold text-text\",children:\"自定义关键词\"}",
+   "),e.jsx(\"textarea\",{",
+   "defaultValue:(L.keywords||[]).join(\"\\n\"),onChange:d=>{",
+   "const V=d.target.value.split(\"\\n\").map(q=>q.trim()).filter(Boolean),kw={",
+   "...L,keywords:V}",
+   ";",
+   "b(kw),as(kw)}",
+   ",rows:3,placeholder:\"每行一个，标题里出现任一词就过滤掉\\n例如：短剧\\n例如：影视解说\",className:\"w-full resize-y rounded-[8px] border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 font-mono text-[0.74rem] leading-relaxed text-text outline-none transition-colors placeholder:text-text-muted/60 focus:border-accent/40\"}",
+   "),e.jsx(\"p\",{",
+   "className:\"px-1 text-[0.66rem] leading-4 text-text-muted\",children:\"按标题子串匹配（不分大小写），与上面的录屏规则叠加生效。\"}",
+   ")]}",
+   "),e.jsxs(\"button\",{",
+   "type:\"button\",\"data-block-goods-toggle\":!0,\"aria-pressed\":L.blockGoods!==!1,onClick:()=>{",
+   "const d={",
+   "...L,blockGoods:L.blockGoods===!1}",
+   ";",
+   "b(d),as(d)}",
+   ",className:h(\"flex w-full items-center justify-between gap-3 rounded-[8px] border px-2.5 py-2 text-left transition-colors cursor-pointer\",L.blockGoods!==!1?\"border-accent/40 bg-accent/[0.08]\":\"border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.05]\"),children:[e.jsxs(\"span\",{",
+   "className:\"min-w-0 flex-1\",children:[e.jsx(\"span\",{",
+   "className:\"block text-[0.78rem] font-semibold text-text\",children:\"过滤带货 / 购物车作品\"}",
+   "),e.jsx(\"span\",{",
+   "className:\"block text-[0.68rem] text-text-muted\",children:\"推荐流里剔掉「商品/购物车」锚点（anchor_info 里的 product_id / promotion_id）与广告（is_ads / raw_ad_data）作品；POI 与游戏推广不算。\"}",
+   ")]}",
+   "),e.jsx(\"span\",{",
+   "className:h(\"relative h-5 w-9 shrink-0 rounded-full border transition-colors\",L.blockGoods!==!1?\"border-accent bg-accent/70\":\"border-white/15 bg-white/[0.08]\"),children:e.jsx(\"span\",{",
+   "className:h(\"absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-all\",L.blockGoods!==!1?\"left-[18px]\":\"left-[3px]\")}",
+   ")}",
+   ")]}"
+  ]
+ },
+ {
+  "at": 975,
+  "drop": 1,
+  "ins": [
+   "const r=(t=s.accounts)==null?void 0:t.find(v=>v.sec_uid===s.current_sec_uid&&v.is_valid!==!1);"
+  ]
+ }
+]

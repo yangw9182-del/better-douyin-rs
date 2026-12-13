@@ -365,7 +365,17 @@ async fn download_user_video(
         return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
     };
 
+    // ★ 2026-12-14：这里原来**完全不带** `publish_video_strategy_type`——等于拿
+    // 「看自己作品」的请求形态去拉别人的（见 `api::publish_strategy_for`），
+    // 上游对这种混搭回的作品集与网页端不一致。现在与作品列表同一口径：
+    // 别人的带 `=2`，自己的不带。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let strategy = crate::api::publish_strategy_for(&sec_uid, &current_sec_uid);
+
     let mut params = BTreeMap::new();
+    if let Some(strategy) = strategy {
+        params.insert("publish_video_strategy_type".into(), strategy.to_string());
+    }
     params.insert("sec_user_id".into(), sec_uid.clone());
     params.insert("count".into(), "35".into());
     params.insert("max_cursor".into(), "0".into());
