@@ -888,7 +888,9 @@ async fn search_user(State(state): State<SharedState>, Json(payload): Json<Value
                     "type": "single",
                     "user": format::user_detail_payload(&user, sec_uid, ""),
                 })),
-                Err(err) => ok(json!({ "success": false, "message": err.to_string() })),
+                // ★ 2026-12-14：同 §3.107 —— 认证类失败要带分类，前端
+                // `need_verify` 分支才会弹验证窗。
+                Err(err) => ok(err.payload()),
             };
         }
         return ok(json!({ "success": false, "message": "未找到匹配的用户" }));
@@ -929,12 +931,23 @@ fn extract_search_users(body: &Value) -> Vec<Value> {
     out
 }
 
-async fn fetch_user_profile(client: &DouyinClient, sec_uid: &str) -> anyhow::Result<Value> {
+/// 取作者资料卡。
+///
+/// ★ 2026-12-14：失败类型从 `anyhow` 换成 [`DetailError`] —— 原来
+/// `needs_auth_action()` 一律 `bail!("Cookie 已失效，请重新登录")`，把
+/// **滑块**和 **Argus 拦截**也说成「Cookie 失效」。`/api/user_detail` 再只回
+/// `{"success": false, "message"}`，前端 `selectUser` 里 `c.need_verify` 那条
+/// 分支（弹验证窗 + 回调重新加载用户详情）永远进不去，用户被要求去重新登录，
+/// 而重新登录对滑块之外的两种情况毫无作用。
+async fn fetch_user_profile(
+    client: &DouyinClient,
+    sec_uid: &str,
+) -> Result<Value, DetailError> {
     let mut params = BTreeMap::new();
     params.insert("sec_user_id".into(), sec_uid.to_string());
     params.insert("personal_center_strategy".into(), "1".into());
     params.insert("source".into(), "channel_pc_web".into());
-    let resp = client
+    let resp = match client
         .get(
             "/aweme/v1/web/user/profile/other/",
             params,
@@ -942,11 +955,20 @@ async fn fetch_user_profile(client: &DouyinClient, sec_uid: &str) -> anyhow::Res
             None,
             0,
         )
-        .await?;
-    if resp.needs_auth_action() {
-        anyhow::bail!("Cookie 已失效，请重新登录");
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => return Err(DetailError::plain(err.to_string())),
+    };
+    if let Some(auth) = DetailAuth::from_resp(&resp) {
+        // 「用户不存在 / sec_uid 不合法」走不到这里（那是 status_code 2 + 非认证响应），
+        // 所以命中分类即可原样交给前端分支。
+        return Err(DetailError::auth(
+            auth,
+            format!("user/profile/other 返回认证类失败：{}", resp.message()),
+        ));
     }
-    parse_profile_body(&resp.body, &resp.message())
+    parse_profile_body(&resp.body, &resp.message()).map_err(DetailError::plain)
 }
 
 /// 判定 `user/profile/other` 的回包到底是不是一份可用的资料卡。
@@ -1036,7 +1058,9 @@ async fn user_detail(State(state): State<SharedState>, Json(payload): Json<Value
             "success": true,
             "user": format::user_detail_payload(&user, &sec_uid, ""),
         })),
-        Err(err) => ok(json!({ "success": false, "message": err.to_string() })),
+        // ★ 2026-12-14：前端 `selectUser` 的 `need_verify` 分支（弹验证窗 +
+        // 回调重新加载用户详情）以前永远进不去，因为这里只回 message。
+        Err(err) => ok(err.payload()),
     }
 }
 
@@ -3604,6 +3628,20 @@ mod detail_auth_tests {
     #[test]
     fn healthy_response_is_not_auth_class() {
         assert!(DetailAuth::from_resp(&resp(false, false, false)).is_none());
+    }
+
+    /// 真实链路常见的组合：sign_mode=3 回 403（need_verify）、sign_mode=1 回
+    /// Argus（blocked）。必须按「验证优先」回 `need_verify` —— 用户点一次滑块
+    /// 有机会过，而 `blocked` 是死路。
+    #[test]
+    fn verify_wins_over_blocked_when_both_seen() {
+        let mut slot: Option<DetailAuth> = None;
+        note_auth(&mut slot, &resp(false, true, false));
+        note_auth(&mut slot, &resp(false, false, true));
+        let payload = DetailError::auth(slot.unwrap(), "d".into()).payload();
+        assert_eq!(payload["need_verify"], serde_json::json!(true));
+        assert!(payload.get("blocked").is_none(), "验证可选 → 不报死路：{payload}");
+        assert!(payload.get("verify_url").is_some());
     }
 
     /// 链路合并：sign_mode=3 说「要验证」、`aweme/post` 说「未登录」时，
