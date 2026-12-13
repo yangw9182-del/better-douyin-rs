@@ -1209,6 +1209,33 @@ fn filter_detail_conclusive(body: &Value) -> Option<String> {
     filter_detail_msg(body)
 }
 
+/// `aweme/detail` 回 `status_code != 0` + `aweme_detail:null` 时的**定论**文案。
+///
+/// ★ 2026-12-13 实测（webSign 纯 HTTP，HTTP 200）：
+///
+/// | aweme_id | 回包 |
+/// | --- | --- |
+/// | 活作品 | `status_code:0` + `aweme_detail`（120 KB） |
+/// | `"abc"` / `"0"` / `"9999999999999999999"` | `{"aweme_detail":null,"status_code":5}`（95 B，无 `status_msg`） |
+/// | 已下架（`7298145681699622182`） | `status_code:0` + `filter_detail.detail_msg`（342 B） |
+///
+/// 第三行由 `filter_detail_conclusive` 处理；前两行的「5」原来只被写成
+/// 「详情接口未返回 aweme_detail（sign_mode=3）」，随后被 sign_mode=1 的 403
+/// 覆盖成「详情接口要求验证」—— 用户被引去点滑块，而滑块对不存在的 ID 永远无效。
+fn invalid_detail_reason(body: &Value, message: &str) -> Option<String> {
+    if !body.get("aweme_detail").map(|d| d.is_null()).unwrap_or(true) {
+        return None;
+    }
+    let code = body.get("status_code").and_then(|v| v.as_i64())?;
+    if code == 0 {
+        return None;
+    }
+    Some(format!(
+        "作品不存在或 ID 不合法（status_code={code}）{}",
+        status_suffix(message)
+    ))
+}
+
 /// 取视频详情：详情接口按 Python 端策略先 skip_sign(0) 再签名(1) 双试，
 /// 都失败时回退到 `aweme/post`（见 [`fetch_aweme_from_post`]）。
 async fn fetch_aweme_detail(
@@ -1228,6 +1255,15 @@ async fn fetch_aweme_detail(
     // 万一某个 sign_mode 被风控塞了过滤说明、另一个模式仍可取到，就不能误判成已删除。
     // 整条链（两种 sign_mode + `aweme/post` 回退）都失败后才拿它当结论。
     let mut filter_msg: Option<String> = None;
+    // ★ 2026-12-13：`status_code != 0` + `aweme_detail:null` 是**参数级定论**
+    // （实测 `aweme_id="abc"` / `"0"` / `"9999999999999999999"` 都是
+    // `{"aweme_detail":null,"status_code":5}`，95 字节，HTTP 200）。
+    // 旧实现只把它写成「详情接口未返回 aweme_detail（sign_mode=3）」，
+    // 随后被 sign_mode=1 的 403 覆盖成「详情接口要求验证」，最终整句变成
+    // 「获取视频详情失败：详情接口要求验证（sign_mode=1）；作品列表回退失败：
+    //  作品列表接口要求验证」—— 用户被引去点滑块，而滑块永远不可能成功。
+    // 保留这条具体原因，最终报告时优先于「要求验证」。
+    let mut param_error: Option<String> = None;
     // sign_mode=3 是 webSign（`aweme/detail` 同样在受保护清单里）。
     for sign_mode in [3u8, 1u8] {
         match client
@@ -1246,6 +1282,10 @@ async fn fetch_aweme_detail(
                 let detail = resp.body.get("aweme_detail").cloned().unwrap_or(Value::Null);
                 if !detail.is_null() && detail.get("video").is_some() {
                     return Ok(detail);
+                }
+                // 服务端接受请求但说 ID 不合法：这是定论，别让后面的 403 盖掉它。
+                if let Some(msg) = invalid_detail_reason(&resp.body, &resp.message()) {
+                    param_error.get_or_insert(msg);
                 }
                 // 再看「作品为什么没了」：它比认证类判断更具体，也绝不该引导用户去验证。
                 //
@@ -1279,6 +1319,10 @@ async fn fetch_aweme_detail(
     // 作品确实没了：直接说清楚，不要拼「要求验证」把用户引去点滑块。
     if let Some(msg) = filter_msg {
         anyhow::bail!("作品已删除或无权查看：{msg}");
+    }
+    // 「ID 不合法」同样比「要求验证」具体，优先报出来。
+    if let Some(msg) = param_error {
+        anyhow::bail!("获取视频详情失败：{msg}");
     }
     anyhow::bail!(
         "获取视频详情失败：{}；作品列表回退失败：{}",
@@ -2922,6 +2966,42 @@ mod filter_detail_tests {
         // 这条 200 响应本身不触发认证分支；旧代码因此只记下「未返回 aweme_detail」，
         // 接着去打 sign_mode=1（那次才 403 → need_verify），把结论带偏成「要求验证」。
         assert!(!resp.needs_auth_action());
+    }
+
+    /// 逐字照抄（2026-12-13，`aweme_id:"abc"` / `"0"` / `"9999999999999999999"` 三者
+    /// 完全一致，95 字节，HTTP 200）。旧实现的最终文案是「详情接口要求验证」。
+    #[test]
+    fn detail_with_status_5_and_null_detail_reports_bad_id() {
+        let body = serde_json::json!({
+            "aweme_detail": null,
+            "log_pb": {"impr_id": "2026121314132772119BE2988C2E2B1128"},
+            "status_code": 5
+        });
+        let msg = invalid_detail_reason(&body, "").expect("非 0 且无详情必须给出定论");
+        assert!(msg.contains("status_code=5"), "{msg}");
+        assert!(msg.contains("不存在"), "要说明是作品/ID 的问题：{msg}");
+        // 带 status_msg 时原样带上。
+        let msg = invalid_detail_reason(&body, "参数错误").unwrap();
+        assert!(msg.contains("参数错误"), "{msg}");
+    }
+
+    /// 不能被误伤：活作品（有 detail）与「已删除但 status 0」（由 filter_detail 负责）
+    /// 都不能被这条判成「ID 不合法」。
+    #[test]
+    fn invalid_detail_reason_ignores_live_and_deleted() {
+        let live = serde_json::json!({
+            "status_code": 0,
+            "aweme_detail": {"video": {"play_addr": {"url_list": []}}}
+        });
+        assert_eq!(invalid_detail_reason(&live, ""), None);
+        let deleted = serde_json::json!({
+            "status_code": 0,
+            "aweme_detail": null,
+            "filter_detail": {"detail_msg": "因作品权限或已被删除，无法观看，去看看其他作品吧"}
+        });
+        assert_eq!(invalid_detail_reason(&deleted, ""), None);
+        // status_code 缺失 / 为 0 都不下结论。
+        assert_eq!(invalid_detail_reason(&serde_json::json!({"aweme_detail": null}), ""), None);
     }
 }
 
