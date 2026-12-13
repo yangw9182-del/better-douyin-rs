@@ -190,6 +190,88 @@ fn fail_with_code(code: StatusCode, message: impl Into<String>) -> Response {
     (code, Json(json!({ "success": false, "message": message.into() }))).into_response()
 }
 
+/// 只认「本应用自己的页面」这个 Origin。
+///
+/// ★ 2026-12-13：服务端原来挂的是 `CorsLayer::permissive()`，也就是
+/// `Access-Control-Allow-Origin: *`（实测 `-H 'Origin: https://evil.example'`
+/// 打 `/api/health` 回 `200` + `access-control-allow-origin: *`，预检 OPTIONS
+/// 也回 `allow-methods/headers: *`）。可这个应用的 WebView 里同时加载着
+/// **抖音自己的页面**（登录窗、验证窗、动作代理窗都是 `https://www.douyin.com`），
+/// 于是抖音页面里的任何脚本都能跨源读本机 API 的响应 —— §3.96/§3.97/§3.98
+/// 三条「任意读文件 / SSRF 外泄 Cookie / 任意路径操作」之所以能成立，
+/// 前提就是这一条。另外 CORS 只挡「读」，挡不住「写」：一个
+/// `Content-Type: text/plain` 的跨站表单 POST 是简单请求、不触发预检，
+/// 请求本身照样打进 `/api/local/watch/clear` 这类无 body 的接口
+/// —— 那正是 2026-12-13 实际清掉用户 1259 条播放记录的事故形态。
+///
+/// 所以不光要收窄 CORS 响应头，还要在入口直接拒掉跨站请求（见
+/// `local_origin_guard`）。判据：
+///   - scheme 必须是 `http`（本服务只回环监听明文）；
+///   - 不能带 userinfo；
+///   - 端口必须等于本进程实际监听端口（`PORT` 可覆盖，由 `router` 传入）；
+///   - host 只允许 `127.0.0.1` / `localhost`；
+///   - 路径必须是 `/`、不带 query/fragment（浏览器发的 Origin 只有
+///     `scheme://host:port`，多出来的部分说明不是浏览器）。
+///
+/// `Origin: null`（`file://`、sandbox iframe）解析失败，一律拒。
+pub(crate) fn origin_allowed(origin: &str, port: u16) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // 用 `port_or_known_default`：若有人把 `PORT` 设成 80，浏览器发的 Origin
+    // 是 `http://127.0.0.1`（默认端口会被省略），`url.port()` 这时是 `None`。
+    if url.port_or_known_default() != Some(port) {
+        return false;
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+}
+
+/// 本进程实际监听的端口（`serve()` 启动时写入；`PORT` 可覆盖默认 39143）。
+///
+/// 用全局量而不是 `from_fn_with_state`：中间件状态类型必须与 router 的
+/// `SharedState` 对得上，而这里只需要一个 `u16`，用 `OnceLock` 最省事也最不容易出错。
+static ORIGIN_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// 由 `main::serve` 在构造路由前调用一次。
+pub fn set_origin_port(port: u16) {
+    let _ = ORIGIN_PORT.set(port);
+}
+
+fn origin_port() -> u16 {
+    *ORIGIN_PORT.get().unwrap_or(&39143)
+}
+
+/// 跨站请求入口拦截：带 `Origin` 且不是本应用自己的页面 → 403，不进入 handler。
+///
+/// 没有 `Origin` 的请求照常放行：浏览器发出的跨源请求一定带 `Origin`，
+/// 而本机脚本（curl / Python / 调试工具）本来就不发它。
+/// 这一层比 CORS 更进一步 —— CORS 由浏览器在**读响应**时把关，
+/// 而简单请求（表单 POST、`<img>`）的**副作用**已经发生了。
+pub(crate) async fn local_origin_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let port = origin_port();
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !origin_allowed(origin, port) {
+            return fail_with_code(
+                StatusCode::FORBIDDEN,
+                format!("拒绝来自 {origin} 的跨站请求：本接口只接受本应用自己的页面"),
+            );
+        }
+    }
+    next.run(req).await
+}
+
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -260,6 +342,7 @@ pub fn router(state: SharedState) -> Router {
         // 这里显式接住 `/api/` 前缀未命中的请求，让它们回结构化 404。通配路由
         // 优先级低于全部精确路由，所以不会影响任何已注册接口。
         .route("/api/{*rest}", axum::routing::any(api_not_found))
+        .layer(axum::middleware::from_fn(local_origin_guard))
         .with_state(state)
 }
 
@@ -3718,5 +3801,41 @@ mod share_link_tests {
         ] {
             assert!(!media_proxy_wants_cookie(host), "{host} 不该带 Cookie");
         }
+    }
+
+    /// 跨站来源必须被拦，本应用自己的页面必须放行。
+    ///
+    /// 实测背景（2026-12-13）：改之前 `/api/health` 对
+    /// `Origin: https://evil.example` 回 `200` + `access-control-allow-origin: *`，
+    /// `OPTIONS /api/config` 回 `allow-methods: *` / `allow-headers: *`。
+    /// WebView 里加载着 `https://www.douyin.com`，所以「抖音页面 → 本机 API」
+    /// 是同一台机器上的跨源读，permissive 就等于对抖音敞开。
+    #[test]
+    fn origin_guard_only_allows_own_page() {
+        // 放行：本应用自己（WebView 与 --headless 浏览器都是这个 Origin）。
+        assert!(origin_allowed("http://127.0.0.1:39143", 39143));
+        assert!(origin_allowed("http://localhost:39143", 39143));
+        // PORT 环境变量改端口时按实际端口判。
+        assert!(origin_allowed("http://127.0.0.1:41234", 41234));
+        // 极端：PORT=80 时浏览器发的 Origin 省略默认端口。
+        assert!(origin_allowed("http://127.0.0.1", 80));
+        assert!(!origin_allowed("http://127.0.0.1", 39143));
+
+        // 拒：WebView 里真实存在的抖音页面。
+        assert!(!origin_allowed("https://www.douyin.com", 39143));
+        assert!(!origin_allowed("https://www.douyin.com/", 39143));
+        assert!(!origin_allowed("null", 39143));
+
+        // 拒：任意站外来源。
+        assert!(!origin_allowed("https://evil.example", 39143));
+        assert!(!origin_allowed("https://127.0.0.1:39143", 39143)); // https 不对
+        assert!(!origin_allowed("http://10.0.0.1:39143", 39143));
+        assert!(!origin_allowed("http://127.0.0.1:8787", 39143)); // 别的本地服务（smart_gateway.py）
+        assert!(!origin_allowed("http://127.0.0.1:39143/?x=1", 39143)); // 带 query 不是浏览器发法
+        assert!(!origin_allowed("http://127.0.0.1:39143/page", 39143));
+        assert!(!origin_allowed("http://user:pw@127.0.0.1:39143", 39143));
+        // 子域名/后缀伪装不能混进来。
+        assert!(!origin_allowed("http://127.0.0.1.evil.tld:39143", 39143));
+        assert!(!origin_allowed("http://localhost.evil.tld:39143", 39143));
     }
 }

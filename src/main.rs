@@ -207,9 +207,41 @@ async fn serve(web_dir: std::path::PathBuf, port: u16) -> anyhow::Result<()> {
     crate::report_api::start_pending_flush(tokio::runtime::Handle::current());
     let static_files = ServeDir::new(&web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
 
+    // 跨站来源判据要知道本进程真正监听的端口（`PORT` 可覆盖默认 39143）。
+    api::set_origin_port(port);
+
     let app = api::router(state)
         .fallback_service(static_files)
-        .layer(tower_http::cors::CorsLayer::permissive())
+        // ★ 2026-12-13：原来这里是 `CorsLayer::permissive()`（`Allow-Origin: *`）。
+        // 本服务的 WebView 里同时跑着**抖音自己的页面**（登录窗 / 验证窗 /
+        // 动作代理窗都是 `https://www.douyin.com`），`*` 让那些页面里的任何脚本
+        // 都能跨源读走本机 API 的响应（配置、下载目录、观看历史、好友列表……），
+        // 而且 CORS 本来也拦不住跨站**写**请求（`text/plain` 表单 POST 是简单
+        // 请求，不触发预检）。改成只回显本应用自己的 Origin；拒绝的请求不带
+        // CORS 头，浏览器自己就会挡掉响应。入口侧的硬拦截在
+        // `api::local_origin_guard`（连副作用一起挡）。
+        //
+        // 静态资源同源加载不受影响；`--headless` 下浏览器访问
+        // `http://127.0.0.1:39143` 也就是这个 origin。
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::AllowOrigin::predicate(
+                    // 参数类型交给 trait 约束推导，避免手写 `http` crate 的类型
+                    // 在 axum / tower-http 之间对不上。
+                    move |origin, _parts| {
+                        origin
+                            .to_str()
+                            .map(|o| api::origin_allowed(o, port))
+                            .unwrap_or(false)
+                    },
+                ))
+                .allow_methods(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any)
+                // `Expose-Headers: *` 本身不构成访问权限 —— 没有
+                // `Access-Control-Allow-Origin` 时浏览器一律拦掉整个响应，
+                // 所以这里保持宽松，前端要读 `x-bd-upstream-status`。
+                .expose_headers(tower_http::cors::Any),
+        )
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
