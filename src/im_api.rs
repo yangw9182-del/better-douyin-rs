@@ -192,17 +192,84 @@ async fn get_chat_state(State(state): State<SharedState>) -> Response {
         let config = state.config.read().await;
         chat_state_path(&config)
     };
-    let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
-    if text.trim().is_empty() {
+    // ★ 2026-12-14 巡检：原来是
+    //   `read_to_string(&path).await.unwrap_or_default()`
+    //   + `from_str(&text).unwrap_or_else(|_| json!({}))`
+    // 把「读不出来」和「文件内容坏了」都压成 `{success:true, summaries:{}, unreadCounts:{}}`。
+    // 前端唯一的消费点是未读徽章：
+    //   `Zu().then(m => 把 unreadCounts 求和写进徽章)`
+    // 于是磁盘满 / 文件被独占 / 内容写残，都会画成「你没有未读私信」。
+    // 而且这个文件是**用户会话摘要**（最后一条消息、未读数），坏了还回 success
+    // 会让人以为「摘要自己没了」，紧接着下一次 POST 又拿空对象覆盖掉一份
+    // 本来还能救的残文件。
+    let parsed = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => match parse_chat_state_text(&text) {
+            Ok(value) => value,
+            Err(message) => {
+                backup_corrupt_chat_state(&path).await;
+                return fail(message);
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(err) => {
+            return fail(format!(
+                "读取私信会话状态失败（{}）：{err}",
+                path.display()
+            ));
+        }
+    };
+    if parsed.is_null() {
+        // 文件还不存在：真的没有历史会话摘要，这是正常空态。
         return ok(json!({ "success": true, "summaries": {}, "unreadCounts": {} }));
     }
-    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
     let sanitized = sanitize_chat_state(&parsed);
     ok(json!({
         "success": true,
         "summaries": sanitized.get("summaries").cloned().unwrap_or(json!({})),
         "unreadCounts": sanitized.get("unreadCounts").cloned().unwrap_or(json!({})),
     }))
+}
+
+/// 解析 `friend_chat_state_*.json` 的内容。
+///
+/// 空文件（写了一半就被杀掉、磁盘满）按「真没有摘要」处理 —— 它本来就没内容可
+/// 用，也不值得弹一个红色报错；但**非空且不是 JSON 对象**的文件必须报错，
+/// 让用户知道摘要文件坏了，而不是安静地回一个空对象、随后被 POST 覆盖掉。
+fn parse_chat_state_text(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(json!({ "summaries": {}, "unreadCounts": {} }));
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) if value.is_object() => Ok(value),
+        Ok(_) => Err(format!(
+            "私信会话状态文件已损坏（{}）：内容不是 JSON 对象，已备份原文件，请重新打开好友列表以重建摘要",
+            text.len()
+        )),
+        Err(err) => Err(format!(
+            "私信会话状态文件已损坏（{} 字节）：{err}；已备份原文件，请重新打开好友列表以重建摘要",
+            text.len()
+        )),
+    }
+}
+
+/// 坏文件先留个副本再让调用方报错 —— 否则用户下一次保存就把它覆盖没了。
+async fn backup_corrupt_chat_state(path: &std::path::Path) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_else(|| "json".into());
+    let backup = path.with_extension(format!("{ext}.corrupt.{stamp}"));
+    if let Err(err) = tokio::fs::copy(path, &backup).await {
+        tracing::error!(
+            "私信会话状态备份失败（{} → {}）：{err}",
+            path.display(),
+            backup.display()
+        );
+    }
 }
 
 async fn save_chat_state(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
@@ -977,5 +1044,51 @@ mod tests {
 
         let unknown = im_failure_payload("没有获取到 IM 好友关系", "IM 接口请求失败（HTTP 502）");
         assert!(!unknown["message"].as_str().unwrap().contains("Cookie 可用"));
+    }
+
+    /// 会话状态文件：空文件算真空态，写残的文件必须报错。
+    ///
+    /// 回归锁（2026-12-14）：原来 `read_to_string(..).unwrap_or_default()` +
+    /// `from_str(..).unwrap_or_else(|_| json!({}))` 把两者都压成
+    /// `success:true, unreadCounts:{}`，前端拿它求和写未读徽章 ——
+    /// 坏文件被画成「你没有未读私信」。
+    #[test]
+    fn chat_state_parse_distinguishes_empty_from_corrupt() {
+        // 空文件 / 只有空白：真空态，不报错（写一半被杀也是这个形状）。
+        for text in ["", "   \n\t "] {
+            let value = parse_chat_state_text(text).expect("空文件不该报错");
+            assert!(value.is_object());
+        }
+        // 正常内容照原样返回。
+        let good = r#"{"summaries":{"u1":{"latestMessage":"hi","latestMessageAt":1,"unreadCount":2}},"unreadCounts":{"u1":2}}"#;
+        let value = parse_chat_state_text(good).expect("正常内容必须能解析");
+        assert!(value["summaries"]["u1"].is_object());
+
+        // 写残 / 不是对象：必须报错，且文案说清「已备份」。
+        for text in [
+            r#"{"summaries":{"u1":{"latestMess"#,
+            "null",
+            "[]",
+            "123",
+            r#""just a string""#,
+        ] {
+            let err = parse_chat_state_text(text).unwrap_err();
+            assert!(err.contains("已损坏"), "实际文案: {err}");
+            assert!(err.contains("已备份"), "文案要告诉用户原文件保住了: {err}");
+            assert!(!err.contains("未登录"), "本地文件坏了不该说登录态: {err}");
+        }
+    }
+
+    /// 坏文件解析出来后，`sanitize_chat_state` 不会把它变成「看起来正常的空状态」
+    /// —— 这条锁住「先备份再报错」的顺序：调用方拿到 Err 就不能再回 success。
+    #[test]
+    fn corrupt_chat_state_cannot_be_rendered_as_empty_success() {
+        let err = parse_chat_state_text(r#"{"summaries": "oops"#).unwrap_err();
+        assert!(err.starts_with("私信会话状态文件已损坏"));
+        // 对照：合法的空对象仍是正常空态（文件存在但还没摘要）。
+        let empty = parse_chat_state_text("{}").expect("{} 是合法内容");
+        let sanitized = sanitize_chat_state(&empty);
+        assert_eq!(sanitized["summaries"], json!({}));
+        assert_eq!(sanitized["unreadCounts"], json!({}));
     }
 }
