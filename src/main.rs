@@ -28,6 +28,7 @@ mod live_api;
 mod notices;
 mod page_proxy;
 mod perf;
+mod read_api;
 mod report_api;
 mod login;
 mod login_api;
