@@ -812,7 +812,19 @@ async fn download_history(
         .iter()
         .map(|item| item.get("size").and_then(|v| v.as_i64()).unwrap_or(0))
         .sum();
+    // `latest` 恒指「最近修改的那一个」，与排序选项无关 —— 前端拿它做封面。
     let latest = filtered.first().cloned();
+
+    // ★ 2026-12-13：`sort_by` 以前**根本没被读**，四个选项回同一份序。
+    //
+    // 前端 `downloads-view` 的下拉框发的是 `date_desc / date_asc / size_desc /
+    // size_asc`（`nm()` 里 `e.sortBy&&r.set("sort_by",e.sortBy)`），而这里是
+    // 「扫完目录 → 按 modified 倒序 → 截 offset..offset+limit」。于是选项只在当前页
+    // 内看起来生效：选「最大优先」拿到的是**最新 20 个文件里最大的**，不是全库最大的。
+    // 实测四个值同一份回包（见 §3.95 取证表）。
+    let sort_by = query.get("sort_by").cloned().unwrap_or_default();
+    let mut filtered = filtered;
+    sort_history_items(&mut filtered, &sort_by);
 
     let offset = query
         .get("offset")
@@ -836,6 +848,32 @@ async fn download_history(
         "latest": latest,
         "app_version": APP_VERSION,
     }))
+}
+
+/// 按前端下拉框的取值给下载历史排序（**在分页之前**，否则只是页内排序）。
+///
+/// 取值与 `web/assets/downloads-view-*.js` 的 `<SelectItem value=…>` 一一对应：
+/// `date_desc`（默认）/ `date_asc` / `size_desc` / `size_asc`。
+/// 未知取值一律按 `date_desc` 处理——不能因为它拼错就回一份没排过序的列表。
+fn sort_history_items(items: &mut [Value], sort_by: &str) {
+    let date_of = |v: &Value| {
+        v.get("modified_at")
+            .or_else(|| v.get("timestamp"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+    };
+    let size_of = |v: &Value| {
+        v.get("size")
+            .or_else(|| v.get("file_size"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+    };
+    match sort_by {
+        "date_asc" => items.sort_by_key(date_of),
+        "size_desc" => items.sort_by(|a, b| size_of(b).cmp(&size_of(a)).then_with(|| date_of(b).cmp(&date_of(a)))),
+        "size_asc" => items.sort_by(|a, b| size_of(a).cmp(&size_of(b)).then_with(|| date_of(b).cmp(&date_of(a)))),
+        _ => items.sort_by(|a, b| date_of(b).cmp(&date_of(a))),
+    }
 }
 
 /// 递归扫描下载目录里的媒体文件（最多 4 层，跳过隐藏目录）。
@@ -1100,5 +1138,65 @@ mod tests {
         });
         let list = collection_list_from_body(&body, "").expect("data wins over status_code");
         assert_eq!(list.len(), 1);
+    }
+
+    // ── 下载历史排序（§3.95）────────────────────────────────────────────
+
+    fn hist(name: &str, modified_at: i64, size: i64) -> Value {
+        json!({ "name": name, "modified_at": modified_at, "size": size })
+    }
+
+    fn names(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .map(|v| v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// 四个取值各回一种序。修之前它们回的是同一份（`sort_by` 完全没被读）。
+    #[test]
+    fn sort_history_items_honours_every_frontend_option() {
+        let base = vec![
+            hist("newest_big", 300, 900),
+            hist("middle_small", 200, 10),
+            hist("oldest_mid", 100, 50),
+        ];
+
+        let mut v = base.clone();
+        sort_history_items(&mut v, "date_desc");
+        assert_eq!(names(&v), ["newest_big", "middle_small", "oldest_mid"]);
+
+        let mut v = base.clone();
+        sort_history_items(&mut v, "date_asc");
+        assert_eq!(names(&v), ["oldest_mid", "middle_small", "newest_big"]);
+
+        let mut v = base.clone();
+        sort_history_items(&mut v, "size_desc");
+        assert_eq!(names(&v), ["newest_big", "oldest_mid", "middle_small"]);
+
+        let mut v = base.clone();
+        sort_history_items(&mut v, "size_asc");
+        assert_eq!(names(&v), ["middle_small", "oldest_mid", "newest_big"]);
+    }
+
+    /// 空 / 拼错的取值退化成「最新优先」，而不是原样返回未排序列表。
+    #[test]
+    fn sort_history_items_defaults_to_date_desc() {
+        let mut v = vec![hist("a", 100, 1), hist("b", 300, 2)];
+        sort_history_items(&mut v, "");
+        assert_eq!(names(&v), ["b", "a"]);
+
+        let mut v = vec![hist("a", 100, 1), hist("b", 300, 2)];
+        sort_history_items(&mut v, "sizeDesc");
+        assert_eq!(names(&v), ["b", "a"], "拼错的取值也要排过序");
+    }
+
+    /// 缺字段不能让排序 panic / 把条目丢掉。
+    #[test]
+    fn sort_history_items_tolerates_missing_fields() {
+        let mut v = vec![json!({ "name": "no_meta" }), hist("ok", 5, 5)];
+        sort_history_items(&mut v, "size_desc");
+        assert_eq!(v.len(), 2);
+        assert_eq!(names(&v)[0], "ok");
     }
 }
