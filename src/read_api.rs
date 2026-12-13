@@ -101,10 +101,29 @@ fn ensure_ok(body: &Value) -> Result<(), String> {
                 .get("status_msg")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            // `status_code` 落在 HTTP 码区间（= 上游回了个 200 + 0 字节，`http::finish`
+            // 把状态码塞进这个字段）时，参考项目的说法是「empty reply (signature or
+            // login refused)」—— 空回包几乎总是签名/登录被判，不是接口真的挂了。
+            if (200..600).contains(&code) {
+                return Err(format!(
+                    "上游回空包（HTTP {code}，签名或登录可能被拒，可先试 /api/verify_cookie）"
+                ));
+            }
             return Err(format!("上游返回 status_code={code} {msg}").trim().to_string());
         }
     }
     Ok(())
+}
+
+/// 依次取第一个非空字符串字段（接口入参的大小写两套写法都要认）。
+fn str_any(payload: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let value = str_of(payload, key);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
 }
 
 /// 一次读请求：签名 + 统一错误分类。`Err(Response)` 直接可以 `return`。
@@ -309,6 +328,123 @@ pub fn picks_videos(body: &Value) -> Vec<Value> {
     videos_of(items.into_iter())
 }
 
+/// 社交流（关注 / 朋友）的一页：`data[].aweme` 与 `data[].cell_room.rawdata`。
+///
+/// ★ 两种条目都可能是**直播间卡片**：`cell_room.rawdata` 是房间 JSON 的字符串，
+/// 参考项目 `socialFeed` 把它当 `aweme{Room: ...}` 塞进列表。这里同样解成
+/// `LiveRoomInfo`（`on_air`），解不出来就跳过 —— 不能因为一张卡片坏了整页都空。
+pub fn social_feed_videos(body: &Value) -> Vec<Value> {
+    let Some(entries) = body.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut rooms = Vec::new();
+    for entry in entries {
+        if let Some(aweme) = entry.get("aweme") {
+            items.push(aweme.clone());
+            continue;
+        }
+        let Some(raw) = entry
+            .get("cell_room")
+            .and_then(|v| v.get("rawdata"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if let Some(info) = live::decode_room(&parsed, true) {
+            rooms.push(info.to_json());
+        }
+    }
+    let mut out = videos_of(items.into_iter());
+    out.extend(rooms);
+    out
+}
+
+/// 「稍后再看」的一页：顶层 `items[]`（注意与 `aweme_list` 不同名）。
+pub fn watch_later_videos(body: &Value) -> Vec<Value> {
+    let items = body
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    videos_of(items.into_iter())
+}
+
+/// 评论框的「大家都在搜」：`data[].words[].word` 里第一个非空词。
+pub fn comment_search_prompt(body: &Value) -> Option<String> {
+    let entries = body.get("data").and_then(|v| v.as_array())?;
+    for entry in entries {
+        let Some(words) = entry.get("words").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for word in words {
+            let text = word.get("word").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 未读消息数：`notice_count[].count` 求和。
+pub fn unread_count(body: &Value) -> i64 {
+    body.get("notice_count")
+        .and_then(|v| v.as_array())
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|g| g.get("count").and_then(|v| v.as_i64()).unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// 「关注的主播」：`data[].{web_rid, data}`，`data` 是房间 JSON（可能被再转义一次）。
+pub fn follow_live_rooms(body: &Value) -> Vec<Value> {
+    let Some(entries) = body.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let raw = match entry.get("data") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                serde_json::from_str::<Value>(s).unwrap_or(Value::Null)
+            }
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => continue,
+        };
+        // 参考项目这里用 `decodeRoom(raw, true)`（列表里的房间 status 是 0）。
+        let Some(info) = live::decode_room(&raw, true) else {
+            continue;
+        };
+        // `entry.web_rid` 优先（房间里那份可能为空）。
+        let web_rid = entry
+            .get("web_rid")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| info.web_rid.clone());
+        // 参考项目：没有 web_rid、没有主播名、或已见过的都跳过。
+        if web_rid.is_empty() || info.author.is_empty() || !seen.insert(web_rid.clone()) {
+            continue;
+        }
+        let mut card = info.to_json();
+        if let Some(obj) = card.as_object_mut() {
+            obj.insert("web_rid".into(), json!(web_rid));
+            // `AuthorFollow = max(AuthorFollow, 1)`：这份列表里的人必然是关注了的。
+            obj.insert("author_follow".into(), json!(1));
+        }
+        out.push(card);
+    }
+    out
+}
+
 /// 列表接口里的一个账号（`profile.user()` 的等价物）。
 pub fn user_json(profile: &Value) -> Value {
     // 基础字段直接复用 `/api/search_user` 的契约（它已经兼容 statistics / 顶层计数
@@ -451,7 +587,7 @@ async fn suggest_get(
 }
 
 async fn suggest_post(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
-    do_suggest(state, str_of(&payload, "keyword")).await
+    do_suggest(state, str_any(&payload, &["keyword", "Keyword"])).await
 }
 
 async fn do_suggest(state: SharedState, keyword: String) -> Response {
@@ -514,12 +650,12 @@ async fn emoji_catalog(State(state): State<SharedState>) -> Response {
 
 /// 相关推荐。`filter_gids` 传上一轮返回的那些 id，`refresh_index` 从 1 起递增。
 async fn related(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
-    let aweme_id = str_of(&payload, "aweme_id");
+    let aweme_id = str_any(&payload, &["aweme_id", "awemeId"]);
     if aweme_id.is_empty() {
         return fail("缺少 aweme_id");
     }
     let refresh_index = int_of(&payload, "refresh_index", 1).clamp(1, 10);
-    let filter_gids = str_of(&payload, "filter_gids");
+    let filter_gids = str_any(&payload, &["filter_gids", "filterGids"]);
     let Some(client) = state.client().await else {
         return fail("请先设置Cookie");
     };
@@ -581,7 +717,7 @@ async fn users_page(
     list_key: &str,
     uri: &str,
 ) -> Response {
-    let mut sec_uid = str_of(payload, "sec_uid");
+    let mut sec_uid = str_any(payload, &["sec_uid", "secUid"]);
     if sec_uid.is_empty() {
         // 不传就是「我自己」：列表接口要 sec_user_id，从当前登录账号配置取。
         sec_uid = state.config.read().await.current_sec_uid.clone();
@@ -667,13 +803,13 @@ async fn followers(State(state): State<SharedState>, Json(payload): Json<Value>)
 
 /// 综合搜索（搜索页默认 tab）。`offset` 递增，第二页起带 `search_id`。
 async fn search_general(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
-    let keyword = str_of(&payload, "keyword");
+    let keyword = str_any(&payload, &["keyword", "Keyword"]);
     if keyword.is_empty() {
         return fail("请输入搜索关键词");
     }
     let offset = int_of(&payload, "offset", 0).max(0);
     let first = if offset == 0 { 1 } else { 0 };
-    let search_id = str_of(&payload, "search_id");
+    let search_id = str_any(&payload, &["search_id", "searchId"]);
     let Some(client) = state.client().await else {
         return fail("请先设置Cookie");
     };
@@ -751,12 +887,12 @@ async fn search_general(State(state): State<SharedState>, Json(payload): Json<Va
 
 /// 直播搜索（搜索页「直播」tab）。
 async fn search_live(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
-    let keyword = str_of(&payload, "keyword");
+    let keyword = str_any(&payload, &["keyword", "Keyword"]);
     if keyword.is_empty() {
         return fail("请输入搜索关键词");
     }
     let offset = int_of(&payload, "offset", 0).max(0);
-    let search_id = str_of(&payload, "search_id");
+    let search_id = str_any(&payload, &["search_id", "searchId"]);
     let Some(client) = state.client().await else {
         return fail("请先设置Cookie");
     };
@@ -875,6 +1011,219 @@ async fn picks_tabs_route() -> Response {
     ok(json!({ "success": true, "data": picks_tabs() }))
 }
 
+/// 关注流 / 朋友流共用的翻页逻辑。
+///
+/// 参考 `socialFeed`：游标由上游给，**连续空页最多容忍 3 次** —— 关注流会间歇性
+/// 回一页空包却仍然 `has_more: 1`，翻一次就停会让「关注」看着像刷完了。
+async fn social_feed(
+    state: SharedState,
+    payload: &Value,
+    method: reqwest::Method,
+    uri: &str,
+    extra: &str,
+) -> Response {
+    let cursor = int_of(payload, "cursor", 0).max(0);
+    let empty_pages = int_of(payload, "empty_pages", 0).max(0);
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("cursor".into(), cursor.to_string());
+    // `extra` 是参考项目里逐字写死的 query 片段，逐项拆成表项（值编码由
+    // `sign::build_query` 统一处理，空值也要保留 —— 上游按参数存在与否分派）。
+    for pair in extra.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        params.insert(key.to_string(), value.to_string());
+    }
+    let body = match get_json(&client, method, uri, params, WEB_REFERER).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    let videos = social_feed_videos(&body);
+    let next_cursor = body.get("cursor").and_then(|v| v.as_i64()).unwrap_or(cursor);
+    let empty_pages = if videos.is_empty() { empty_pages + 1 } else { 0 };
+    let has_more_upstream = body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    let has_more = has_more_upstream && next_cursor != cursor && empty_pages < 3;
+    ok(json!({
+        "success": true,
+        "videos": videos,
+        "count": videos.len(),
+        "has_more": has_more,
+        "cursor": next_cursor,
+        "empty_pages": empty_pages,
+    }))
+}
+
+/// 关注流。
+async fn follow_feed(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    social_feed(
+        state,
+        &payload,
+        reqwest::Method::GET,
+        "/aweme/v1/web/follow/feed/",
+        "level=1&count=20&pull_type=0&aweme_ids=&room_ids=&webcast_sdk_version=170400&webcast_version_code=170400",
+    )
+    .await
+}
+
+/// 朋友流（`熟悉的人`：互关/通讯录）。
+async fn friend_feed(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    social_feed(
+        state,
+        &payload,
+        reqwest::Method::POST,
+        "/aweme/v1/web/familiar/feed/",
+        "level=1&pull_type=0&address_book_access=2&gps_access=2",
+    )
+    .await
+}
+
+/// 稍后再看（`offset` 由条目数累加，不是上游游标）。
+async fn watch_later(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let offset = int_of(&payload, "offset", 0).max(0);
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("offset".into(), offset.to_string());
+    params.insert("list_type".into(), "0".into());
+    params.insert("operate_type".into(), "0".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/watchlater/list/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    let videos = watch_later_videos(&body);
+    let has_more_upstream = match body.get("has_more") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => s != "0" && !s.eq_ignore_ascii_case("false"),
+        _ => false,
+    };
+    ok(json!({
+        "success": true,
+        "videos": videos,
+        "count": videos.len(),
+        "has_more": has_more_upstream && !videos.is_empty(),
+        "offset": offset + videos.len() as i64,
+    }))
+}
+
+/// 评论框的「大家都在搜」提示词（`business_id=30068` 是评论区的业务号）。
+async fn comment_prompt(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aweme_id = str_any(&payload, &["aweme_id", "awemeId"]);
+    if aweme_id.is_empty() {
+        return fail("缺少 aweme_id");
+    }
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("business_id".into(), "30068".into());
+    params.insert("from_group_id".into(), aweme_id);
+    params.insert("count".into(), "5".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/api/suggest_words/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    // 没有词不是错误：评论区本来就可能没有这个提示（参考项目回零值）。
+    match comment_search_prompt(&body) {
+        Some(word) => ok(json!({ "success": true, "hint": "大家都在搜", "word": word })),
+        None => ok(json!({ "success": true, "hint": "", "word": "" })),
+    }
+}
+
+/// 未读消息总数（顶部红点）。
+async fn unread(State(state): State<SharedState>) -> Response {
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("is_new_notice".into(), "1".into());
+    params.insert("need_social_count".into(), "1".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/notice/count/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    ok(json!({ "success": true, "count": unread_count(&body) }))
+}
+
+/// 关注的主播（正在直播）。
+///
+/// 刻意**不取 body**：这个接口没有任何入参，用 `Json<Value>` 提取器的话，
+/// 前端不带 `content-type: application/json` 的空 POST 会被 axum 直接拒成 415，
+/// 而我们只需要忽略 body。
+async fn follow_live(State(state): State<SharedState>) -> Response {
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    // 参考项目：query 是 webcast_sdk 版本，动作参数在 form body —— 但 `request` 的
+    // 签名模式会把参数全并进 query，所以这里合成一张表。
+    let mut params = BTreeMap::new();
+    params.insert("webcast_sdk_version".into(), "170400".into());
+    params.insert("webcast_version_code".into(), "170400".into());
+    params.insert("follow_session_id".into(), "0".into());
+    params.insert("need_pinned_info".into(), "0".into());
+    params.insert("enter_source".into(), "homepage_pc_followtop".into());
+    params.insert("source_key".into(), "web_homepage_follow_top".into());
+    params.insert("need_map".into(), "1".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::POST,
+        "/webcast/feed/follow_top/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    let rooms = follow_live_rooms(&body);
+    ok(json!({ "success": true, "data": rooms, "count": rooms.len() }))
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/hot_search", get(hot_search))
@@ -887,6 +1236,12 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/search_live", post(search_live))
         .route("/api/picks", post(picks))
         .route("/api/picks_tabs", get(picks_tabs_route))
+        .route("/api/follow_feed", post(follow_feed))
+        .route("/api/friend_feed", post(friend_feed))
+        .route("/api/watch_later", post(watch_later))
+        .route("/api/comment_prompt", post(comment_prompt))
+        .route("/api/unread", get(unread))
+        .route("/api/follow_live", post(follow_live))
 }
 
 #[cfg(test)]
@@ -1082,5 +1437,84 @@ mod tests {
         assert!(ensure_ok(&json!({ "emoji_list": [] })).is_ok());
         assert!(ensure_ok(&json!({ "status_code": 2483 })).is_err());
         assert!(ensure_ok(&json!({ "raw": "<html>" })).is_err());
+    }
+
+    #[test]
+    fn social_feed_takes_aweme_and_cell_room() {
+        let body = json!({
+            "data": [
+                { "aweme": aweme("v1") },
+                // 直播间卡片：rawdata 是在播（status 0，on_air 才认这个值）
+                { "cell_room": { "rawdata": json!({
+                    "id_str": "5001", "status": 0, "title": "直播",
+                    "owner": { "nickname": "主播", "web_rid": "777", "sec_uid": "s" },
+                    "stream_url": { "hls_pull_url": "https://pull/h.m3u8" }
+                }).to_string() } },
+                // 坏 rawdata 跳过，不能让整页变空
+                { "cell_room": { "rawdata": "{broken" } },
+                // 下播的房间丢掉
+                { "cell_room": { "rawdata": json!({
+                    "id_str": "5002", "status": 4, "owner": { "web_rid": "888" }
+                }).to_string() } }
+            ]
+        });
+        let list = social_feed_videos(&body);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["aweme_id"], "v1");
+        assert_eq!(list[1]["web_rid"], "777");
+    }
+
+    #[test]
+    fn watch_later_reads_items_not_aweme_list() {
+        let body = json!({ "items": [aweme("w1"), aweme("w2")] });
+        assert_eq!(watch_later_videos(&body).len(), 2);
+        // 把 aweme_list 当 items 会让「稍后再看」恒为空 —— 用测试钉住键名。
+        assert!(watch_later_videos(&json!({ "aweme_list": [aweme("x")] })).is_empty());
+    }
+
+    #[test]
+    fn comment_prompt_returns_first_word() {
+        let body = json!({ "data": [{ "words": [{ "word": "  " }, { "word": "  这个怎么剪 " }] }] });
+        assert_eq!(comment_search_prompt(&body).as_deref(), Some("这个怎么剪"));
+        assert!(comment_search_prompt(&json!({ "data": [] })).is_none());
+        assert!(comment_search_prompt(&json!({})).is_none());
+    }
+
+    #[test]
+    fn unread_count_sums_groups() {
+        let body = json!({ "notice_count": [{ "count": 2 }, { "count": 5 }, {}] });
+        assert_eq!(unread_count(&body), 7);
+        assert_eq!(unread_count(&json!({})), 0);
+    }
+
+    #[test]
+    fn follow_live_prefers_entry_web_rid_and_drops_unnamed() {
+        let body = json!({
+            "data": [
+                { "web_rid": "111", "data": json!({
+                    "id_str": "9001", "status": 0, "owner": { "nickname": "主播甲", "web_rid": "" },
+                    "stream_url": { "hls_pull_url": "https://pull/a.m3u8" }
+                }).to_string() },
+                // 房间里的 web_rid 兜底
+                { "web_rid": "", "data": { "id_str": "9002", "status": 0,
+                    "owner": { "nickname": "主播乙", "web_rid": "222" },
+                    "stream_url": { "hls_pull_url": "https://pull/b.m3u8" } } },
+                // 没主播名：参考项目跳过
+                { "web_rid": "333", "data": json!({
+                    "id_str": "9003", "status": 0, "owner": { "nickname": "" },
+                    "stream_url": { "hls_pull_url": "https://pull/c.m3u8" }
+                }).to_string() },
+                // 重复 web_rid 去重
+                { "web_rid": "111", "data": json!({
+                    "id_str": "9001", "status": 0, "owner": { "nickname": "主播甲" },
+                    "stream_url": { "hls_pull_url": "https://pull/a.m3u8" }
+                }).to_string() }
+            ]
+        });
+        let rooms = follow_live_rooms(&body);
+        assert_eq!(rooms.len(), 2);
+        assert_eq!(rooms[0]["web_rid"], "111");
+        assert_eq!(rooms[0]["author_follow"], 1);
+        assert_eq!(rooms[1]["web_rid"], "222");
     }
 }
