@@ -11,7 +11,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -77,9 +78,13 @@ pub struct LiveRoomInfo {
     pub room_id: String,
     pub web_rid: String,
     pub owner_id: String,
+    /// 主播 `sec_uid`：卡片点进主页要用，`owner_id` 是数值 uid，不可互换。
+    pub sec_uid: String,
     pub author: String,
     pub title: String,
     pub viewers: String,
+    pub cover: String,
+    pub avatar: String,
     pub hls: String,
     pub h264_hls: String,
     pub default_quality: String,
@@ -93,9 +98,12 @@ impl LiveRoomInfo {
             "room_id": self.room_id,
             "web_rid": self.web_rid,
             "owner_id": self.owner_id,
+            "sec_uid": self.sec_uid,
             "author": self.author,
             "title": self.title,
             "viewers": self.viewers,
+            "cover": self.cover,
+            "avatar": self.avatar,
             "hls": self.hls,
             "h264_hls": self.h264_hls,
             "default_quality": self.default_quality,
@@ -884,15 +892,30 @@ pub fn decode_room(raw: &Value, on_air: bool) -> Option<LiveRoomInfo> {
         room_id: get_str(raw, &["id_str"]),
         web_rid: get_str(raw, &["owner", "web_rid"]),
         owner_id: get_str(raw, &["owner", "id_str"]),
+        sec_uid: get_str(raw, &["owner", "sec_uid"]),
         author: get_str(raw, &["owner", "nickname"]),
         title: get_str(raw, &["title"]),
         viewers: get_str(raw, &["stats", "user_count_str"]),
+        cover: first_url(get_key(raw, "cover").unwrap_or(&Value::Null)),
+        avatar: first_url(
+            get_path(raw, &["owner", "avatar_thumb"]).unwrap_or(&Value::Null),
+        ),
         hls,
         h264_hls: h264,
         default_quality,
         ended: false,
         streams,
     })
+}
+
+/// 参考项目 `addr.first()`：`{"url_list": [...]}` 取第一个地址。
+fn first_url(value: &Value) -> String {
+    get_path(value, &["url_list"])
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 // ────────────────────────────── 网络：公共请求 ──────────────────────────────
@@ -943,15 +966,120 @@ async fn live_get(
     if status != 200 {
         return Err(format!("live 接口 {path} 返回 HTTP {status}"));
     }
-    if body.is_empty() {
+    // ★ 空 body 不在这里判错。参考项目 `liveWebGet` 的语义是「空 = 可能被风控，
+    // 换一份匿名 Cookie 再试一次」，所以空与否必须由调用方看到才能决定重试。
+    Ok(body.to_vec())
+}
+
+/// 参考项目 `client.go:3255` 的 `liveWebGet`：先用手上的匿名 Cookie，回空就
+/// **强制刷新 ttwid 再试一次**，两次都空才算失败。
+///
+/// 这条重试不是冗余：live 站点对「看过一两次就不再下发的匿名身份」会回 200 + 0 字节，
+/// 不重试就会把「换个设备身份就行」误报成「接口挂了」。
+async fn live_web_get(
+    client: &DouyinClient,
+    path: &str,
+    query: &str,
+    referer: &str,
+) -> Result<Vec<u8>, String> {
+    let cookie = live_enter_cookie(client, false).await;
+    let first = live_get(client, path, query, referer, &cookie).await?;
+    if !first.is_empty() {
+        return Ok(first);
+    }
+    let cookie = live_enter_cookie(client, true).await;
+    let second = live_get(client, path, query, referer, &cookie).await?;
+    if second.is_empty() {
         return Err(format!("live 接口 {path} 返回空 body"));
     }
-    Ok(body.to_vec())
+    Ok(second)
 }
 
 /// 匿名访客用的 `ttwid`：live 站点对**未登录**的访客也会下发，但登录态 Cookie 里那个
 /// `ttwid` 带着 ticket_guard 的痕迹，混着用会被判异常。参考项目因此专门另取一份。
-async fn anon_ttwid(client: &DouyinClient) -> Option<String> {
+///
+/// 缓存在进程内、30 分钟过期（参考项目 `liveTTWIDTTL`）。缓存是必须的：不缓存的话
+/// 每次接口调用都要多打两次 `live.douyin.com/`，而这些接口是秒级轮询的。
+fn ttwid_cache() -> &'static Mutex<Option<(String, Instant)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+const TTWID_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// 会话 Cookie 是否「已登录 / 带 ticket_guard 痕迹」。
+///
+/// 参考项目 `hasLoggedInOrTicketGuardCookie`：命中这几类名字就不能复用它的 `ttwid`。
+fn tainted_session(raw: &str) -> bool {
+    for part in raw.split(';') {
+        let kv = part.trim();
+        if kv.is_empty() {
+            continue;
+        }
+        let name = kv
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "sessionid" | "sessionid_ss" | "sid_tt" | "uid_tt"
+        ) || name.starts_with("bd_ticket_guard_")
+            || name.starts_with("passport_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从一串 Cookie 里抠出 `ttwid=...`（大小写不敏感）。
+fn cookie_pair(raw: &str, want: &str) -> Option<String> {
+    for part in raw.split(';') {
+        let kv = part.trim();
+        // 没有 `=` 的片段（脏 Cookie / 尾部残留）跳过，不能让整串提前返回 None。
+        let Some((name, value)) = kv.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(want) && !value.trim().is_empty() {
+            return Some(format!("{want}={}", value.trim()));
+        }
+    }
+    None
+}
+
+/// 参考项目 `client.go:3214` 的 `liveAnonTTWID`。
+///
+/// 顺序：缓存 → 会话里未受污染的 `ttwid` → 现抓一份。`force_refresh` 跳过前两步。
+async fn anon_ttwid(client: &DouyinClient, force_refresh: bool) -> Option<String> {
+    if !force_refresh {
+        if let Ok(guard) = ttwid_cache().lock() {
+            if let Some((value, at)) = guard.as_ref() {
+                if at.elapsed() < TTWID_TTL {
+                    return Some(value.clone());
+                }
+            }
+        }
+        if !client.cookie.is_empty() && !tainted_session(&client.cookie) {
+            if let Some(pair) = cookie_pair(&client.cookie, "ttwid") {
+                store_ttwid(&pair);
+                return Some(pair);
+            }
+        }
+    }
+    let fresh = fetch_fresh_ttwid(client).await?;
+    store_ttwid(&fresh);
+    Some(fresh)
+}
+
+fn store_ttwid(pair: &str) {
+    if let Ok(mut guard) = ttwid_cache().lock() {
+        *guard = Some((pair.to_string(), Instant::now()));
+    }
+}
+
+async fn fetch_fresh_ttwid(client: &DouyinClient) -> Option<String> {
     for method in [reqwest::Method::HEAD, reqwest::Method::GET] {
         let resp = match client
             .http
@@ -965,6 +1093,8 @@ async fn anon_ttwid(client: &DouyinClient) -> Option<String> {
         };
         for cookie in resp.headers().get_all("set-cookie").iter() {
             let Ok(text) = cookie.to_str() else { continue };
+            // `Set-Cookie` 一条一个 cookie，属性（Path/Max-Age…）用 `;` 分隔，
+            // 所以整体按 `;` 切开找 `ttwid=` 是安全的。
             for part in text.split(';') {
                 let pair = part.trim();
                 if let Some(value) = pair.strip_prefix("ttwid=") {
@@ -979,8 +1109,8 @@ async fn anon_ttwid(client: &DouyinClient) -> Option<String> {
 }
 
 /// live 站点访问用的 Cookie：匿名 ttwid（可能取不到）+ 固定 __ac_nonce。
-async fn live_enter_cookie(client: &DouyinClient) -> String {
-    match anon_ttwid(client).await {
+async fn live_enter_cookie(client: &DouyinClient, force_refresh: bool) -> String {
+    match anon_ttwid(client, force_refresh).await {
         Some(ttwid) => format!("{ttwid}; {AC_NONCE}"),
         None => AC_NONCE.to_string(),
     }
@@ -999,15 +1129,7 @@ pub async fn live_room(client: &DouyinClient, web_rid: &str) -> Result<LiveRoomI
          &web_rid={}",
         urlencoding::encode(web_rid)
     );
-    let cookie = live_enter_cookie(client).await;
-    let body = live_get(
-        client,
-        "/webcast/room/web/enter/",
-        &query,
-        web_rid,
-        &cookie,
-    )
-    .await?;
+    let body = live_web_get(client, "/webcast/room/web/enter/", &query, web_rid).await?;
     let value: Value = serde_json::from_slice(&body).map_err(|e| format!("直播间响应不是 JSON: {e}"))?;
     let status_code = value
         .get("status_code")
@@ -1074,6 +1196,11 @@ impl LivePoller {
             ("version_code", "180800"),
             ("did_rule", "3"),
             ("device_id", ""),
+            // ★ `user_unique_id` 在**构造时**定一次（参考项目 `live_poll.go`：
+            // 它在闭包外就把 `time.Now().UnixNano()` 算好了，每次轮询只换
+            // `msToken`）。我一开始写成每次 poll 都重新取纳秒 —— 那等于同一房间
+            // 每轮换一个「设备身份」，比不带更像异常流量。
+            ("user_unique_id", ""),
             ("support_wrds", "1"),
             ("identity", "audience"),
             ("fetch_rule", "1"),
@@ -1096,6 +1223,8 @@ impl LivePoller {
         ] {
             query.insert(k.to_string(), v.to_string());
         }
+        // 设备身份只生成一次，整条轮询生命周期保持不变。
+        query.insert("user_unique_id".to_string(), now_nanos().to_string());
         Self {
             web_rid: web_rid.to_string(),
             room_id: room_id.to_string(),
@@ -1118,8 +1247,6 @@ impl LivePoller {
         }
         self.query
             .insert("msToken".to_string(), rand_token(107));
-        self.query
-            .insert("user_unique_id".to_string(), now_nanos().to_string());
         self.query.insert("cursor".to_string(), self.cursor.clone());
         self.query
             .insert("internal_ext".to_string(), self.internal_ext.clone());
@@ -1332,8 +1459,7 @@ pub async fn live_categories(client: &DouyinClient) -> Vec<LiveCategory> {
 }
 
 /// 参考项目 `LivePartitionRooms`：取值——分类 id 用作 URL 片段，父分类优先。
-pub async fn live_partition_rooms(
-    client: &DouyinClient,
+pub async fn live_partition_rooms(    client: &DouyinClient,
     parent: &LivePartition,
     sub: &LivePartition,
     offset: i64,
@@ -1355,13 +1481,11 @@ pub async fn live_partition_rooms(
         urlencoding::encode(&partition.id),
         partition.kind
     );
-    let cookie = live_enter_cookie(client).await;
-    let body = live_get(
+    let body = live_web_get(
         client,
         "/webcast/web/partition/detail/room/v2/",
         &query,
         &reference,
-        &cookie,
     )
     .await?;
     let value: Value = serde_json::from_slice(&body).map_err(|e| format!("分区列表不是 JSON: {e}"))?;
@@ -1401,6 +1525,84 @@ pub async fn live_partition_rooms(
         }
     }
     Ok((out, next_offset))
+}
+
+/// 参考项目 `client.go:3543` 的 `LiveRooms`：直播首页推荐流。
+///
+/// ★ 注意域不一样：这条走 **`www.douyin.com`** 的 `/webcast/feed/`（参考项目用的是
+/// `getJSON`，不是 `liveWebGet`），所以直接复用 `DouyinClient::get`，让统一的
+/// 签名/风控判定链路处理，而不是 live 那套匿名 Cookie。
+pub async fn live_home_rooms(client: &DouyinClient) -> Result<Vec<LiveRoomInfo>, String> {
+    let mut params = BTreeMap::new();
+    for (k, v) in [
+        ("app_name", "douyin_web"),
+        ("live_id", "1"),
+        ("request_tag_from", "web"),
+        ("need_map", "1"),
+        ("liveid", "1"),
+        ("is_draw", "1"),
+        ("inner_from_drawer", "0"),
+        ("custom_count", "30"),
+        ("action", "load_more"),
+        ("action_type", "loadmore"),
+        ("enter_source", "web_homepage_hot_web_live_card"),
+        ("source_key", "web_homepage_hot_web_live_card"),
+        ("maxtime", "0"),
+    ] {
+        params.insert(k.to_string(), v.to_string());
+    }
+    let resp = client
+        .get("/webcast/feed/", params, &[], None, 1)
+        .await
+        .map_err(|e| format!("直播推荐流请求失败: {e}"))?;
+    if resp.needs_auth_action() {
+        return Err(format!("直播推荐流需要重新登录或验证（HTTP {}）", resp.status));
+    }
+    if !resp.is_success() {
+        let code = resp
+            .body
+            .get("status_code")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        return Err(format!("直播推荐流返回 status_code={code}"));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(list) = resp.body.get("data").and_then(|v| v.as_array()) {
+        for card in list {
+            // type != 1 的卡片是广告/占位；is_pseudo_living 是「假直播」（挂录像）。
+            if card.get("type").and_then(|v| v.as_i64()).unwrap_or(0) != 1 {
+                continue;
+            }
+            if card
+                .get("is_pseudo_living")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(room) = card.get("data") else {
+                continue;
+            };
+            let Some(info) = decode_room(room, true) else {
+                continue;
+            };
+            // 没有可播地址的条目点进去就是黑屏（参考项目 `room()` 同样要求 HLS）。
+            if info.hls.is_empty() {
+                continue;
+            }
+            let key = if info.room_id.is_empty() {
+                info.web_rid.clone()
+            } else {
+                info.room_id.clone()
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(info);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1634,10 +1836,13 @@ mod tests {
             "title": "巅峰赛",
             "owner": {
                 "id_str": "10001",
+                "sec_uid": "MS4wLjABAAAA",
                 "nickname": "国一野猪",
-                "web_rid": "645585351083"
+                "web_rid": "645585351083",
+                "avatar_thumb": { "url_list": ["https://p.example/avatar.jpg"] }
             },
             "stats": { "user_count_str": "1.2万" },
+            "cover": { "url_list": ["https://p.example/cover.jpg"] },
             "stream_url": {
                 "hls_pull_url": "http://pull.example/room/abc_sd.m3u8",
                 "hls_pull_url_map": {
@@ -1719,9 +1924,12 @@ mod tests {
         assert_eq!(info.room_id, "7380000000000000001");
         assert_eq!(info.web_rid, "645585351083");
         assert_eq!(info.owner_id, "10001");
+        assert_eq!(info.sec_uid, "MS4wLjABAAAA");
         assert_eq!(info.author, "国一野猪");
         assert_eq!(info.title, "巅峰赛");
         assert_eq!(info.viewers, "1.2万");
+        assert_eq!(info.cover, "https://p.example/cover.jpg");
+        assert_eq!(info.avatar, "https://p.example/avatar.jpg");
         assert!(!info.ended);
 
         // status=4（已结束）：即使 on_air 也不接受。
@@ -1785,5 +1993,97 @@ mod tests {
         assert_eq!(read_uvarint(&[0x00]), (0, 1));
         assert_eq!(read_uvarint(&[0xac, 0x02]), (300, 2));
         assert_eq!(read_uvarint(&[0x80, 0x80]), (0, 0)); // 不完整
+    }
+
+    // ── 匿名 Cookie ──
+
+    /// 参考项目 `hasLoggedInOrTicketGuardCookie` 的等价判定。
+    ///
+    /// 这条判定的作用不是「有没有登录」，而是「能不能拿它里面的 ttwid 去访问 live
+    /// 站点」：登录态/ticket_guard 沾过的 ttwid 混进匿名请求会被判异常。
+    #[test]
+    fn tainted_session_detects_login_and_guard_cookies() {
+        // 纯匿名：只有 ttwid / __ac_nonce / msToken 之类，可以复用。
+        assert!(!tainted_session("ttwid=abc; __ac_nonce=0123; odin_tt=xyz"));
+        assert!(!tainted_session(""));
+
+        // 已登录。
+        for cookie in [
+            "sessionid=1; ttwid=abc",
+            "sessionid_ss=1; ttwid=abc",
+            "sid_tt=1; ttwid=abc",
+            "uid_tt=1; ttwid=abc",
+        ] {
+            assert!(tainted_session(cookie), "{cookie}");
+        }
+        // ticket_guard / passport 前缀（大小写不敏感）。
+        assert!(tainted_session("BD_TICKET_GUARD_CLIENT_DATA=x; ttwid=abc"));
+        assert!(tainted_session("passport_csrf_token=x; ttwid=abc"));
+        // 键名两侧空白不影响判定。
+        assert!(tainted_session("  sessionid = 1 ; ttwid=abc"));
+    }
+
+    #[test]
+    fn cookie_pair_extracts_ttwid() {
+        assert_eq!(
+            cookie_pair("a=1; ttwid=abc123; b=2", "ttwid").as_deref(),
+            Some("ttwid=abc123")
+        );
+        // 大小写不敏感、值带空白会被 trim。
+        assert_eq!(
+            cookie_pair("TTWID = abc ", "ttwid").as_deref(),
+            Some("ttwid=abc")
+        );
+        // 没有 `=` 的脏片段不能让整串提前判空（原来写成 `split_once('=')?` 的坑）。
+        assert_eq!(
+            cookie_pair("garbage; ttwid=abc", "ttwid").as_deref(),
+            Some("ttwid=abc")
+        );
+        assert_eq!(cookie_pair("ttwid=; x=1", "ttwid"), None);
+        assert_eq!(cookie_pair("x=1", "ttwid"), None);
+    }
+
+    /// `user_unique_id` 必须是「整条轮询生命周期不变」的设备身份。
+    ///
+    /// 参考项目在构造闭包时算一次；我第一版写在 `poll()` 里，等于每秒换一次身份，
+    /// 比不带更像异常流量。
+    #[test]
+    fn poller_keeps_one_device_identity() {
+        let poller = LivePoller::new("645585351083", "7380000000000000001");
+        let id = poller
+            .query
+            .get("user_unique_id")
+            .cloned()
+            .unwrap_or_default();
+        assert!(!id.is_empty(), "构造时就该写入 user_unique_id");
+        assert!(id.parse::<u128>().is_ok(), "应该是纳秒十进制: {id}");
+        // 游标初始为空：第一次请求必须让服务端决定起点。
+        assert_eq!(poller.query.get("cursor").map(String::as_str), Some(""));
+        assert_eq!(
+            poller.query.get("internal_ext").map(String::as_str),
+            Some("")
+        );
+        // `poll()` 每次都会覆盖 `msToken`，所以它不能是构造期写死的。
+        assert!(!poller.query.contains_key("msToken"));
+    }
+
+    /// 首页推荐流里 type≠1 / 假直播 / 无流地址的卡片都必须被丢弃。
+    ///
+    /// 这里不测网络，只锁 `decode_room` 的前置条件：它们各自返回 None 或空 hls。
+    #[test]
+    fn home_feed_cards_are_filtered() {
+        let real = room_json();
+        assert!(decode_room(&real, true).is_some());
+
+        // 已结束的房间（status=4）。
+        let mut ended = room_json();
+        ended["status"] = serde_json::json!(4);
+        assert!(decode_room(&ended, true).is_none());
+
+        // 在播但没有流地址：调用方按 `hls.is_empty()` 丢弃。
+        let mut no_stream = room_json();
+        no_stream.as_object_mut().unwrap().remove("stream_url");
+        let info = decode_room(&no_stream, true).unwrap();
+        assert!(info.hls.is_empty(), "没有 stream_url 时不该编出地址");
     }
 }

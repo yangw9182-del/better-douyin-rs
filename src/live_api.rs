@@ -246,6 +246,21 @@ async fn live_partition_rooms(
     }
 }
 
+/// 直播首页推荐流（`/webcast/feed/`，走 www 域，不是 live 域）。
+async fn live_home_rooms(State(state): State<SharedState>) -> Response {
+    let client = match client_or_fail(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match live::live_home_rooms(&client).await {
+        Ok(rooms) => {
+            let list: Vec<Value> = rooms.iter().map(|r| r.to_json()).collect();
+            ok(json!({ "success": true, "data": list, "has_more": !list.is_empty() }))
+        }
+        Err(err) => fail(err),
+    }
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/live_room", post(live_room))
@@ -253,4 +268,5 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/live_lottery", post(live_lottery))
         .route("/api/live_categories", get(live_categories))
         .route("/api/live_partition_rooms", post(live_partition_rooms))
+        .route("/api/live_home_rooms", get(live_home_rooms))
 }
