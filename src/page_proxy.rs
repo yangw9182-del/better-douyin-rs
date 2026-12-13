@@ -3065,8 +3065,11 @@ fn danmaku_query_string(aweme_id: &str, text: &str, offset_time: i64, user_id: &
         ("offset_time", offset_time.max(0).to_string()),
         ("text", text.to_string()),
         ("user_id", user_id.to_string()),
-        ("enter_from", String::new()),
-        ("previous_page", String::new()),
+        // ★ 2026-12-14：这两项原来是空串。与参考项目 `internal/dy/write.go`
+        // （`SendDanmaku`，`enter_from=video_detail&previous_page=video_detail`）
+        // 比对后改为 `video_detail` —— 抖音页面自己发弹幕时带的也是这两个值。
+        ("enter_from", "video_detail".to_string()),
+        ("previous_page", "video_detail".to_string()),
     ]
     .iter()
     .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
@@ -3178,7 +3181,7 @@ mod tests {
         // 中文与空格必须百分号编码，且 `&` 不能原样穿出去把参数截断。
         assert!(qs.contains("text=%E6%B5%8B%E8%AF%95%20%E5%BC%B9%E5%B9%95%261"), "{qs}");
         assert!(qs.contains("user_id=1091189360050631"), "{qs}");
-        assert!(qs.contains("enter_from=&previous_page="), "{qs}");
+        assert!(qs.contains("enter_from=video_detail&previous_page=video_detail"), "{qs}");
         // 负数偏移要夹到 0，别把 -1 发给服务端。
         let neg = danmaku_query_string("1", "x", -5, "");
         assert!(neg.contains("offset_time=0"), "{neg}");

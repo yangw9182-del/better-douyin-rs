@@ -417,18 +417,10 @@ impl DouyinClient {
         full.append(&mut params);
         self.enrich_params(&mut full, &cookie_map);
 
-        if sign_mode != 0 {
-            let query = sign::build_query(&full);
-            let a_bogus = if sign_mode == 2 {
-                sign::sign_reply(&query, UA)
-            } else {
-                sign::sign_detail(&query, UA)
-            };
-            full.insert("a_bogus".into(), a_bogus);
-        }
+        // a_bogus 不在这里算：它必须覆盖**最终发出去的整条 query 串**，
+        // 而 a_bogus 本身要挂在末尾，见下方 `signed_query` 分支。
 
         let base = host.unwrap_or(HOST);
-        let url = format!("{base}{uri}");
         let mut headers = common_headers();
         for (k, v) in extra_headers {
             if let (Ok(name), Ok(val)) = (
@@ -454,13 +446,53 @@ impl DouyinClient {
             }
         }
 
-        let mut builder = self.http.request(method.clone(), &url);
-        if method == Method::POST {
-            let form: Vec<(String, String)> = full.into_iter().collect();
-            builder = builder.form(&form).header("content-type", "application/x-www-form-urlencoded");
+        // ★ 2026-12-14（a_bogus 重写后的配套改动）：签名模式下 URL 由我们手工拼，
+        // 保证「签的那条串」与「发出去的那条串」逐字节相同。
+        // 原来 `full` 交给 reqwest 的 `.query()`/`.form()` 再编码一次：build_query
+        // 已经把值百分号编码过，reqwest 又编一遍（`%` → `%25`），服务端解出来的
+        // 参数与签名覆盖的串对不上；POST 更糟——参数全在 body 里，query 是空的。
+        // 参考项目就是 `base+path+"?"+q` 直接拼，这里照做。
+        let signed_query = if sign_mode != 0 {
+            Some(sign::build_query(&full))
         } else {
-            builder = builder.query(&full.into_iter().collect::<Vec<_>>());
-        }
+            None
+        };
+
+        let (url, builder) = match signed_query {
+            Some(query) => {
+                let a_bogus = if sign_mode == 2 {
+                    sign::sign_reply(&query, UA)
+                } else {
+                    sign::sign_detail(&query, UA)
+                };
+                let url = format!(
+                    "{base}{uri}?{query}&a_bogus={}",
+                    sign::query_encode(&a_bogus)
+                );
+                (url, self.http.request(method.clone(), &url))
+            }
+            None => {
+                let url = format!("{base}{uri}");
+                (url, self.http.request(method.clone(), &url))
+            }
+        };
+        let builder = if method == Method::POST {
+            if signed_query.is_some() {
+                // 签名模式下 body 留空：参数已经全在 URL query 上（与参考项目一致）。
+                builder
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(String::new())
+            } else {
+                let form: Vec<(String, String)> = full.into_iter().collect();
+                builder
+                    .form(&form)
+                    .header("content-type", "application/x-www-form-urlencoded")
+            }
+        } else if signed_query.is_some() {
+            builder
+        } else {
+            builder.query(&full.into_iter().collect::<Vec<_>>())
+        };
         self.finish(builder.headers(headers).send().await?).await
     }
 
@@ -647,10 +679,15 @@ impl DouyinClient {
         }
         let query_str = sign::build_query(&query);
         let a_bogus = sign::sign_detail(&query_str, ACTION_UA);
-        query.insert("a_bogus".into(), a_bogus);
 
         let base = host.unwrap_or(ACTION_HOST);
-        let url = format!("{base}{uri}");
+        // ★ 2026-12-14：与 `request` 同一处修正 —— 签的串必须原样发出去。
+        // 以前 `query`（含 a_bogus）交给 `.query()` 再编码一遍，`build_query` 里
+        // 已经编码过的 `%7B` 会被再编成 `%257B`，签名覆盖的串与线上收到的串不一致。
+        let url = format!(
+            "{base}{uri}?{query_str}&a_bogus={}",
+            sign::query_encode(&a_bogus)
+        );
         let mut headers = common_headers();
         headers.insert(
             HeaderName::from_static("user-agent"),
@@ -722,7 +759,6 @@ impl DouyinClient {
         let resp: Response = self
             .http
             .post(&url)
-            .query(&query.into_iter().collect::<Vec<_>>())
             .header("content-type", "application/x-www-form-urlencoded; charset=UTF-8")
             .form(&form)
             .headers(headers)

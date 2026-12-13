@@ -643,7 +643,14 @@ async fn post_frame(
         headers.insert(HeaderName::from_static("cookie"), value);
     }
 
-    let mut params: Vec<(String, String)> = Vec::new();
+    // 页面 fetch 实际要用的 query 串（`None` = 不带 query）。
+    //
+    // ★ 2026-12-14：这里原来是 `Vec<(String,String)>`，到最后用 `{k}={v}` **裸拼**。
+    // 但 `a_bogus` 是按**百分号编码后**的 query 串算出来的，裸拼会把 base64 里的
+    // `+ / =` 原样送出去 —— 服务端按表单解码会把 `+` 当成空格，于是「签的串」和
+    // 「发的串」不是同一个串，签名必被判无效。现在直接持有最终串：签名覆盖什么、
+    // 就发什么，中间不再有一次解码/重编码。
+    let mut page_query: Option<String> = None;
     // ★ 2026-12-05 决定性实验开关：`BD_IM_UNSIGNED_WRITE=1` 让写帧**不带**签名 query。
     //
     // 实测铁证（服务端原始响应字节，`_imtrace3.log`）：
@@ -695,12 +702,10 @@ async fn post_frame(
             urlencoding::encode(&fp),
             urlencoding::encode(&ms_token),
         );
-        params = vec![
-            ("verifyFp".to_string(), fp.clone()),
-            ("fp".to_string(), fp),
-            ("msToken".to_string(), ms_token),
-        ];
-        params.push(("a_bogus".to_string(), sign::sign_detail(&query, ua)));
+        let a_bogus = sign::sign_detail(&query, ua);
+        // a_bogus 是 base64，含 `+ / =`，必须百分号编码；签名覆盖的是**编码后**的串，
+        // 所以这里拼好的串就是要发出去的串，后面不再改写。
+        page_query = Some(format!("{query}&a_bogus={}", sign::query_encode(&a_bogus)));
     } else if with_signed_query && !sign_off {
         let fp = cookie_value(&client.cookie, "s_v_web_id")
             .unwrap_or_else(|| format!("verify_0{}", random_hex(16)));
@@ -731,31 +736,22 @@ async fn post_frame(
             }
         }
         let query = sign::build_query(&map);
-        params = query
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                (k.to_string(), v.to_string())
-            })
-            .collect();
-        if !sign_nobogus {
+        // ★ 2026-12-14：不再把串拆回 `Vec<(k,v)>` 再裸拼回去。原来那样做等价于把
+        // 百分号编码的那一层丢掉（`build_query` 编码、之后 `{k}={v}` 不编码），
+        // 又恰好是最容易让人以为「已经编码过了」的地方。直接沿用同一个串。
+        page_query = Some(if sign_nobogus {
+            query
+        } else {
             let a_bogus = sign::sign_detail(&query, ua);
-            params.push(("a_bogus".to_string(), a_bogus));
-        }
+            format!("{query}&a_bogus={}", sign::query_encode(&a_bogus))
+        });
     }
 
     // 优先走页面上下文：带上真实页面指纹与登录态，Argus 不会判伪。
     // 写帧失败直接报错（绝不回退裸 HTTP，否则会把会话烧掉）；读帧允许回退。
-    let page_url = if params.is_empty() {
-        url.to_string()
-    } else {
-        let query = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{url}?{query}")
+    let page_url = match page_query.as_deref() {
+        Some(query) if !query.is_empty() => format!("{url}?{query}"),
+        _ => url.to_string(),
     };
     // 把上面精心构造的头（含 CSRF 令牌、TicketGuard 六头、dtrait、referer、origin、
     // 以及页面指纹 UA）真正交给页面 fetch；`page_post_protobuf_bytes` 会过滤掉浏览器
@@ -834,10 +830,12 @@ async fn post_frame(
             if page_err != "__direct_http__" {
                 eprintln!("[im] 页面上下文失败，改走裸 HTTP（仅读帧）: {page_err}");
             }
-            let mut builder = client.http.post(url).headers(headers).body(payload);
-            if !params.is_empty() {
-                builder = builder.query(&params);
-            }
+            // 裸 HTTP 回退（仅读帧）也要用同一个已编码的 query 串。
+            let target = match page_query.as_deref() {
+                Some(query) if !query.is_empty() => format!("{url}?{query}"),
+                _ => url.to_string(),
+            };
+            let builder = client.http.post(&target).headers(headers).body(payload);
             let resp = builder.send().await?;
             let status = resp.status().as_u16();
             let fallback = resp.bytes().await.unwrap_or_default();
@@ -1479,37 +1477,44 @@ async fn im_request(
     let headers = im_headers(&client.cookie, uri);
 
     // ★★★ 2026-12-07（第十四处，默认关）：这里原来**无条件**给每条读请求都塞一个
-    // `a_bogus`。而本项目的 `sign::sign_detail` 已确认算错（同 UA 下 213 字节，真实
-    // 页面 188 字节，见 `src/sign.rs` 与 `性能与缺陷修复报告.md` 3.x）。带一个「形状
-    // 对但内容错」的签名，比完全不带更容易被风控判成伪造 —— 好友列表每 30 秒刷新一次
-    // （`im_friend_refresh_interval_seconds`），等于每 30 秒往服务端送一次假签名，
-    // 与「刚登录几分钟后会话又被作废」的时间特征吻合。
+    // `a_bogus`。当时 `sign::sign_detail` 还是那套算错的算法（同 UA 下 213 字节，真实
+    // 页面 192 字节），带一个「形状对但内容错」的签名比完全不带更容易被风控判成伪造。
     //
-    // 默认只发不带 `a_bogus` 的裸 query：抖音的这些 web 接口在没有签名时走「降级放行」
-    // 分支（实测 `query/user` 不带签名仍 `status_code:0`），而带错签名会被判伪造。
-    // 想复现对照实验可设 `BD_IM_READ_BOGUS=1`。
-    if std::env::var("BD_IM_READ_BOGUS").ok().as_deref() == Some("1") {
+    // ★ 2026-12-14：`src/sign.rs` 已按参考项目重写，并用浏览器 oracle 的三条样本做到
+    // **逐字节一致**（见 `tests matches_browser_oracle`），所以这个开关可以打开了：
+    // 设 `BD_IM_READ_BOGUS=1`。默认仍关，等实测确认后再翻。
+    //
+    // 顺带修掉一个同源缺陷：原来签名用 `build_query(&params)`（百分号编码），发请求却
+    // 走 `.query(&params)`（form 编码，空格变 `+`）—— 两套编码器对空格/`~` 的处理不同，
+    // 「签的串」和「发的串」可能不是同一个串。现在统一成：先拼最终串，再按串发。
+    let signed_query = if std::env::var("BD_IM_READ_BOGUS").ok().as_deref() == Some("1") {
         let ua = headers
             .get("user-agent")
             .and_then(|v| v.to_str().ok())
             .unwrap_or(UA);
         let query = sign::build_query(&params);
         let a_bogus = sign::sign_detail(&query, ua);
-        params.insert("a_bogus".into(), a_bogus);
-    }
+        Some(format!("{query}&a_bogus={}", sign::query_encode(&a_bogus)))
+    } else {
+        None
+    };
 
-    let url = format!("{IM_HOST}{uri}");
+    let url = match signed_query.as_deref() {
+        Some(query) => format!("{IM_HOST}{uri}?{query}"),
+        None => format!("{IM_HOST}{uri}"),
+    };
     let builder = if method == Method::POST {
         client
             .http
             .post(&url)
-            .query(&params.into_iter().collect::<Vec<_>>())
             .form(&body.unwrap_or_default().into_iter().collect::<Vec<_>>())
     } else {
-        client
-            .http
-            .get(&url)
-            .query(&params.into_iter().collect::<Vec<_>>())
+        client.http.get(&url)
+    };
+    let builder = if signed_query.is_some() {
+        builder
+    } else {
+        builder.query(&params.into_iter().collect::<Vec<_>>())
     };
     let resp = builder.headers(headers).send().await?;
     let status = resp.status().as_u16();
