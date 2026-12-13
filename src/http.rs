@@ -255,7 +255,12 @@ pub fn normalize_proxy(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(candidate))
 }
 
-pub fn build_http_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Result<Client> {
+/// 构造底层 `ClientBuilder`（代理/证书/超时/连接池）。
+///
+/// 单独抽出来是为了让「跟随重定向」与「不跟随重定向」两个入口共用同一套参数
+/// —— 分享短链解析必须自己看 3xx 的 `Location`，让 reqwest 自动跟就没法记录
+/// 中间跳转过的每一跳。
+fn base_builder(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Result<reqwest::ClientBuilder> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
@@ -277,7 +282,21 @@ pub fn build_http_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Resul
             }
         }
     }
-    Ok(builder.build()?)
+    Ok(builder)
+}
+
+pub fn build_http_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Result<Client> {
+    Ok(base_builder(ssl_verify, proxy)?.build()?)
+}
+
+/// 不自动跟随重定向的客户端：用于分享短链解析（要逐跳读 `Location`）。
+pub fn build_http_client_no_redirect(
+    ssl_verify: bool,
+    proxy: Option<&str>,
+) -> anyhow::Result<Client> {
+    Ok(base_builder(ssl_verify, proxy)?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 #[derive(Clone)]

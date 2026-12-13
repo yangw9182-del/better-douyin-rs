@@ -33,6 +33,7 @@ mod report_api;
 mod login;
 mod login_api;
 mod shell;
+mod share;
 mod sign;
 mod single_instance;
 mod socket_io;

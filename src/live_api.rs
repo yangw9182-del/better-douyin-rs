@@ -261,6 +261,30 @@ async fn live_home_rooms(State(state): State<SharedState>) -> Response {
     }
 }
 
+/// 从手机分享过来的文案/链接解析直播间号（`live.douyin.com/123`、`v.douyin.com/xxx`、
+/// 或者一整段带 `【主播昵称】` 的分享文案）。
+///
+/// 这一步不需要 Cookie：分享落地页是公开的，所以**不经过 `client_or_fail`**
+/// —— 用户还没登录时也应该能看到「这是谁的直播」。
+async fn live_share(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let text = str_of(&payload, &["text", "url", "share", "content"]);
+    if text.is_empty() {
+        return fail("请粘贴直播分享链接或文案");
+    }
+    // 用当前生效的网络选项（代理/证书校验与其它请求一致，否则同一台机器上
+    // 别的接口能通、这个接口不通）。
+    let net = state.net.read().await.clone();
+    match crate::share::resolve_live_share(&net, &text).await {
+        Ok(share) => ok(json!({
+            "success": true,
+            "web_rid": share.web_rid,
+            "room_id": share.room_id,
+            "author": share.nickname,
+        })),
+        Err(err) => fail(err),
+    }
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/live_room", post(live_room))
@@ -269,4 +293,5 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/live_categories", get(live_categories))
         .route("/api/live_partition_rooms", post(live_partition_rooms))
         .route("/api/live_home_rooms", get(live_home_rooms))
+        .route("/api/live_share", post(live_share))
 }
