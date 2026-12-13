@@ -1111,6 +1111,12 @@ export function DiscoverView() {
           onClose: () => setPlayer(null),
           onDownload: downloadVideo,
           onAuthor: openAuthor,
+          // ★ 播放器「相关推荐」(N) 里点到一条不在当前列表的片子时，它会回调
+          // `onOpenWorks(videos, index)`。这里直接换一份播放列表重开浮层
+          // （`key` 变了 → 播放器重挂载 → 落到那一集），比在浮层里再叠一个
+          // 播放器干净；index 页的合集视图是叠第二个浮层，那是因为它要保住
+          // 合集本身的进度，发现视图没有这个包袱。
+          onOpenWorks: (videos, index) => openPlayer(videos, index),
         })
       : null,
   );
