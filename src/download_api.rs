@@ -384,18 +384,30 @@ async fn download_user_video(
             "message": "需要完成滑块验证后重试",
         }));
     }
-    let videos: Vec<Value> = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| crate::format::recommended_video(a))
-                .collect()
-        })
-        .unwrap_or_default();
+    // ★ 2026-12-13：以前这里直接 `.get("aweme_list").and_then(as_array).unwrap_or_default()`，
+    // 上游回 0 字节 / 缺字段 / 非 0 status_code 全被压成「空列表」，用户看到
+    // 「该用户没有可下载的作品」——把一次上游失败说成了「这个作者没作品」。
+    // 与 `api.rs::user_videos` 同口径：交给 `list_or_error` 判断。
+    let list = match crate::api::list_or_error(&resp.body, "aweme_list", "作品列表", &resp.message()) {
+        Ok(list) => list,
+        Err(err) => {
+            // 0 字节 200 是会话失效时的典型回包（实测四组 sec_uid 全是 200 + 0 字节），
+            // 先确认登录态，再决定是「请重新登录」还是上游真出错。
+            if let Some(resp) = crate::api::empty_my_list_login_gap(&client, "该用户的作品").await {
+                return resp;
+            }
+            return fail(err.to_string());
+        }
+    };
+    let videos: Vec<Value> = list
+        .iter()
+        .filter_map(|a| crate::format::recommended_video(a))
+        .collect();
     if videos.is_empty() {
-        return fail("该用户没有可下载的作品");
+        return fail(format!(
+            "该用户没有可下载的作品（上游返回 {n} 条，均为不可下载的形态）",
+            n = list.len()
+        ));
     }
     let nickname = payload
         .get("nickname")
@@ -415,11 +427,29 @@ async fn download_liked(State(state): State<SharedState>, Json(payload): Json<Va
     let Some(client) = state.client().await else {
         return fail_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
     };
+    // ★ 2026-12-13：**必须带 sec_user_id**。实测（webSign 纯 HTTP，HTTP 200）：
+    //   不带 sec_user_id → `{"aweme_list":null}`（19 字节，连 status_code 都没有），
+    //   带当前账号      → `status_code:0` + 列表 / 空列表。
+    // 旧代码正是不带的那一种，于是「下载我赞过的」永远报「没有可下载的点赞作品」，
+    // 用户以为账号里没点过赞。与 `api.rs::liked_videos` 同一口径（`my_sec_uid`）。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    if current_sec_uid.trim().is_empty() {
+        return ok(json!({
+            "success": false,
+            "need_login": true,
+            "message": "请先登录后下载点赞作品",
+        }));
+    }
     let mut params = BTreeMap::new();
+    params.insert("sec_user_id".into(), current_sec_uid);
     params.insert("count".into(), count.to_string());
-    params.insert("cursor".into(), "0".into());
+    params.insert("max_cursor".into(), "0".into());
+    let headers = [(
+        "Referer",
+        "https://www.douyin.com/user/self?from_tab_name=main&showTab=favorite_collection",
+    )];
     let resp = match client
-        .get("/aweme/v1/web/aweme/favorite/", params, &[], None, 3)
+        .get("/aweme/v1/web/aweme/favorite/", params, &headers, None, 3)
         .await
     {
         Ok(r) => r,
@@ -430,19 +460,28 @@ async fn download_liked(State(state): State<SharedState>, Json(payload): Json<Va
             "success": false,
             "need_verify": resp.need_verify,
             "need_login": resp.need_login,
-            "message": "需要完成滑块验证后重试",
+            "message": if resp.need_login {
+                "请先登录后下载点赞作品"
+            } else {
+                "需要完成滑块验证后重试"
+            },
         }));
     }
-    let videos: Vec<Value> = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| crate::format::recommended_video(a))
-                .collect()
-        })
-        .unwrap_or_default();
+    // 上游没给列表时不能当「没有点赞」：非 0 status_code / 缺字段都要如实报错。
+    let list = match crate::api::list_or_error(&resp.body, "aweme_list", "点赞视频", &resp.message())
+    {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
+    if list.is_empty() {
+        if let Some(resp) = crate::api::empty_my_list_login_gap(&client, "点赞视频").await {
+            return resp;
+        }
+    }
+    let videos: Vec<Value> = list
+        .iter()
+        .filter_map(|a| crate::format::recommended_video(a))
+        .collect();
     if videos.is_empty() {
         return fail("没有可下载的点赞作品");
     }
@@ -450,6 +489,13 @@ async fn download_liked(State(state): State<SharedState>, Json(payload): Json<Va
 }
 
 /// 下载「我收藏的」作品。
+///
+/// 注意路由名是历史遗留的 `/api/download_liked_authors`，但它查的自始至终是
+/// **收藏列表** `aweme/listcollection`（和 `api.rs::collected_videos` 同一个接口），
+/// 所以文案统一说「收藏作品」，不再对用户讲「点赞作者的作品」。
+/// ★ 2026-12-13：这个接口以前是 `client.get("/aweme/v1/web/aweme/listcollection/")`，
+/// 实测上游对该路径只认 POST（webSign），GET 一律 `404 Unsupported path(Janus)`
+/// ——「下载收藏」永远失败。改成与 `collected_videos` 完全一致的 POST。
 async fn download_liked_authors(
     State(state): State<SharedState>,
     Json(payload): Json<Value>,
@@ -465,8 +511,26 @@ async fn download_liked_authors(
     let mut params = BTreeMap::new();
     params.insert("count".into(), count.to_string());
     params.insert("cursor".into(), "0".into());
+    let headers = [
+        (
+            "Referer",
+            "https://www.douyin.com/user/self?from_tab_name=main&showTab=favorite_collection",
+        ),
+        ("Origin", "https://www.douyin.com"),
+        (
+            "Content-Type",
+            "application/x-www-form-urlencoded; charset=UTF-8",
+        ),
+    ];
     let resp = match client
-        .get("/aweme/v1/web/aweme/listcollection/", params, &[], None, 3)
+        .request(
+            reqwest::Method::POST,
+            "/aweme/v1/web/aweme/listcollection/",
+            None,
+            params,
+            &headers,
+            3,
+        )
         .await
     {
         Ok(r) => r,
@@ -480,23 +544,23 @@ async fn download_liked_authors(
             "message": "需要完成滑块验证后重试",
         }));
     }
-    let videos: Vec<Value> = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| crate::format::recommended_video(a))
-                .collect()
-        })
-        .unwrap_or_default();
+    // 收藏接口的列表可能在 `aweme_list`，也可能藏在 `data[].aweme_info` 里
+    // （`api.rs::collected_videos` 两种都见过）。
+    let list = match collection_list_from_body(&resp.body, &resp.message()) {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
+    let videos: Vec<Value> = list
+        .iter()
+        .filter_map(|a| crate::format::recommended_video(a))
+        .collect();
     if videos.is_empty() {
-        // 这条文案以前写死「收藏作品」，但本函数拉的是 `aweme/listcollection`
-        // 之外的点赞作者作品也算进来，用户点「下载点赞作者的作品」失败时看到
-        // 「没有可下载的收藏作品」会完全摸不着头脑。
-        return fail("没有可下载的点赞作者作品（可能未登录或对方作品已被删除）");
+        if let Some(resp) = crate::api::empty_my_list_login_gap(&client, "收藏视频").await {
+            return resp;
+        }
+        return fail("没有可下载的收藏作品");
     }
-    batch_download(state, videos, "点赞作者作品".to_string()).await
+    batch_download(state, videos, "收藏作品".to_string()).await
 }
 
 fn detail_params(aweme_id: &str) -> BTreeMap<String, String> {
@@ -507,6 +571,34 @@ fn detail_params(aweme_id: &str) -> BTreeMap<String, String> {
     params.insert("device_platform".into(), "webapp".into());
     params.insert("os".into(), "windows".into());
     params
+}
+
+/// 收藏列表可能落在 `aweme_list`，也可能落在 `data[].aweme_info`
+/// （`api.rs::collected_videos` 两种上游形态都实测到过）。
+/// 只有**两种都没有**时才报错，且错误文案沿用 `list_or_error` 的口径：
+/// 非 0 `status_code` / 缺字段不是「没有收藏」。
+fn collection_list_from_body(body: &Value, message: &str) -> anyhow::Result<Vec<Value>> {
+    let flat = crate::api::list_or_error(body, "aweme_list", "收藏作品", message);
+    let nested: Vec<Value> = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|data| {
+            data.iter()
+                .filter_map(|item| item.get("aweme_info").cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    match flat {
+        Ok(list) if !list.is_empty() => Ok(list),
+        Ok(_) if !nested.is_empty() => Ok(nested),
+        Ok(list) => Ok(list),
+        Err(err) if !nested.is_empty() => {
+            // 上游 status_code 非 0 但真的给了嵌套列表：以有数据为准。
+            let _ = err;
+            Ok(nested)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// 把一批作品塞进一个批量任务，顺序下载。
@@ -952,4 +1044,61 @@ fn str_field(payload: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_list_reads_flat_aweme_list() {
+        let body = json!({
+            "status_code": 0,
+            "aweme_list": [{ "aweme_id": "1" }, { "aweme_id": "2" }],
+        });
+        let list = collection_list_from_body(&body, "").expect("flat list should parse");
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn collection_list_falls_back_to_nested_aweme_info() {
+        let body = json!({
+            "status_code": 0,
+            "aweme_list": null,
+            "data": [{ "aweme_info": { "aweme_id": "9" } }],
+        });
+        let list = collection_list_from_body(&body, "").expect("nested list should parse");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].get("aweme_id").and_then(|v| v.as_str()), Some("9"));
+    }
+
+    /// 上游明确 status_code=0 且真的没有收藏：这是正常空态，不是伪成功。
+    #[test]
+    fn collection_list_accepts_explicit_empty() {
+        let body = json!({ "status_code": 0, "aweme_list": null });
+        let list = collection_list_from_body(&body, "").expect("status 0 means genuine empty");
+        assert!(list.is_empty());
+    }
+
+    /// GET 打 listcollection 时会回 `Unsupported path(Janus)`（无 status_code），
+    /// 以前被 `unwrap_or_default()` 压成空列表，用户看到的却是「没有可下载的收藏」。
+    #[test]
+    fn collection_list_reports_missing_list_without_status_code() {
+        let body = json!({ "message": "Unsupported path(Janus)" });
+        let err = collection_list_from_body(&body, "").expect_err("must not look like empty");
+        let text = err.to_string();
+        assert!(text.contains("收藏作品"), "unexpected: {text}");
+        assert!(text.contains("未返回列表"), "unexpected: {text}");
+    }
+
+    #[test]
+    fn collection_list_prefers_nested_when_status_code_non_zero() {
+        let body = json!({
+            "status_code": 5,
+            "aweme_list": null,
+            "data": [{ "aweme_info": { "aweme_id": "7" } }],
+        });
+        let list = collection_list_from_body(&body, "").expect("data wins over status_code");
+        assert_eq!(list.len(), 1);
+    }
 }
