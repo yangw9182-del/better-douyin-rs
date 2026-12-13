@@ -756,7 +756,15 @@ export function LiveView() {
   const [rooms, setRooms] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [activeRoom, setActiveRoom] = useState("");
+  // ★ 跨视图跳转：发现视图（`discover-view-BdDiscV1.js`）点「进直播间」时先把
+  // web_rid 寄存在 `window.__bdPendingLiveRoom` 再切到本视图。这里在首次渲染前
+  // 读走并立刻清空 —— 不清空的话，下次进直播 tab 会莫名其妙又跳回同一个房间。
+  const [activeRoom, setActiveRoom] = useState(() => {
+    if (typeof window === "undefined") return "";
+    const pending = String(window.__bdPendingLiveRoom || "").trim();
+    window.__bdPendingLiveRoom = "";
+    return pending;
+  });
   const [categories, setCategories] = useState([]);
   const [categoryId, setCategoryId] = useState("");
   const [keyword, setKeyword] = useState("");

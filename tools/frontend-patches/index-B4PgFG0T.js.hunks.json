@@ -1,9 +1,16 @@
 [
  {
+  "at": 15,
+  "drop": 1,
+  "ins": [
+   "X as ge,L as pe,T as Uo,C as gt,a as Tr,I as Ss,K as xn,b as va,M as Tc,c as Mc,P as Ac,d as Ic,U as Re,S as ks,e as wt,B as Cs,f as zt,F as Es,H as Xt,g as Mr,h as Ie,i as Pc,j as Rc,k as bt,G as Vo,l as tn,m as Bt,n as zo,R as Oc,o as Bo,p as Nt,A as $o,q as $t,r as Ts,s as Lc,t as Ve,u as Dc,v as gr,w as Uc,V as rn,x as Fo,y as Ae,D as ze,z as Ar,E as Vc,J as zc,N as Ho,O as Bc,Q as $c,W as Fc,Y as Hc,Z as Ms,_ as Wc,$ as Ke,a0 as qc,a1 as Wo,a2 as qo,a3 as Nr,a4 as Gc,a5 as Jc,a6 as Kc,a7 as rs,a8 as Yc,a9 as Xc,aa as Qc,ab as Zc,ac as ed,aE}"
+  ]
+ },
+ {
   "at": 1214,
   "drop": 1,
   "ins": [
-   "const wi=[\"home\",\"recommended\",\"downloads\",\"liked\",\"collected\",\"liked-authors\",\"notices\",\"friends-status\",\"live\"],bi=\"dy_last_view\";"
+   "const wi=[\"home\",\"recommended\",\"downloads\",\"liked\",\"collected\",\"liked-authors\",\"notices\",\"friends-status\",\"live\",\"discover\"],bi=\"dy_last_view\";"
   ]
  },
  {
@@ -46,6 +53,14 @@
   ]
  },
  {
+  "at": 3661,
+  "drop": 0,
+  "ins": [
+   "id:\"discover\",label:\"发现\",shortcut:\"E\",group:\"main\"}",
+   ",{"
+  ]
+ },
+ {
   "at": 3673,
   "drop": 0,
   "ins": [
@@ -57,7 +72,7 @@
   "at": 3683,
   "drop": 1,
   "ins": [
-   "home:Pc,recommended:wt,search:Ie,\"friends-status\":zt,user:Re,collected:Mr,liked:Xt,downloads:Es,\"liked-authors\":zt,notices:Cs,link:wt,live:rn,settings:ks}"
+   "home:Pc,recommended:wt,search:Ie,\"friends-status\":zt,user:Re,collected:Mr,liked:Xt,downloads:Es,\"liked-authors\":zt,notices:Cs,link:wt,live:rn,discover:aE,settings:ks}"
   ]
  },
  {
@@ -382,7 +397,9 @@
   "drop": 0,
   "ins": [
    "))),Qw=p.lazy(()=>Oe(()=>import(\"./live-view-BdLiveV1.js\"),[],import.meta.url).then(e=>({",
-   "default:e.LiveView}"
+   "default:e.LiveView}",
+   "))),kw=p.lazy(()=>Oe(()=>import(\"./discover-view-BdDiscV1.js\"),[],import.meta.url).then(e=>({",
+   "default:e.DiscoverView}"
   ]
  },
  {
@@ -395,7 +412,14 @@
    "}",
    ")}",
    ")}",
-   ",\"live\");"
+   ",\"live\");",
+   "case\"discover\":return n.jsx(H.div,{",
+   "...t,transition:r,className:\"p-6\",children:n.jsx(ut,{",
+   "children:n.jsx(kw,{",
+   "}",
+   ")}",
+   ")}",
+   ",\"discover\");"
   ]
  },
  {

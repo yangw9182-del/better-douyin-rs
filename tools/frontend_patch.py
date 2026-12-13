@@ -11,23 +11,24 @@
 | 文件 | 补丁 |
 |---|---|
 | fullscreen-player-BplDyva9.js | +12,102 B |
-| index-B4PgFG0T.js | +6,048 B |
+| index-B4PgFG0T.js | +6,665 B |
 | style-1Xp1QAWt.css | +5,099 B |
 | settings-view-CUJcVxKM.js | +2,079 B |
 | friends-status-view-zKCU_Lgs.js | +733 B |
 
-另有 3 份文件**不在上游构建里**，重建后会整个消失（不会报错，只 404），
+另有 4 份文件**不在上游构建里**，重建后会整个消失（不会报错，只 404），
 由 `EXTRA_FILES` 在 apply 阶段一并复制：
 
 | 文件 | 来源 |
 |---|---|
 | live-view-BdLiveV1.js | 手写的直播视图 ES 模块 |
+| discover-view-BdDiscV1.js | 手写的发现视图 ES 模块（热搜/搜索/精选/社交流/达人） |
 | hls.light.min.js | hls.js 1.7.5 light 版（Apache-2.0），播放 HLS 用 |
 | hls.LICENSE.txt | 上面那份的许可证原文 |
 
-这些补丁撑着 7 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
-`history/read` 官方已看对账、私信重试、带货过滤、毛玻璃 CSS）。**只要前端重建一次，
-它们全部静默消失，而且没有任何报错。**
+这些补丁撑着 9 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
+`history/read` 官方已看对账、私信重试、带货过滤、毛玻璃 CSS、直播视图、发现视图）。
+**只要前端重建一次，它们全部静默消失，而且没有任何报错。**
 
 ## 这个脚本干什么
 
@@ -48,7 +49,7 @@
 
 ## 这还不是终点
 
-真正的修法是把这 7 项功能回植到 `frontend/src/**/*.tsx`，让它由 `vite build` 原生编出来。
+真正的修法是把这 9 项功能回植到 `frontend/src/**/*.tsx`，让它由 `vite build` 原生编出来。
 在那之前，这个脚本保证「重建 + apply」得到的产物与现在线上跑的逐字节相同。
 """
 import argparse
@@ -89,11 +90,13 @@ def load_index():
 # 它们不是「minified 产物上的补丁」，而是**整份手写/第三方的资源**，重建后
 # 会整个消失（不会有报错，只会 404）。所以 apply 阶段必须把它们一起复制过去：
 #   · live-view-BdLiveV1.js —— 直播视图，手写的 ES 模块（不参与构建，见其文件头）；
+#   · discover-view-BdDiscV1.js —— 发现视图（热搜/搜索/精选/社交流/达人），同样手写；
 #   · hls.light.min.js     —— hls.js 1.7.5 的 light UMD 版（Apache-2.0），
 #                             Chromium 桌面版没有原生 HLS，直播间靠它播放；
 #   · hls.LICENSE.txt      —— 上面那份的许可证原文，分发必须带上。
 EXTRA_FILES = [
     "live-view-BdLiveV1.js",
+    "discover-view-BdDiscV1.js",
     "hls.light.min.js",
     "hls.LICENSE.txt",
 ]
