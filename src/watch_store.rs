@@ -254,24 +254,93 @@ pub fn remove_entry(kind: &str, id: &str) -> usize {
 }
 
 /// 清空：`kind` 为空时清掉全部三类。
-pub fn clear(kind: &str) -> usize {
+///
+/// ★ 2026-12-13：**清空之前先把现有文件另存一份**。
+/// 起因是一次真实的误删：`POST /api/local/watch/clear` 带空 body
+/// （`kind` 缺省 = 清空全部）把 1259 条播放记录（合集进度 / 逐集进度 /
+/// 历史）一次性抹掉，而 `write_atomic` 直接覆盖同名文件，磁盘上连一份
+/// 可恢复的中间态都没留下 —— 事后 WinFR 在整盘上也没找到可恢复的副本。
+/// 「清空」本身是用户主动操作，不该被禁止；但它必须是**可后悔**的。
+/// 返回（删掉几条，备份文件路径）。
+///
+/// `removed == 0` 时不动磁盘、也不产生备份文件，路径为 `None`——这样
+/// 前端对空库重复点「清空」不会刷出一堆空备份。
+pub fn clear(kind: &str) -> (usize, Option<PathBuf>) {
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     ensure_loaded(&mut guard);
-    let before = guard.map.len();
+    let targets: Vec<WatchEntry> = select_for_clear(&guard.map, kind)
+        .into_iter()
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return (0, None);
+    }
+    let backup = backup_before_clear(&targets, kind);
     if kind.is_empty() {
         guard.map.clear();
     } else {
         guard.map.retain(|_, v| v.kind != kind);
-        // 清合集顺带清空它的逐集进度（见 `remove_entry` 的说明）。
         if kind == "mix" {
             guard.map.retain(|_, v| v.kind != "mixep");
         }
     }
-    let removed = before - guard.map.len();
-    if removed > 0 {
-        guard.seq += 1;
+    let removed = targets.len();
+    guard.seq += 1;
+    (removed, backup)
+}
+
+/// 算出 `clear(kind)` 会动到哪些条目。抽成纯函数是为了能在单测里直接跑，
+/// 不必碰真实数据目录（`clear` 会走全局单例 + 真文件）。
+fn select_for_clear<'a>(map: &'a HashMap<String, WatchEntry>, kind: &str) -> Vec<&'a WatchEntry> {
+    map.values()
+        .filter(|v| {
+            if kind.is_empty() {
+                true
+            } else if kind == "mix" {
+                // 清合集顺带清空它的逐集进度（见 `remove_entry` 的说明）。
+                v.kind == "mix" || v.kind == "mixep"
+            } else {
+                v.kind == kind
+            }
+        })
+        .collect()
+}
+
+/// 把即将被清掉的条目录成一个可回灌的备份文件：
+/// `<数据目录>/bd_local_watch_v1.json.cleared.<毫秒>.<kind|all>`。
+///
+/// 格式与主文件完全一致（`{"v":1,"t":…,"entries":[…]}`），所以恢复时
+/// 直接改名回 `bd_local_watch_v1.json` 即可，不需要额外工具。
+/// 写失败只记日志、**不阻断清空**：清空是用户点了确认的操作，不能因为
+/// 备份失败就装作没清。返回实际写成的路径（失败为 `None`）。
+fn backup_before_clear(entries: &[WatchEntry], kind: &str) -> Option<PathBuf> {
+    let path = file_path();
+    let suffix = if kind.is_empty() { "all" } else { kind };
+    let backup = path.with_extension(format!("json.cleared.{}.{}", now_ms(), suffix));
+    let shape = FileShape {
+        v: FILE_VERSION,
+        t: now_ms(),
+        entries: entries.to_vec(),
+    };
+    match serde_json::to_string(&shape) {
+        Ok(text) => match std::fs::write(&backup, text.as_bytes()) {
+            Ok(()) => {
+                tracing::info!(
+                    "watch_store: 清空 {suffix} 前已备份 {} 条到 {backup:?}",
+                    entries.len()
+                );
+                Some(backup)
+            }
+            Err(err) => {
+                tracing::warn!("watch_store: 清空前备份失败（{backup:?}）：{err}");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!("watch_store: 清空前序列化失败：{err}");
+            None
+        }
     }
-    removed
 }
 
 /// 列表查询：按 `updated_at` 倒序（最近看的在前）。
@@ -475,14 +544,33 @@ struct ClearBody {
 }
 
 /// `POST /api/local/watch/clear`（body 可选 `{"kind":"mix"}`）
+///
+/// 空 body / 空 `kind` 仍然是「清空全部」——前端「清空全部本机记忆」就是发 `{}`，
+/// 这个语义不能改。但做了两件事让它可后悔、可诊断：
+///   1. 清空之前落一份 `<文件名>.cleared.<ms>.<kind|all>` 备份（见 `clear`）；
+///   2. 响应里回 `backup` 路径，删了多少条就回多少条；
+///   3. `kind` 拼错（比如 `"videos"`）不再假装成功回 `removed:0`，而是明确报错。
 async fn clear_handler(body: Option<Json<ClearBody>>) -> Response {
     let kind = body
         .and_then(|Json(b)| b.kind)
         .unwrap_or_default()
         .trim()
         .to_string();
-    let removed = clear(&kind);
-    Json(json!({ "success": true, "removed": removed, "kind": kind })).into_response()
+    if !kind.is_empty() && !valid_kind(&kind) {
+        return Json(json!({
+            "success": false,
+            "message": format!("kind 必须是 mix / mixep / video / history，或留空清空全部（收到 {kind}）"),
+        }))
+        .into_response();
+    }
+    let (removed, backup) = clear(&kind);
+    Json(json!({
+        "success": true,
+        "removed": removed,
+        "kind": kind,
+        "backup": backup.map(|p| p.to_string_lossy().to_string()),
+    }))
+    .into_response()
 }
 
 /// 前端初始化时可能想先看一眼总量。
@@ -531,5 +619,72 @@ mod tests {
         // 最旧的 a0..a9 应被淘汰
         assert!(!inner.map.contains_key(&key_of("history", "a0")));
         assert!(inner.map.contains_key(&key_of("history", &format!("a{}", MAX_ENTRIES + 9))));
+    }
+
+    fn entry(kind: &str, id: &str) -> WatchEntry {
+        WatchEntry {
+            kind: kind.into(),
+            id: id.into(),
+            title: String::new(),
+            cover: String::new(),
+            index: 0,
+            aweme_id: String::new(),
+            position_ms: 0,
+            duration_ms: 0,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn select_for_clear_empty_kind_takes_everything() {
+        let mut map = HashMap::new();
+        map.insert(key_of("mix", "m1"), entry("mix", "m1"));
+        map.insert(key_of("mixep", "m1|3"), entry("mixep", "m1|3"));
+        map.insert(key_of("video", "v1"), entry("video", "v1"));
+        map.insert(key_of("history", "h1"), entry("history", "h1"));
+        assert_eq!(select_for_clear(&map, "").len(), 4);
+    }
+
+    #[test]
+    fn select_for_clear_mix_takes_mixep_too() {
+        let mut map = HashMap::new();
+        map.insert(key_of("mix", "m1"), entry("mix", "m1"));
+        map.insert(key_of("mixep", "m1|3"), entry("mixep", "m1|3"));
+        map.insert(key_of("video", "v1"), entry("video", "v1"));
+        map.insert(key_of("history", "h1"), entry("history", "h1"));
+        let selected = select_for_clear(&map, "mix");
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|v| v.kind == "mix" || v.kind == "mixep"));
+    }
+
+    #[test]
+    fn select_for_clear_single_kind_leaves_others() {
+        let mut map = HashMap::new();
+        map.insert(key_of("mix", "m1"), entry("mix", "m1"));
+        map.insert(key_of("video", "v1"), entry("video", "v1"));
+        map.insert(key_of("history", "h1"), entry("history", "h1"));
+        let selected = select_for_clear(&map, "video");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].kind, "video");
+    }
+
+    /// 备份文件必须是能直接改名回主文件就生效的形状——
+    /// 这是「可后悔」的唯一保证（2026-12-13 那次误删就栽在无备份上）。
+    #[test]
+    fn clear_backup_roundtrips_through_file_shape() {
+        let mut map = HashMap::new();
+        map.insert(key_of("history", "h1"), entry("history", "h1"));
+        map.insert(key_of("video", "v1"), entry("video", "v1"));
+        let targets: Vec<WatchEntry> = select_for_clear(&map, "").into_iter().cloned().collect();
+        let shape = FileShape {
+            v: FILE_VERSION,
+            t: now_ms(),
+            entries: targets,
+        };
+        let text = serde_json::to_string(&shape).unwrap();
+        let back: FileShape = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.entries.len(), 2);
+        assert!(back.entries.iter().any(|v| v.kind == "history" && v.id == "h1"));
+        assert!(back.entries.iter().any(|v| v.kind == "video" && v.id == "v1"));
     }
 }
