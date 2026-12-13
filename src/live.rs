@@ -1234,10 +1234,6 @@ impl LivePoller {
         }
     }
 
-    pub fn room_id(&self) -> &str {
-        &self.room_id
-    }
-
     /// 拉一批。返回 (消息, 建议等待时长)。
     ///
     /// 服务端会回一个 `wait`（毫秒），参考项目夹到 800..=10000。

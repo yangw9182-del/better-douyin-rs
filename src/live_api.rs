@@ -129,7 +129,7 @@ async fn live_messages(State(state): State<SharedState>, Json(payload): Json<Val
     let web_rid = str_of(&payload, &["web_rid", "webRid", "rid"]);
     let room_id = str_of(&payload, &["room_id", "roomId"]);
     if room_id.is_empty() {
-        return fail("缺少 room_id（先用 /api/live/room 拿到）");
+        return fail("缺少 room_id（先用 /api/live_room 拿到）");
     }
     let client = match client_or_fail(&state).await {
         Ok(c) => c,
