@@ -1159,13 +1159,30 @@ async fn get_author_mixes(State(state): State<SharedState>, Json(payload): Json<
         if resp.needs_auth_action() {
             return auth_error(&resp);
         }
+        // ★ 2026-12-13：会话失效时 `aweme/post` 回 200 + 0 字节（四组 sec_uid
+        // 实测一致）。旧代码 `unwrap_or_default()` 把它压成空列表、`first_page_ok`
+        // 置真，最终回 `success:true, data:[]` —— 用户看到的是「这个作者没有合集」。
+        // 与 `api.rs::user_videos` 同口径：交给 `list_or_error` 判断。
+        let list = match crate::api::list_or_error(
+            &resp.body,
+            "aweme_list",
+            "作者作品",
+            &resp.message(),
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                if pages == 1 {
+                    if let Some(resp) =
+                        crate::api::empty_my_list_login_gap(&client, "该作者的合集").await
+                    {
+                        return resp;
+                    }
+                    return fail(format!("获取作者作品失败: {err}"));
+                }
+                break;
+            }
+        };
         first_page_ok = true;
-        let list = resp
-            .body
-            .get("aweme_list")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
         if list.is_empty() {
             break;
         }
@@ -1601,5 +1618,25 @@ mod mix_empty_tests {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         assert!(message.eq_ignore_ascii_case("blocked"), "调用处据此提前报错");
+    }
+
+    /// `aweme/post` 在会话失效时回 200 + 0 字节，`http::finish` 把它合成这个形状。
+    /// 旧代码在 `get_author_mixes` 里 `unwrap_or_default()`，于是「上游没给数据」
+    /// 变成了 `success:true, data:[]`（= 这个作者没有合集）。
+    #[test]
+    fn author_mixes_empty_body_must_not_be_empty_success() {
+        let body = serde_json::json!({
+            "status_code": 200,
+            "status_msg": "请求失败",
+            "message": "请求失败，请检查 Cookie 或稍后重试"
+        });
+        // 旧路径（裸 and_then(as_array).unwrap_or_default()）会得到空列表：
+        assert!(body.get("aweme_list").and_then(|v| v.as_array()).is_none());
+        // 新路径必须报错，而不是回空列表：
+        let err = crate::api::list_or_error(&body, "aweme_list", "作者作品", "请求失败")
+            .expect_err("0-byte 响应不能当空列表");
+        let text = err.to_string();
+        assert!(text.contains("作者作品"), "unexpected: {text}");
+        assert!(text.contains("200"), "unexpected: {text}");
     }
 }
