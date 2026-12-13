@@ -375,6 +375,35 @@ fn detail_params(aweme_id: &str) -> BTreeMap<String, String> {
     params
 }
 
+/// 从 `notice/` 回包里取出通知原始数组，失败时返回**非空**的错误文案。
+///
+/// 约定（与 `api::list_or_error`、`parse_reply_comments` 同口径）：
+/// - 有 `notice_list_v2` / `notice_list` 数组 → 用它，即使 `status_code` 非零
+///   （上游偶尔在非零状态里也带数据，不该丢掉）；
+/// - 没有数组但 `status_code == 0` → 真的没有通知，返回空列表；
+/// - 非零 `status_code` → 报错，文案必须带上状态码，**上游 `status_msg` 为空时
+///   也不能回空串**（旧实现 `fail(resp.message())` 就会回 `{"message":""}`）；
+/// - 连 `status_code` 都没有 → 请求形态不对，同样报错，不许当成「没有通知」。
+fn notices_list_from_body(body: &Value, message: &str) -> Result<Vec<Value>, String> {
+    for key in ["notice_list_v2", "notice_list"] {
+        if let Some(list) = body.get(key).and_then(|v| v.as_array()) {
+            return Ok(list.clone());
+        }
+    }
+    match body.get("status_code").and_then(|v| v.as_i64()) {
+        Some(0) => Ok(Vec::new()),
+        Some(code) => Err(format!("获取通知失败（status_code={code}）{}", crate::api::status_suffix(message))),
+        // 这里**不**提「登录态失效」：真正的未登录 / 要验证已被调用方的
+        // `needs_auth_action()` 拦走，走到这一步只能是上游回包异常。
+        // 乱说登录态会让前端 `Os()` 命中「登录」而弹「请登录」，
+        // 把用户引去白白重扫一遍码。
+        None => Err(format!(
+            "获取通知失败：上游未返回通知列表（响应缺少 status_code，可能是接口临时异常，请稍后重试）{}",
+            crate::api::status_suffix(message)
+        )),
+    }
+}
+
 /// 通知列表。`notice_list_v2` 是抖音新版结构，字段与 Python 版一致地原样透传。
 async fn get_notices(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let count = payload
@@ -421,17 +450,24 @@ async fn get_notices(State(state): State<SharedState>, Json(payload): Json<Value
             if resp.needs_auth_action() {
                 return auth_error(&resp);
             }
-            let status_code = resp.body.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
-            if status_code != 0 {
-                return fail(resp.message());
-            }
-            let raw = resp
-                .body
-                .get("notice_list_v2")
-                .or_else(|| resp.body.get("notice_list"))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+            // ★ 2026-12-14：原来这里是「status_code != 0 → fail(resp.message())」
+            // 加「列表缺字段 → unwrap_or_default()」。两处都会骗人：
+            // 1. `status_msg` 为空时 `fail("")` 回 `{"success": false, "message": ""}`；
+            //    前端 `p(e.message || "获取通知失败")` 保住了界面不空白，但用户
+            //    只得到一句没有原因的「获取通知失败」，连 status_code 都看不到，
+            //    没法判断是接口临时抽风还是真出事；
+            // 2. 上游回一个没有 `notice_list_v2` 的短残包（别处实测就是
+            //    `{"aweme_list":null}` 这种几十字节形状）在这里被 `unwrap_or_default()`
+            //    压成空数组 → `success:true, notices:[], unread_count:0`；
+            //    前端 `Ax()` 只在 `success` 时写未读徽章，于是「没取到通知」
+            //    被画成「没有新通知」并顺手清掉红点。
+            // 判据与 `api::list_or_error` / `parse_reply_comments` 对齐：
+            // 有数组就用；`status_code` 明确为 0 才算「真的没有通知」；
+            // 其余（非零、或根本没有 `status_code`）一律报错。
+            let raw = match notices_list_from_body(&resp.body, &resp.message()) {
+                Ok(list) => list,
+                Err(message) => return fail(message),
+            };
             // 抖音返回的是原始 notice_list_v2，前端要的是归一化结构，必须整形后再给。
             let (notices, unread) = crate::notices::format_notices(&raw);
             let cursor = resp
@@ -1654,5 +1690,77 @@ mod mix_empty_tests {
         let text = err.to_string();
         assert!(text.contains("作者作品"), "unexpected: {text}");
         assert!(text.contains("200"), "unexpected: {text}");
+    }
+}
+
+#[cfg(test)]
+mod notices_list_tests {
+    use super::*;
+
+    /// 上游 `status_code != 0` 但 `status_msg` 是空串：旧实现 `fail(resp.message())`
+    /// 回的是 `{"success": false, "message": ""}` —— 前端只能退化成「获取通知失败」，
+    /// 连状态码都看不到。新文案必须永远非空且带状态码。
+    #[test]
+    fn non_zero_status_with_blank_message_is_not_blank_error() {
+        let body = serde_json::json!({"status_code": 5, "status_msg": "", "notice_list_v2": null});
+        let err = notices_list_from_body(&body, "").expect_err("非零状态码必须报错");
+        assert!(!err.trim().is_empty(), "错误文案不能是空白");
+        assert!(err.contains("获取通知失败"), "{err}");
+        assert!(err.contains("status_code=5"), "状态码必须带给用户：{err}");
+    }
+
+    /// 连 `status_code` 都没有的短残包（别处实测就是 `{"aweme_list":null}` 这种
+    /// 几十字节形状）：旧实现压成空数组 → `success:true, notices:[]`，前端
+    /// `Ax()` 只在 success 时写未读徽章，「没取到」被画成「没有新通知」。
+    /// 必须报错，且**不能**说成「登录态失效」—— 真未登录已经被调用方的
+    /// `needs_auth_action()` 拦在前面，这么说会让用户白重扫码。
+    #[test]
+    fn missing_status_code_is_rejected_not_empty_success() {
+        let body = serde_json::json!({"aweme_list": null});
+        let err = notices_list_from_body(&body, "").expect_err("缺 status_code 不能当没有通知");
+        assert!(err.contains("未返回通知列表"), "{err}");
+        assert!(!err.contains("登录态"), "别把回包异常说成登录失效：{err}");
+        assert!(!err.contains("重新登录"), "别把回包异常说成登录失效：{err}");
+    }
+
+    /// 上游**给了数组但为空** + 非零 `status_code`：故意仍按成功回空列表。
+    ///
+    /// 这是有意的非对称：键存在说明上游看懂了这次请求、只是没有通知可给；
+    /// 若把它也判失败，一旦上游习惯性用非零状态码表示「没有新通知」，
+    /// 通知页就会常驻一条红色报错、红点也永远清不掉。真正要杀的是
+    /// 「键根本不存在的残包」那种伪成功。
+    #[test]
+    fn present_but_empty_list_is_still_genuinely_empty() {
+        let body = serde_json::json!({"status_code": 5, "notice_list_v2": []});
+        assert!(notices_list_from_body(&body, "").unwrap().is_empty());
+    }
+
+    /// `status_code:0` 且没有列表：这才是真的「没有通知」，必须回空列表而不是报错。
+    #[test]
+    fn zero_status_without_list_is_genuinely_empty() {
+        let body = serde_json::json!({"status_code": 0, "has_more": 0});
+        assert!(notices_list_from_body(&body, "").unwrap().is_empty());
+    }
+
+    /// 有列表就用（上游偶尔在非零状态下也带数据，不丢）。
+    #[test]
+    fn list_with_non_zero_status_is_kept() {
+        let body = serde_json::json!({
+            "status_code": 2,
+            "notice_list_v2": [{"type": 1, "create_time": 1700000000}]
+        });
+        assert_eq!(notices_list_from_body(&body, "").unwrap().len(), 1);
+    }
+
+    /// 旧版字段名 `notice_list` 也要认，上游给的原话（status_msg）要透传。
+    #[test]
+    fn legacy_key_and_upstream_message_are_preserved() {
+        let body = serde_json::json!({"status_code": 0, "notice_list": [{"type": 31}]});
+        assert_eq!(notices_list_from_body(&body, "").unwrap().len(), 1);
+
+        let body = serde_json::json!({"status_code": 3002279, "status_msg": "通知功能已关闭"});
+        let err = notices_list_from_body(&body, "通知功能已关闭").unwrap_err();
+        assert!(err.contains("3002279"), "{err}");
+        assert!(err.contains("通知功能已关闭"), "上游原话要透传：{err}");
     }
 }
