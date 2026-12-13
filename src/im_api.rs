@@ -251,7 +251,8 @@ async fn friend_online_status(
         let mut config = state.config.write().await;
         if config.im_friend_sec_user_ids != sec_user_ids {
             config.im_friend_sec_user_ids = sec_user_ids.clone();
-            let _ = config.save();
+            // 只是缓存，失败不影响这次请求，但要有日志（见 `save_best_effort`）。
+            config.save_best_effort();
         }
     }
 

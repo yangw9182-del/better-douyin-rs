@@ -432,7 +432,8 @@ pub(crate) async fn heal_relation_signer(state: &SharedState) -> bool {
     let in_sync = crate::login_api::signer_matches_cookie(&cfg);
     if in_sync {
         eprintln!("[login] 已从动作代理页自愈关系签名（与 Cookie 同批）");
-        let _ = cfg.save();
+        // 自愈结果要留在磁盘上，否则每次启动都得重新自愈一次。
+        cfg.save_best_effort();
     }
     in_sync
 }
@@ -477,9 +478,14 @@ async fn save_config(State(state): State<SharedState>, Json(payload): Json<Value
                         let nickname = format::str_at(&user, "nickname").to_string();
                         let avatar = format::first_url(&user.get("avatar_thumb").cloned().unwrap_or(Value::Null));
                         upsert_account(&mut cfg, &sec_uid, &nickname, &avatar, cookie, true);
-                        let _ = cfg.save();
+                        // 同上：新 Cookie 必须真的落盘，否则重启后又回到旧会话，
+                        // 而界面上显示「配置已保存」。
+                        let save_err = cfg.save_or_err_text();
                         drop(cfg);
                         *state.client.write().await = Some(client);
+                        if let Some(message) = save_err {
+                            return fail(message);
+                        }
                         return ok(json!({ "success": true, "message": "配置已保存" }));
                     }
                     Err(err) => {
@@ -494,8 +500,14 @@ async fn save_config(State(state): State<SharedState>, Json(payload): Json<Value
         }
     }
 
-    let _ = cfg.save();
+    // ★ 2026-12-13 巡检：这里原来是不看结果的 `let _ = cfg.save();`，
+    // 磁盘写失败也照样回「配置已保存」。`save_or_err_text` 会把失败变成
+    // 可上报的错误文本，下面按失败返回（内存态的改动保留，用户重试即可）。
+    let save_err = cfg.save_or_err_text();
     drop(cfg);
+    if let Some(message) = save_err {
+        return fail(message);
+    }
     // 「SSL 证书校验」「代理」改了就立刻重建客户端；否则用户要重启才生效。
     state.refresh_net().await;
     // 「并发数」同理：换了闸门之后新开始的文件立刻按新上限排队。
@@ -583,7 +595,8 @@ async fn verify_cookie(State(state): State<SharedState>) -> Response {
                 let avatar = format::first_url(&user.get("avatar_thumb").cloned().unwrap_or(Value::Null));
                 let cookie = cfg.cookie.clone();
                 upsert_account(&mut cfg, &sec_uid, &nickname, &avatar, &cookie, true);
-                let _ = cfg.save();
+                // 只是刷新昵称/头像缓存，失败不影响本次校验结论，但要有日志。
+                cfg.save_best_effort();
             }
             ok(json!({
                 "valid": true,
@@ -615,7 +628,8 @@ async fn verify_cookie(State(state): State<SharedState>) -> Response {
                     }
                 }
                 if changed {
-                    let _ = cfg.save();
+                    // 失效标记是界面一致性的依据，落盘失败只记日志（本次结论照常回）。
+                    cfg.save_best_effort();
                 }
             }
             // 关键：把「是哪一类失败」告诉前端。以前这里只有 `valid:false` + 一句
@@ -678,9 +692,13 @@ async fn add_account(State(state): State<SharedState>, Json(payload): Json<Value
             crate::login_api::reconcile_relation_signer(&mut cfg, fresh.as_ref());
             cfg.current_sec_uid = sec_uid.clone();
             cfg.current_user_profile = user;
-            let _ = cfg.save();
+            // 新账号/新 Cookie 必须落盘成功才算「已添加」。
+            let save_err = cfg.save_or_err_text();
             drop(cfg);
             *state.client.write().await = Some(client);
+            if let Some(message) = save_err {
+                return fail(message);
+            }
             ok(json!({ "success": true, "message": "账号已添加", "sec_uid": sec_uid, "nickname": nickname }))
         }
         Err(err) => ok(json!({ "success": false, "message": format!("Cookie 不可用：{err}") })),
@@ -703,10 +721,14 @@ async fn switch_account(State(state): State<SharedState>, Json(payload): Json<Va
     let fresh = crate::login_api::signer_from_cookie_string(&cfg.cookie);
     crate::login_api::reconcile_relation_signer(&mut cfg, fresh.as_ref());
     cfg.current_sec_uid = sec_uid;
-    let _ = cfg.save();
+    // 切换必须落盘：重启后要停在新账号上，不能回落到上一个账号。
+    let save_err = cfg.save_or_err_text();
     let nickname = account.nickname.clone();
     drop(cfg);
     *state.client.write().await = None;
+    if let Some(message) = save_err {
+        return fail(message);
+    }
     // 动作代理窗里还是上一个账号的 Cookie / 页面签名，这里顺手尝试用当前页面
     // 自愈一次（同批才会被采纳，不同批会被 reconcile 拒绝）。
     let heal_state = state.clone();
@@ -732,9 +754,13 @@ async fn delete_account(State(state): State<SharedState>, Query(query): Query<BT
         // 主动清 —— 这里必须显式清掉，否则留下的是上一个账号的签名。
         cfg.relation_signer = None;
     }
-    let _ = cfg.save();
+    // 删除账号必须落盘成功：否则重启后账号「复活」，用户以为已经删掉了。
+    let save_err = cfg.save_or_err_text();
     drop(cfg);
     *state.client.write().await = None;
+    if let Some(message) = save_err {
+        return fail(message);
+    }
     ok(json!({ "success": true, "message": "账号已删除" }))
 }
 

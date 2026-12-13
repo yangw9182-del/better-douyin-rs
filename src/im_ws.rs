@@ -205,7 +205,8 @@ async fn connect_once(state: SharedState) -> anyhow::Result<()> {
             // 一旦 `prime_device_cookies` 哪天连票据一起换了，这里就是下一处
             // 「旧签名给新会话背书」的来源。宁可多调一次。
             crate::login_api::reconcile_relation_signer(&mut cfg, None);
-            let _ = cfg.save();
+            // 补的是设备 Cookie，落盘失败不影响本次私信链路，但要有日志。
+            cfg.save_best_effort();
         }
         // 补齐 Cookie 后重建客户端：signer 必须一起带过去。
         // 这里原来直接丢掉 relation_signer，导致补 cookie 之后 privmsgs 签名材料全空，

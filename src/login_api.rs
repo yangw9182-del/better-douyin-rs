@@ -645,6 +645,7 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
     let nickname = crate::format::str_at(&user, "nickname").to_string();
     let avatar = crate::format::first_url(&user.get("avatar_thumb").cloned().unwrap_or(Value::Null));
 
+    let save_err;
     {
         let mut cfg = state.config.write().await;
         cfg.cookie = cookie;
@@ -665,9 +666,22 @@ async fn status_sync(State(state): State<SharedState>, Json(body): Json<Value>) 
         reconcile_relation_signer(&mut cfg, signer.as_ref());
         let cookie_for_account = cfg.cookie.clone();
         crate::api::upsert_account_pub(&mut cfg, &sec_uid, &nickname, &avatar, &cookie_for_account, true);
-        let _ = cfg.save();
+        save_err = cfg.save_or_err_text();
     }
     *state.client.write().await = Some(client);
+
+    // ★ 2026-12-13 巡检：以前这里不看落盘结果，磁盘写失败照样回 `accepted:true`
+    // 让登录窗自关 —— 用户看到「登录成功」，重启后却是一份没保存的会话。
+    // 现在写失败就回 `accepted:false`，让登录窗继续留在页面上（它每 1.5s 回传一次，
+    // 下轮回传会重试落盘）。
+    if let Some(message) = save_err {
+        emit(&state, "error", &message, false);
+        return ok(json!({
+            "success": false,
+            "accepted": false,
+            "message": message,
+        }));
+    }
 
     // `signer_ready` 指「与 Cookie 同批、可直接用于 ticket-guard 签名」。
     // 不同批时 reconcile 已经把它清掉了，所以这里同时要求 signer 仍然存在。
@@ -911,8 +925,20 @@ async fn verify_status_sync(State(state): State<SharedState>, Json(body): Json<V
             );
         }
     }
-    let _ = cfg.save();
+    // ★ 2026-12-13 巡检：落盘失败时不能回 `accepted:true`（验证子进程会关窗，
+    // 而新会话根本没写进磁盘）。让验证窗继续留着，下次回传重试。
+    let save_err = cfg.save_or_err_text();
     drop(cfg);
+
+    if let Some(message) = save_err {
+        emit(&state, "error", &message, false);
+        return ok(json!({
+            "success": false,
+            "accepted": false,
+            "keep_waiting": true,
+            "message": message,
+        }));
+    }
 
     if user.is_some() {
         *state.client.write().await = Some(client);

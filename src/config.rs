@@ -119,7 +119,7 @@ impl Config {
             Err(_) => Config::default(),
         };
         if Self::purge_auth_tickets_enabled() && cfg.sanitize_auth_tickets() {
-            let _ = cfg.save();
+            cfg.save_best_effort();
         }
         cfg
     }
@@ -185,8 +185,45 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    /// 落盘到指定路径（`save` 的可测版本）。
+    ///
+    /// ★ 2026-12-13 巡检：`save()` 的 `Result` 在 13 个调用点全是 `let _ = cfg.save();`
+    /// —— 一次被吞掉的写失败意味着「设置页提示已保存，重启后设置全丢」。
+    /// 分开成 `save_to` 是为了能在单测里喂一个必定失败的路径，锁住
+    /// 「失败必须变成 Err，不能被吞掉」这条契约。
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        write_json_atomic(path, &serde_json::to_value(self)?)
+    }
+
+    /// 尽力落盘：失败只记日志，不影响当前请求。
+    ///
+    /// 给「配置只是缓存/可重建」的场景用（IM 好友 ID 缓存、设备 Cookie 补齐）。
+    /// 与 `save_or_err_text` 的区别是这里失败不改变返回给用户的结果 ——
+    /// 但**至少留下日志**，不能像原来的 `let _ = cfg.save();` 那样彻底静默。
+    pub fn save_best_effort(&self) {
+        if let Err(err) = self.save_to(&Self::path()) {
+            tracing::warn!("config 落盘失败（尽力而为）: {err}");
+        }
+    }
+
+    /// 落盘，失败时回一句能直接展示给用户的话。
+    ///
+    /// ★ 2026-12-13 巡检：写操作 handler 里全是 `let _ = cfg.save();`。磁盘满、
+    /// 配置文件被别的程序锁住、目录权限变了 —— 任何一种写失败都被吞掉，界面照样
+    /// 回 `success:true, "配置已保存"`，用户重启后发现设置全丢（内存里改过、
+    /// 磁盘上没改）。返回 `Some(msg)` 表示这次没写成，调用方必须把它当失败上报。
+    pub fn save_or_err_text(&self) -> Option<String> {
         let path = Self::path();
-        write_json_atomic(&path, &serde_json::to_value(self)?)
+        match self.save_to(&path) {
+            Ok(()) => None,
+            Err(err) => {
+                tracing::error!("config 落盘失败（{}）: {err}", path.display());
+                Some(format!("配置没能写入磁盘（{}）：{err}", path.display()))
+            }
+        }
     }
 
     pub fn cookie_set(&self) -> bool {
@@ -299,11 +336,53 @@ where
     Ok(value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {    if let Some(parent) = path.parent() {
+pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 落盘成功要真的能读回来（`save_to` 是 `save` 的可测版本）。
+    #[test]
+    fn save_to_writes_a_reloadable_file() {
+        let dir = std::env::temp_dir().join(format!("bd_cfg_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.json");
+        let mut cfg = Config::default();
+        cfg.base_dir = r"D:\下载\测试".to_string();
+        cfg.max_concurrent = 7;
+        cfg.save_to(&path).expect("save_to 必须成功");
+
+        let text = std::fs::read_to_string(&path).expect("文件必须存在");
+        let loaded: Config = serde_json::from_str(&text).expect("必须能反序列化");
+        assert_eq!(loaded.base_dir, cfg.base_dir);
+        assert_eq!(loaded.max_concurrent, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 落盘失败必须变成 Err，不能被 `save()` 的调用点静默吞掉。
+    ///
+    /// 回归锁（2026-12-13）：13 个调用点原来都是 `let _ = cfg.save();`。
+    /// 这里把 path 指到一个**已存在的目录**上：末端的 `rename` 必然失败。
+    #[test]
+    fn save_to_reports_failure_instead_of_swallowing_it() {
+        let dir = std::env::temp_dir().join(format!("bd_cfg_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // 目标本身是目录 → tmp 文件写好后 rename 到目录上会失败。
+        let bad_path = dir.clone();
+        let cfg = Config::default();
+        assert!(
+            cfg.save_to(&bad_path).is_err(),
+            "写到目录路径上必须报错，绝不能回 Ok"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
