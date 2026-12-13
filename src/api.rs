@@ -1552,6 +1552,40 @@ pub(crate) fn list_or_error(
     }
 }
 
+/// 「我的列表」（点赞视频/点赞作者/收藏视频/收藏合集）返回空时，先确认会话还在不在。
+///
+/// ★ 2026-12-13 实测（webSign 纯 HTTP，同一 Cookie、同一分钟内）：
+///
+/// | 请求 | 上游回包 |
+/// | --- | --- |
+/// | `/user/profile/self/` | `status_code:8, "用户未登录"`（323 B） |
+/// | `/aweme/favorite/?sec_user_id=<自己>` | `status_code:0` + `aweme_list:null`，`uid`/`sec_uid` 都是真实值（207 B） |
+/// | `/aweme/favorite/?sec_user_id=<另一个有 46 个点赞的用户>` | 同上，**逐字节一致** |
+///
+/// 会话失效后 `favorite` 用 `status_code:0` + 空列表表达「没给你数据」，与「这个
+/// 用户确实没点过赞」的响应无法区分，`list_or_error` 单看 body 只能判成正常空
+/// （`favorite_with_real_sec_uid_and_empty_list_is_ok` 那条测试锁的就是这个语义）。
+/// 但同一个 Cookie 下 `profile/self` 明说未登录、`verify_cookie` 正在提示
+/// 「登录已失效」，两边自相矛盾 —— 用户看到的是「我的点赞是空的」。
+///
+/// 所以：**只有列表为空**时才补一次 `check_cookie`，会话确实失效就回 `need_login`。
+/// 有数据零额外开销。要验证 / 被风控 / 网络失败不在这里下结论，仍按空列表返回，
+/// 由既有链路提示。
+fn empty_my_list_needs_login(state: &http::CookieState) -> bool {
+    matches!(state, http::CookieState::NotLoggedIn)
+}
+
+pub(crate) async fn empty_my_list_login_gap(client: &DouyinClient, what: &str) -> Option<Response> {
+    if !empty_my_list_needs_login(&http::check_cookie(client).await) {
+        return None;
+    }
+    Some(ok(json!({
+        "success": false,
+        "need_login": true,
+        "message": format!("请先登录后查看{what}（当前登录已失效，上游不会返回列表）"),
+    })))
+}
+
 /// 点赞列表必须指明「谁」的点赞。上游对缺省 `sec_user_id` 的响应是
 /// `{"aweme_list":null}`（19 字节、无 status_code），任何登录态都一样。
 ///
@@ -1609,6 +1643,11 @@ async fn liked_videos(State(state): State<SharedState>, Json(payload): Json<Valu
         Ok(list) => list,
         Err(err) => return fail(err.to_string()),
     };
+    if list.is_empty() {
+        if let Some(resp) = empty_my_list_login_gap(&client, "点赞视频").await {
+            return resp;
+        }
+    }
     let videos: Vec<Value> = list.iter().filter_map(|a| format::recommended_video(a)).collect();
     ok(json!({
         "success": true,
@@ -1653,6 +1692,11 @@ async fn liked_authors(State(state): State<SharedState>, Json(payload): Json<Val
         Ok(list) => list,
         Err(err) => return fail(err.to_string()),
     };
+    if list.is_empty() {
+        if let Some(resp) = empty_my_list_login_gap(&client, "点赞作者").await {
+            return resp;
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut authors = Vec::new();
     for aweme in &list {
@@ -1724,6 +1768,11 @@ async fn collected_videos(State(state): State<SharedState>, Json(payload): Json<
         }
     }
     let videos: Vec<Value> = raw.iter().filter_map(|a| format::recommended_video(a)).collect();
+    if videos.is_empty() {
+        if let Some(resp) = empty_my_list_login_gap(&client, "收藏视频").await {
+            return resp;
+        }
+    }
     ok(json!({
         "success": true,
         "data": videos,
@@ -3086,5 +3135,22 @@ mod list_body_tests {
         assert!(list_or_error(&body, "aweme_list", "用户作品", "")
             .unwrap()
             .is_empty());
+    }
+
+    /// 只有「明确未登录」才把空列表改判成需要登录；要验证 / 被风控 / 网络失败 /
+    /// 会话有效都不能动原来的空列表语义（否则「这个人真的没点过赞」会变成报错）。
+    #[test]
+    fn only_not_logged_in_redirects_empty_my_list_to_login() {
+        assert!(empty_my_list_needs_login(&http::CookieState::NotLoggedIn));
+        assert!(!empty_my_list_needs_login(&http::CookieState::NeedVerify));
+        assert!(!empty_my_list_needs_login(&http::CookieState::Blocked(
+            "Blocked by ArgusSecurityPlugin".into()
+        )));
+        assert!(!empty_my_list_needs_login(&http::CookieState::Failed(
+            "timeout".into()
+        )));
+        assert!(!empty_my_list_needs_login(&http::CookieState::Valid(
+            serde_json::json!({"nickname": "小水怪"})
+        )));
     }
 }

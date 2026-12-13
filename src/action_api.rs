@@ -689,6 +689,15 @@ async fn get_collected_mixes(
                     })
                 })
                 .collect();
+            if items.is_empty() {
+                // 空列表还要排掉「会话失效」：`mix/listcollection` 在未登录时也可能
+                // 回不出数据，而 `favorite`/`listcollection` 这类接口会话失效时的
+                // 空响应与真实空列表无法区分（见 api.rs 的 empty_my_list_login_gap）。
+                if let Some(resp) = crate::api::empty_my_list_login_gap(&client, "收藏合集").await
+                {
+                    return resp;
+                }
+            }
             ok(json!({
                 "success": true,
                 "data": items,
