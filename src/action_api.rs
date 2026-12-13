@@ -603,56 +603,92 @@ async fn get_collected_mixes(
     let mut params = BTreeMap::new();
     params.insert("cursor".into(), cursor.to_string());
     params.insert("count".into(), count.to_string());
+    // ★ 2026-12-13：**必须带 sec_user_id，且必须带收藏页 Referer**。实测这四种形态
+    // （同一 Cookie、webSign 签名、同一秒内连打）：
+    // | 参数 | 上游回包 |
+    // | --- | --- |
+    // | 无 sec_user_id + 无 Referer | `status_code:0, status_msg:"blocked"`（115 B） |
+    // | 无 sec_user_id + 有 Referer | `status_code:5, "参数不合法"`（113 B） |
+    // | 有 sec_user_id + 有 Referer | `status_code:3002279, "该用户已将收藏列表设为私密…"`（136 B） |
+    // 旧代码两样都没有，拿到的正好是最坏的那一种：`status_code:0` + `mix_infos:null`
+    // → `.unwrap_or_default()` → `success:true, data:[]`
+    // → 用户看到「你没有收藏任何合集」，其实连请求都没被上游认真处理。
+    // 对齐 web 端：收藏合集是「我自己的」，sec_user_id 用当前登录账号（与 `my_sec_uid`
+    // 同口径），Referer 用收藏页那条（Python 版 `mix_service.py` 也是这条）。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    if !current_sec_uid.is_empty() {
+        params.insert("sec_user_id".into(), current_sec_uid);
+    }
+    let headers = [(
+        "Referer",
+        "https://www.douyin.com/user/self?from_tab_name=main&showTab=favorite_collection",
+    )];
 
     match client
-        .get("/aweme/v1/web/mix/listcollection/", params, &[], None, 3)
+        .get("/aweme/v1/web/mix/listcollection/", params, &headers, None, 3)
         .await
     {
         Ok(resp) => {
             if resp.needs_auth_action() {
                 return auth_error(&resp);
             }
-            let items: Vec<Value> = resp
+            let raw = match resp
                 .body
                 .get("mix_infos")
                 .or_else(|| resp.body.get("mix_list"))
                 .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .map(|mix| {
-                            // ★ 2026-12-02 Bug 1：这里原来只发 `cover` / `statistics` 两个名字，
-                            // 而前端 CollectedMixItem 读的是 `cover_url` / `statis` / `author` /
-                            // `update_time` / `mix_type`。字段名对不上 → statis 恒为 undefined →
-                            // episodeCount=0 → 每张合集卡封面都落到 fallback 文案「收藏合集」，
-                            // 一屏十几张全一样，用户看到的就是「合集角标重复」。
-                            // 同时这里原先只发 6 个字段，作者/更新时间/类型全丢。
-                            // 统一对齐 get_author_mixes 的契约：双份别名 + 完整字段。
-                            let cover =
-                                crate::format::first_url(mix.get("cover_url").unwrap_or(&Value::Null));
-                            // listcollection 上游对收藏合集恒不返回 statis（实测全 {}），
-                            // 但 mix_info 里可能带 `statis`；两处都试，仍为空时下面是空对象。
-                            let statis = mix
-                                .get("statis")
-                                .or_else(|| mix.get("statistics"))
-                                .cloned()
-                                .unwrap_or(json!({}));
-                            json!({
-                                "mix_id": crate::format::str_at(mix, "mix_id"),
-                                "mix_name": crate::format::str_at(mix, "mix_name"),
-                                "cover": cover,
-                                "cover_url": cover,
-                                "desc": crate::format::str_at(mix, "desc"),
-                                "statis": statis,
-                                "statistics": statis,
-                                "author": mix.get("author").cloned().unwrap_or(json!({})),
-                                "create_time": mix.get("create_time").cloned().unwrap_or(Value::from(0)),
-                                "update_time": mix.get("update_time").cloned().unwrap_or(Value::from(0)),
-                                "mix_type": mix.get("mix_type").cloned().unwrap_or(Value::from(0)),
-                            })
-                        })
-                        .collect()
+            {
+                Some(list) => list.clone(),
+                // 没有数组：先挡掉「上游根本没认这次请求」的那种伪 0。
+                None if resp.message().eq_ignore_ascii_case("blocked") => {
+                    return fail("获取收藏合集失败：上游拒绝了该请求（签名/Referer 不匹配）");
+                }
+                // 其余交给统一分档：`status_code:0` + 无列表 = 真的没有收藏合集；
+                // `3002279`（收藏列表设为私密）/`5`（参数不合法）必须报错。
+                None => match crate::api::list_or_error(
+                    &resp.body,
+                    "mix_infos",
+                    "收藏合集",
+                    &resp.message(),
+                ) {
+                    Ok(list) => list,
+                    Err(err) => return fail(err.to_string()),
+                },
+            };
+            let items: Vec<Value> = raw
+                .iter()
+                .map(|mix| {
+                    // ★ 2026-12-02 Bug 1：这里原来只发 `cover` / `statistics` 两个名字，
+                    // 而前端 CollectedMixItem 读的是 `cover_url` / `statis` / `author` /
+                    // `update_time` / `mix_type`。字段名对不上 → statis 恒为 undefined →
+                    // episodeCount=0 → 每张合集卡封面都落到 fallback 文案「收藏合集」，
+                    // 一屏十几张全一样，用户看到的就是「合集角标重复」。
+                    // 同时这里原先只发 6 个字段，作者/更新时间/类型全丢。
+                    // 统一对齐 get_author_mixes 的契约：双份别名 + 完整字段。
+                    let cover =
+                        crate::format::first_url(mix.get("cover_url").unwrap_or(&Value::Null));
+                    // listcollection 上游对收藏合集恒不返回 statis（实测全 {}），
+                    // 但 mix_info 里可能带 `statis`；两处都试，仍为空时下面是空对象。
+                    let statis = mix
+                        .get("statis")
+                        .or_else(|| mix.get("statistics"))
+                        .cloned()
+                        .unwrap_or(json!({}));
+                    json!({
+                        "mix_id": crate::format::str_at(mix, "mix_id"),
+                        "mix_name": crate::format::str_at(mix, "mix_name"),
+                        "cover": cover,
+                        "cover_url": cover,
+                        "desc": crate::format::str_at(mix, "desc"),
+                        "statis": statis,
+                        "statistics": statis,
+                        "author": mix.get("author").cloned().unwrap_or(json!({})),
+                        "create_time": mix.get("create_time").cloned().unwrap_or(Value::from(0)),
+                        "update_time": mix.get("update_time").cloned().unwrap_or(Value::from(0)),
+                        "mix_type": mix.get("mix_type").cloned().unwrap_or(Value::from(0)),
+                    })
                 })
-                .unwrap_or_default();
+                .collect();
             ok(json!({
                 "success": true,
                 "data": items,
@@ -1489,5 +1525,72 @@ mod mix_empty_tests {
             "comments": [{"cid": "r1", "text": "照样能显示"}]
         });
         assert_eq!(parse_reply_comments(&body, "").unwrap().len(), 1);
+    }
+
+    /// 收藏合集：不传 `sec_user_id` 时上游回的就是这个 113 字节的「参数不合法」
+    /// （2026-12-13 真机实测，逐字照抄）。旧代码 `.unwrap_or_default()` →
+    /// `success:true, data:[]`，用户以为「我没有收藏任何合集」。
+    #[test]
+    fn collected_mixes_without_sec_user_id_is_rejected() {
+        let body = serde_json::json!({
+            "log_pb": {"impr_id": "202612131343155682166C847C7F01E04C"},
+            "mix_infos": null,
+            "status_code": 5,
+            "status_msg": "参数不合法"
+        });
+        let err = crate::api::list_or_error(&body, "mix_infos", "收藏合集", "参数不合法")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("收藏合集"), "{err}");
+        assert!(err.contains("status_code=5"), "{err}");
+    }
+
+    /// 收藏列表被设为私密：上游 `status_code:3002279` + 明确文案（实测逐字照抄）。
+    /// 这条必须把平台原话带给用户，不能继续回空列表。
+    #[test]
+    fn collected_mixes_private_is_rejected_with_reason() {
+        let body = serde_json::json!({
+            "log_pb": {"impr_id": "202612131343161F105327383BE76CAB1A"},
+            "mix_infos": null,
+            "status_code": 3002279,
+            "status_msg": "该用户已将收藏列表设为私密，收藏的内容不可见"
+        });
+        let err = crate::api::list_or_error(&body, "mix_infos", "收藏合集",
+                                            "该用户已将收藏列表设为私密，收藏的内容不可见")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("3002279"), "{err}");
+        assert!(err.contains("私密"), "要把上游原话带给用户：{err}");
+    }
+
+    /// 真的没有收藏合集：`status_code:0` + 空数组 = 正常空，不能报错。
+    #[test]
+    fn collected_mixes_empty_is_ok() {
+        let body = serde_json::json!({"status_code": 0, "mix_infos": [], "has_more": 0});
+        assert!(crate::api::list_or_error(&body, "mix_infos", "收藏合集", "")
+            .unwrap()
+            .is_empty());
+    }
+
+    /// 缺 sec_user_id **且**缺收藏页 Referer 时上游回的是
+    /// `{"mix_infos":null,"status_code":0,"status_msg":"blocked"}`（115 B，实测逐字照抄）。
+    /// 这是最坏的一种：`status_code:0` 让 `list_or_error` 判成「正常空列表」。
+    #[test]
+    fn collected_mixes_blocked_must_not_be_empty_success() {
+        let body = serde_json::json!({
+            "log_pb": {"impr_id": "202612131345397E817303C9E9AEEFD05F"},
+            "mix_infos": null,
+            "status_code": 0,
+            "status_msg": "blocked"
+        });
+        // list_or_error 单看 body 会判成空列表，所以调用处必须先用 status_msg 挡掉。
+        assert!(crate::api::list_or_error(&body, "mix_infos", "收藏合集", "blocked")
+            .unwrap()
+            .is_empty());
+        let message = body
+            .get("status_msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(message.eq_ignore_ascii_case("blocked"), "调用处据此提前报错");
     }
 }

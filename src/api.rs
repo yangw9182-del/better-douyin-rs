@@ -1531,7 +1531,7 @@ async fn recommended_feed(State(state): State<SharedState>, Json(payload): Json<
 /// 与登录态无关，是**确定的参数缺陷**；`listcollection` 的 `status_code:5` 是在
 /// 会话已失效时测到的，无法区分「参数不对」还是「未登录」，所以这里只统一成
 /// 「上游没给 0 且没列表 ⇒ 报错」，不臆断成因。
-fn list_or_error(
+pub(crate) fn list_or_error(
     body: &Value,
     key: &str,
     what: &str,
