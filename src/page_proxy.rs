@@ -2184,7 +2184,7 @@ pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
     if status != 200 {
         return Err(format!("页面请求返回 HTTP {status}"));
     }
-    let body_text = body_str(&parsed);
+    let body_text = require_non_empty_body(&parsed)?;
     // 成功判定只看能否解析出 status_code==0；解析不出也当成功（接口返回体可能精简）。
     match serde_json::from_str::<Value>(&body_text) {
         Ok(v) => {
@@ -2251,7 +2251,7 @@ pub async fn page_post_json(url: &str, body_json: &str) -> Result<Value, String>
     if status != 200 {
         return Err(format!("页面请求返回 HTTP {status}"));
     }
-    let body_text = body_str(&parsed);
+    let body_text = require_non_empty_body(&parsed)?;
     match serde_json::from_str::<Value>(&body_text) {
         Ok(v) => Ok(v),
         Err(_) => Ok(json!({ "raw": body_text })),
@@ -2494,6 +2494,20 @@ fn http_status(v: &Value) -> Option<u16> {
 
 fn body_str(v: &Value) -> String {
     v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+/// 取出回包 body，**空体直接判失败**。
+///
+/// ★ 2026-12-13 巡检：`history_write` / `page_post_json` 原来是「HTTP 200 就算成功」，
+/// 空 body 会被包成 `{"raw":""}` 回 `Ok`。一个 200 + 0 字节的响应（中间层吞掉内容、
+/// 页面首帧被中止、上游错误页）因此被上层当成「写成功了」。
+/// 抽成函数是为了能在单测里锁住这条契约（不需要真的跑页面）。
+fn require_non_empty_body(v: &Value) -> Result<String, String> {
+    let text = body_str(v);
+    if text.trim().is_empty() {
+        return Err("页面请求返回 200 但响应体为空（未确认写入结果）".to_string());
+    }
+    Ok(text)
 }
 
 fn error_msg(v: &Value) -> String {
@@ -3107,6 +3121,23 @@ mod tests {
     fn gate_accepts_only_full_success() {
         let probe = json!({"st": 0, "has_user": true, "status_msg": ""});
         assert!(gate_verdict(0, true, &probe).is_ok());
+    }
+
+    /// HTTP 200 + 空 body 必须判失败，不能当成「写成功了」。
+    ///
+    /// 回归锁（2026-12-13）：`history_write` / `page_post_json` 原来是
+    /// 「HTTP 200 就 Ok」，空 body 也会被包成 `{"raw":""}` 往上回。
+    #[test]
+    fn empty_page_body_is_not_success() {
+        // 真正的空体：字段缺失 / 空串 / 只有空白。
+        assert!(require_non_empty_body(&json!({})).is_err());
+        assert!(require_non_empty_body(&json!({ "body": "" })).is_err());
+        assert!(require_non_empty_body(&json!({ "body": "  \n\t " })).is_err());
+        // 非空就照常返回原文（后面按 status_code 判定）。
+        assert_eq!(
+            require_non_empty_body(&json!({ "body": "{\"status_code\":0}" })).unwrap(),
+            "{\"status_code\":0}"
+        );
     }
 
     #[test]

@@ -197,13 +197,20 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
         Err(message) => {
             // ★ 2026-12-12：代理窗没跑时不再「静默丢弃」，而是攒进补报队列。
             // 这样用户播过的每一条最终都会进官方历史，同时不违反「窗口按需起」。
+            //
+            // ★ 2026-12-13 巡检：`page_proxy` 现在把「HTTP 200 + 空 body」判成失败
+            // （见 §3.102）。这类失败是**瞬时**的（冷启首帧、中间层吞内容），
+            // 代理窗明明在跑也值得再发一次 —— 否则那条播放记录就此丢掉，
+            // 而用户以为「已经同步到官方历史了」。所以空体失败也入队。
+            let transient = message.contains("响应体为空");
             let already_running = page_proxy::page_target_ws_blocking().is_some();
-            if !already_running {
+            let queued = !already_running || transient;
+            if queued {
                 enqueue(body);
             }
             Json(json!({
                 "success": false,
-                "queued": !already_running,
+                "queued": queued,
                 "message": message,
             }))
             .into_response()

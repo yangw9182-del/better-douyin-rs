@@ -630,21 +630,48 @@ async fn mark_friend_read(State(state): State<SharedState>, Json(payload): Json<
     }
     let body_text = body.to_string();
     match crate::page_proxy::page_post_json(url, &body_text).await {
-        Ok(v) => {
-            let err = v
-                .get("msg_ids_resp")
-                .and_then(|x| x.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|x| x.get("err_code"))
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0);
-            if err != 0 {
-                fail(format!("已读上报被拒绝 err_code={err}"))
-            } else {
-                ok(json!({ "success": true, "detail": v }))
-            }
-        }
+        Ok(v) => match read_receipt_verdict(&v) {
+            Ok(()) => ok(json!({ "success": true, "detail": v })),
+            Err(message) => fail(message),
+        },
         Err(err) => fail(format!("已读上报失败: {err}")),
+    }
+}
+
+/// 判定 `msg_read_switch` 的回包是否**真的生效**。
+///
+/// ★ 2026-12-13 巡检：这里原来写的是
+///   `msg_ids_resp[0].err_code.unwrap_or(0)`
+/// —— 只要回包里**没有** `msg_ids_resp`（空 body、HTTP 200 的错误页、上游换了
+/// 字段名）就当作 `err_code = 0`，回 `success:true`。用户看到「已读已同步」，
+/// 实际网页端红点还在。
+/// 现在必须真的看到 `msg_ids_resp` 数组（且非空）、里面带 `err_code`，才承认成功。
+/// 抽成纯函数是为了能单测这条判据（不需要真的跑代理窗）。
+fn read_receipt_verdict(v: &Value) -> Result<(), String> {
+    let Some(first) = v
+        .get("msg_ids_resp")
+        .and_then(|x| x.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        let raw = v
+            .get("raw")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        return Err(format!(
+            "已读上报未获确认：回包里没有 msg_ids_resp（原始回包：{}）",
+            if raw.is_empty() { "<空>" } else { raw.as_str() }
+        ));
+    };
+    match first.get("err_code").and_then(|x| x.as_i64()) {
+        Some(0) => Ok(()),
+        Some(err) => Err(format!("已读上报被拒绝 err_code={err}")),
+        None => {
+            let raw = v.to_string().chars().take(200).collect::<String>();
+            Err(format!("已读上报未获确认：msg_ids_resp 里没有 err_code（{raw}）"))
+        }
     }
 }
 
@@ -805,4 +832,29 @@ fn dev_routes_enabled() -> bool {
         std::env::var("BD_DEV").ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 已读上报：回包里没有 `msg_ids_resp` 不能算成功。
+    ///
+    /// 回归锁（2026-12-13）：原来 `unwrap_or(0)` 把「上游没给确认」读成
+    /// `err_code=0`，于是空回包 / 200 错误页都回 `success:true`。
+    #[test]
+    fn read_receipt_requires_confirmation() {
+        // 空回包（page_post_json 解不出 JSON 时包成 raw）。
+        assert!(read_receipt_verdict(&json!({ "raw": "" })).is_err());
+        // 完全没有 msg_ids_resp 字段。
+        assert!(read_receipt_verdict(&json!({ "msg_ids": [] })).is_err());
+        // 数组为空。
+        assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [] })).is_err());
+        // 元素里没有 err_code。
+        assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [{ "msg_id": 1 }] })).is_err());
+        // 明确被拒。
+        assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [{ "err_code": 5 }] })).is_err());
+        // 真正确认。
+        assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [{ "err_code": 0 }] })).is_ok());
+    }
 }
