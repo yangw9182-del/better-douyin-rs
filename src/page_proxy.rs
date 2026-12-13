@@ -65,8 +65,17 @@ fn base_query(fp: Option<&PageFingerprint>) -> String {
 }
 
 /// 从 9233 的 /json/list 找一个 douyin.com 页面 target 的 WebSocket 地址。
+///
+/// ★ 2026-12-13：原来用 `reqwest::get`（默认无超时）。CDP 的 HTTP 端点在页面
+/// 被导航/忙住时会迟迟不回包，于是 `ws_or_spawn` → `ensure_action_proxy` 整条
+/// 路径都能无限期挂住，且没有任何日志。同步版 `page_target_ws_blocking` 一直
+/// 带 5s 超时，这里补齐成一致行为。
 pub async fn page_target_ws() -> Option<String> {
-    let resp = reqwest::get("http://127.0.0.1:9233/json/list").await.ok()?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client.get("http://127.0.0.1:9233/json/list").send().await.ok()?;
     let list: Vec<Value> = resp.json().await.ok()?;
     find_target_ws(&list)
 }
@@ -140,7 +149,8 @@ pub async fn read_relation_signer() -> Option<Value> {
 /// 向 CDP 页面依次发多条命令（每条独立 id），返回与输入同序的 result 列表。
 ///
 /// 用于「不重开连接就能读 Cookie / 写 Cookie / 发请求」的组合动作。
-async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {    use futures_util::{SinkExt, StreamExt};
+async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    use futures_util::SinkExt;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("CDP 连接失败: {e}"))?;
@@ -154,11 +164,15 @@ async fn cdp_batch(ws_url: &str, calls: &[(String, Value)]) -> Result<Vec<Value>
     }
     let mut out: Vec<Option<Value>> = vec![None; calls.len()];
     let mut remaining = calls.len();
-    while let Some(frame) = ws.next().await {
-        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
-        let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
-            continue;
+    loop {
+        // ★ 2026-12-13：同 `eval_in_page` —— 无时限读帧会让整条链路永久挂起
+        // （`ensure_session` 的补种、`Network.getCookies` 都走这里）。
+        let Some(text) = cdp_next_frame(&mut ws, "batch").await? else {
+            break;
         };
+        if text.is_empty() {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
@@ -1139,9 +1153,57 @@ async fn eval_with_cors_override_once(
 }
 
 
+/// 等 CDP 回包的上限。
+///
+/// ★★ 2026-12-13 实测根因：`eval_in_page` 原来是 `while let Some(frame) = ws.next().await`
+/// —— **完全没有时限**。CDP 的 `params.timeout` 只约束同步求值，**不约束
+/// `awaitPromise`**：实测给主窗发一个永不 settle 的 Promise（`await new Promise(()=>{})`，
+/// 同样带 `"timeout":30000`、`awaitPromise:true`），75 秒过去**一个字节都没回**。
+///
+/// 后果（用户可见，实测复现）：页面里任何一次 fetch 永远不返回（文档被导航顶掉、
+/// 页面内部把请求挂住），`ws.next()` 就永久挂起 —— 对应 HTTP 请求永不结束、
+/// 也不打任何日志。实测 `/api/user_videos` 带合法 sec_uid 重试 180/240/300/380/
+/// 420/600/700s **全部超时**，同时段 `/api/get_comments`、`/api/recommended_feed`、
+/// `/api/video_detail` 都在 0.2~1.7s 内正常返回（所以不是全局锁），
+/// `bd_app.err` 在整个挂起期间只有 `[login] poll` 行、没有一行 `[user_videos]`/
+/// `[page_proxy]`；而同一时刻我用独立的 CDP 连接 fetch 同一个 URL 只要 397ms。
+/// 重启应用后同一个请求 14.1s 就成功（`via:"page"`）—— 纯属挂起状态没被打破。
+///
+/// 20s 的取值：门禁自测本身是真网络请求（冷启时 1~2s），写请求最慢的私信建会话也
+/// 在 10s 内；20s 足够覆盖所有正常路径，又远短于用户能忍受的「点了没反应」。
+/// 超时是**终态**（见 `is_transient_cdp_error`），所以单次页面调用最多 20s 就返回，
+/// 不会再出现「挂起 700s、日志一个字都没有」。
+const CDP_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 等 CDP 回包，超时即报错。超时**故意不算瞬态**（见 `is_transient_cdp_error`）：
+/// 「这次没等到回包」无法判断那条 fetch 到底发出去没有，重发非幂等写请求就会重复提交。
+///
+/// 返回 `Ok(None)` = 连接正常关闭；`Ok(Some(""))` = 非文本帧（心跳/pong），
+/// 调用方跳过即可。
+async fn cdp_next_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    what: &str,
+) -> Result<Option<String>, String> {
+    use futures_util::StreamExt;
+    match tokio::time::timeout(CDP_EVAL_TIMEOUT, ws.next()).await {
+        Err(_) => Err(format!(
+            "CDP 等待回包超时（{}s，{what}）",
+            CDP_EVAL_TIMEOUT.as_secs()
+        )),
+        Ok(None) => Ok(None),
+        Ok(Some(frame)) => match frame {
+            Err(e) => Err(format!("CDP 读帧失败: {e}")),
+            Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => Ok(Some(text.to_string())),
+            Ok(_) => Ok(Some(String::new())),
+        },
+    }
+}
+
 /// 向 CDP 页面发一条 Runtime.evaluate（awaitPromise），返回（可能是 error）的 result。
 async fn eval_in_page(ws_url: &str, expression: &str) -> Result<Value, String> {
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::SinkExt;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("CDP 连接失败: {e}"))?;
@@ -1160,29 +1222,31 @@ async fn eval_in_page(ws_url: &str, expression: &str) -> Result<Value, String> {
     ))
     .await
     .map_err(|e| format!("CDP 发送失败: {e}"))?;
-    while let Some(frame) = ws.next().await {
-        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
-            let v: Value = serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
-            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                if let Some(err) = v.get("error") {
-                    return Err(format!("CDP error: {err}"));
-                }
-                let result = v.get("result").cloned().unwrap_or(Value::Null);
-                // 页面脚本抛异常时 result 里带 exceptionDetails
-                if result.get("exceptionDetails").is_some() {
-                    return Err(format!("页面脚本异常: {result}"));
-                }
-                return Ok(result);
+    loop {
+        let Some(text) = cdp_next_frame(&mut ws, "Runtime.evaluate").await? else {
+            return Err("CDP 连接提前关闭".into());
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
+        if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+            if let Some(err) = v.get("error") {
+                return Err(format!("CDP error: {err}"));
             }
+            let result = v.get("result").cloned().unwrap_or(Value::Null);
+            // 页面脚本抛异常时 result 里带 exceptionDetails
+            if result.get("exceptionDetails").is_some() {
+                return Err(format!("页面脚本异常: {result}"));
+            }
+            return Ok(result);
         }
     }
-    Err("CDP 连接提前关闭".into())
 }
 
 /// 通用 CDP 命令（幂等、无副作用的网络层命令用，如 Network.setCookie）。
 async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, String> {
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::SinkExt;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("CDP 连接失败: {e}"))?;
@@ -1192,20 +1256,24 @@ async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, St
     ))
     .await
     .map_err(|e| format!("CDP 发送失败: {e}"))?;
-    while let Some(frame) = ws.next().await {
-        let frame = frame.map_err(|e| format!("CDP 读帧失败: {e}"))?;
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
-            let v: Value =
-                serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
-            if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                if let Some(err) = v.get("error") {
-                    return Err(format!("CDP error: {err}"));
-                }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+    loop {
+        // ★ 2026-12-13：与 `eval_in_page` 同一处缺陷 —— 无时限的 `ws.next()`。
+        // 这里只是 `Network.*` 之类的控制命令，正常几十毫秒就回；卡住就说明
+        // 那条 CDP 连接已经死了，必须超时报错而不是永久挂起。
+        let Some(text) = cdp_next_frame(&mut ws, method).await? else {
+            return Err("CDP 连接提前关闭".into());
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("CDP 响应解析失败: {e}"))?;
+        if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+            if let Some(err) = v.get("error") {
+                return Err(format!("CDP error: {err}"));
             }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
         }
     }
-    Err("CDP 连接提前关闭".into())
 }
 
 /// 这些错误说明「代理页没登录」——只有明确的未登录信号才算，不能把
@@ -1697,6 +1765,12 @@ async fn wait_page_quiescent(ws: &str, budget: std::time::Duration, need: u32) -
 /// 不能重试（否则会把真正的风控响应重放成更多可疑请求）。
 fn is_transient_cdp_error(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
+    // ★ 2026-12-13：**故意不把「CDP 等待回包超时」算成瞬态**。
+    //
+    // 超时意味着「我不知道页面里那条 fetch 到底发出去没有」；重发一条非幂等的
+    // 写请求（发私信、发评论）就可能变成重复提交。所以超时一律按终态上报，
+    // 由用户自己重试 —— 读接口的外层重试循环（`user_videos_via_page` 等）本来就
+    // 是幂等的，它们会自己再打一次。
     m.contains("execution context was destroyed")
         || m.contains("cannot find context")
         || m.contains("inspected target navigated")
@@ -3144,5 +3218,38 @@ mod tests {
             "href": "https://www.douyin.com/", "ready": "loading", "ctype": "text/html"
         });
         assert!(proxy_page_signs(&half2).is_err());
+    }
+
+    /// 回归锁：CDP 等待回包超时**不得**被判成瞬态。
+    ///
+    /// 2026-12-13 实测：`Runtime.evaluate` 的 `params.timeout` 只管同步求值，
+    /// `awaitPromise:true` 时完全不管 —— 给一个永不 settle 的 Promise，75 秒一个
+    /// 字节都不回。旧实现 `while let Some(frame) = ws.next().await` 于是永久挂起：
+    /// `/api/user_videos` 带合法 sec_uid 重试 180/240/300/380/420/600/700s 全超时，
+    /// 期间没有任何日志，而同一时段其它读接口都正常（不是全局锁）。
+    ///
+    /// 超时后如果又把它算成「瞬态」重发，非幂等的写请求就可能重复提交（发一条私信
+    /// 变成两条），所以这里必须是终态。
+    #[test]
+    fn cdp_reply_timeout_is_not_transient() {
+        let msg = format!(
+            "CDP 等待回包超时（{}s，Runtime.evaluate）",
+            CDP_EVAL_TIMEOUT.as_secs()
+        );
+        assert!(
+            !is_transient_cdp_error(&msg),
+            "超时必须按终态处理，不能被写请求重试逻辑重发"
+        );
+        assert!(!is_transient_page_error(&msg));
+        // 真正的导航类错误仍然要重试（别把这道闸门做死）。
+        assert!(is_transient_cdp_error("CDP error: Execution context was destroyed."));
+        assert!(is_transient_cdp_error("CDP 连接提前关闭"));
+    }
+
+    /// 超时预算必须落在「正常请求够用、用户等不了」之间。
+    #[test]
+    fn cdp_eval_timeout_is_bounded() {
+        assert!(CDP_EVAL_TIMEOUT.as_secs() >= 15);
+        assert!(CDP_EVAL_TIMEOUT.as_secs() <= 60);
     }
 }

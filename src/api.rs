@@ -963,12 +963,18 @@ async fn user_videos(State(state): State<SharedState>, Json(payload): Json<Value
         }
         return auth_error(&resp);
     }
-    let videos: Vec<Value> = resp
-        .body
-        .get("aweme_list")
-        .and_then(|v| v.as_array())
-        .map(|list| list.iter().filter_map(|a| format::recommended_video(a)).collect())
-        .unwrap_or_default();
+    let videos: Vec<Value> = match list_or_error(
+        &resp.body,
+        "aweme_list",
+        "用户作品",
+        &resp.message(),
+    ) {
+        Ok(list) => list
+            .iter()
+            .filter_map(|a| format::recommended_video(a))
+            .collect(),
+        Err(err) => return fail(err.to_string()),
+    };
     ok(json!({
         "success": true,
         "videos": videos,
@@ -1001,22 +1007,55 @@ async fn user_videos_via_page(sec_uid: &str, cursor: u64, count: u64) -> Option<
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         }
-        let Ok(v) = crate::page_proxy::page_fetch_get(&url).await else {
-            continue;
+        // ★ 2026-12-13：兜底失败必须留痕。原来这里三次都是 `let Ok(..) = ... else
+        // { continue }`，页面侧超时/出错一个字节都不打，日志里只有 `[login] poll`，
+        // 用户看到的就是「点了没反应、也没日志」（实测挂起 700s 复现）。
+        let v = match crate::page_proxy::page_fetch_get(&url).await {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "[user_videos] 页面上下文兜底第 {} 次失败：{err}",
+                    attempt + 1
+                );
+                // 超时说明页面里那个 Promise 永远不 settle（CDP 已等到上限）。
+                // 再连打两次只会把用户干等变成 3×20s，直接收手交给调用方报错。
+                if err.contains("超时") {
+                    break;
+                }
+                continue;
+            }
         };
         let http_status = v.get("http_status").and_then(|x| x.as_u64()).unwrap_or(0);
         let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
         if http_status != 200 {
+            eprintln!(
+                "[user_videos] 页面上下文兜底第 {} 次 HTTP {http_status}（body {} 字节）",
+                attempt + 1,
+                body.len()
+            );
             continue;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+            eprintln!(
+                "[user_videos] 页面上下文兜底第 {} 次回包不是 JSON（body {} 字节）",
+                attempt + 1,
+                body.len()
+            );
             continue;
         };
         let sc = parsed.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
         if sc != 0 {
+            eprintln!(
+                "[user_videos] 页面上下文兜底第 {} 次上游 status_code={sc}",
+                attempt + 1
+            );
             continue;
         }
         let Some(list) = parsed.get("aweme_list").and_then(|x| x.as_array()) else {
+            eprintln!(
+                "[user_videos] 页面上下文兜底第 {} 次回包里没有 aweme_list",
+                attempt + 1
+            );
             continue;
         };
         let videos: Vec<Value> = list
@@ -3020,5 +3059,32 @@ mod list_body_tests {
         assert_eq!(my_sec_uid("MS4w payload", "MS4w current").unwrap(), "MS4w payload");
         assert_eq!(my_sec_uid("  ", "MS4w current").unwrap(), "MS4w current");
         assert!(my_sec_uid("", "").is_err());
+    }
+
+    /// `aweme/post` 对**不合法/不存在的 sec_uid** 回 `status_code:5` + `aweme_list:null`
+    /// （2026-12-13 实测，110 字节，逐字照抄；`MS4w…bogus` 与 `abc` 两种形状完全一致）。
+    ///
+    /// 旧 `user_videos` 走 `unwrap_or_default()`，把它渲染成
+    /// `{"success":true,"videos":[],"count":0}` —— 用户看到「这个作者没有作品」。
+    #[test]
+    fn post_with_bad_sec_uid_is_rejected_not_empty_success() {
+        let body = serde_json::json!({
+            "aweme_list": null,
+            "log_pb": {"impr_id": "20261213123844B40CEB04B1F2967ECE56"},
+            "status_code": 5,
+            "time_list": null
+        });
+        let err = list_or_error(&body, "aweme_list", "用户作品", "").unwrap_err().to_string();
+        assert!(err.contains("status_code=5"), "{err}");
+        assert!(err.contains("用户作品"), "{err}");
+    }
+
+    /// 翻到末尾时上游回 `status_code:0` 但**不带 `aweme_list` 字段**，属于正常空页。
+    #[test]
+    fn post_past_end_is_ok_empty() {
+        let body = serde_json::json!({"status_code": 0, "has_more": 0});
+        assert!(list_or_error(&body, "aweme_list", "用户作品", "")
+            .unwrap()
+            .is_empty());
     }
 }
