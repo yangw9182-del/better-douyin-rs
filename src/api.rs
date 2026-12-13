@@ -817,11 +817,46 @@ async fn fetch_user_profile(client: &DouyinClient, sec_uid: &str) -> anyhow::Res
     if resp.needs_auth_action() {
         anyhow::bail!("Cookie 已失效，请重新登录");
     }
-    let user = resp.body.get("user").cloned().unwrap_or(Value::Null);
-    if user.is_null() {
-        anyhow::bail!("未获取到用户资料：{}", resp.message());
+    parse_profile_body(&resp.body, &resp.message())
+}
+
+/// 判定 `user/profile/other` 的回包到底是不是一份可用的资料卡。
+///
+/// ★ 2026-12-13：上游对**不合法/不存在的 sec_uid** 不是报错，而是回
+/// `{"status_code":2,"status_msg":"UserId不合法","user":{}}`（HTTP 仍是 200）。
+/// 旧实现只看 `user.is_null()`，而这个空对象**不是 null**，于是把一份「全是默认值」
+/// 的空壳资料卡当成功返回给前端：`success:true`、昵称/头像/粉丝数全空，
+/// 看起来像「这个作者什么都没有」。实测对照：
+///
+/// | sec_uid | status_code | user | nickname / follower_count |
+/// | --- | --- | --- | --- |
+/// | 真实作者 | 0 | 134 个键 | `虾毕安` / `213173` |
+/// | `"0"` / 长度不对 / 改末位 | 2 | `{}` | `""` / `0` |
+fn parse_profile_body(body: &Value, message: &str) -> anyhow::Result<Value> {
+    let status_code = body
+        .get("status_code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let user = body.get("user").cloned().unwrap_or(Value::Null);
+    if !user.is_object() || user.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        anyhow::bail!("未找到该用户{}", status_suffix(message));
+    }
+    if status_code != 0 {
+        anyhow::bail!(
+            "获取用户资料失败（status_code={status_code}）{}",
+            status_suffix(message)
+        );
     }
     Ok(user)
+}
+
+/// 把服务端 `status_msg` 拼成「：xxx」后缀；为空时不加任何东西。
+fn status_suffix(msg: &str) -> String {
+    if msg.is_empty() {
+        String::new()
+    } else {
+        format!("：{msg}")
+    }
 }
 
 async fn user_detail(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
@@ -2600,5 +2635,79 @@ mod filter_detail_tests {
         // 这条 200 响应本身不触发认证分支；旧代码因此只记下「未返回 aweme_detail」，
         // 接着去打 sign_mode=1（那次才 403 → need_verify），把结论带偏成「要求验证」。
         assert!(!resp.needs_auth_action());
+    }
+}
+
+#[cfg(test)]
+mod profile_body_tests {
+    use super::*;
+
+    /// 逐字照抄的真实回包（2026-12-13，`sec_uid:"0"`，HTTP 200）。旧代码把它当成功。
+    #[test]
+    fn illegal_sec_uid_body_is_rejected() {
+        let body = serde_json::json!({
+            "extra": null,
+            "log_pb": {"impr_id": "20261213095123A562C7A361007EA6688F"},
+            "status_code": 2,
+            "status_msg": "UserId不合法",
+            "user": {}
+        });
+        let err = parse_profile_body(&body, "UserId不合法")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("UserId不合法"), "错误文案要带上游原因：{err}");
+        assert!(
+            err.contains("未找到该用户"),
+            "错误文案要说明是人找不到：{err}"
+        );
+    }
+
+    /// 真实作者的资料卡必须照常放行。
+    #[test]
+    fn real_profile_body_is_accepted() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "user": {"nickname": "虾毕安", "follower_count": 213173, "aweme_count": 597}
+        });
+        let user = parse_profile_body(&body, "").unwrap();
+        assert_eq!(user["nickname"], "虾毕安");
+        assert_eq!(user["follower_count"], 213173);
+    }
+
+    /// status_code 非 0 但 `user` 非空：仍然不能当成功（上游明确表态失败）。
+    #[test]
+    fn non_zero_status_is_rejected_even_with_user_payload() {
+        let body = serde_json::json!({
+            "status_code": 8,
+            "status_msg": "请先登录",
+            "user": {"nickname": "占位"}
+        });
+        let err = parse_profile_body(&body, "请先登录")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("status_code=8"), "{err}");
+        assert!(err.contains("请先登录"), "{err}");
+    }
+
+    /// `user` 缺失 / 为 null / 为非对象：一并按「找不到用户」处理，不要 panic。
+    #[test]
+    fn missing_or_odd_user_payload_is_rejected() {
+        for body in [
+            serde_json::json!({"status_code": 0}),
+            serde_json::json!({"status_code": 0, "user": null}),
+            serde_json::json!({"status_code": 0, "user": []}),
+            serde_json::json!({"status_code": 0, "user": "x"}),
+        ] {
+            assert!(parse_profile_body(&body, "").is_err(), "应当拒绝：{body}");
+        }
+    }
+
+    /// `status_msg` 为空时不要拼出孤零零的冒号。
+    #[test]
+    fn empty_status_msg_yields_no_dangling_colon() {
+        let err = parse_profile_body(&serde_json::json!({"status_code": 0, "user": {}}), "")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "未找到该用户");
     }
 }

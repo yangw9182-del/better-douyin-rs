@@ -723,7 +723,76 @@ async fn get_mix_videos(State(state): State<SharedState>, Json(payload): Json<Va
                     "empty": true,
                 }));
             }
-            websign_err = format!("webSign 未取到列表: http {} {}", resp.status, resp.message());
+            // ★ 2026-12-13：`status_code:4` = 上游**不认这个 mix_id**（不存在 / 已删）。
+            //
+            // 实测（webSign 纯 HTTP，逐字）：`mix_id:"7199999999999999999"`、
+            // `"7000000000000000001"`、`"123456789012345"`、真实 id 改末位
+            // `"7703852540084881463"` 全部回 `{"aweme_list":null,"log_pb":{…},"status_code":4}`
+            // —— HTTP 200、没有 `status_msg`、连打 3 次都一样，耗时 0.16~0.23s。
+            // 而真实合集是 `status_code:0` + 带 `cursor`。
+            //
+            // 这类 id **格式合法**（19 位纯数字），`valid_mix_id` 拦不住；旧实现把它当
+            // 「成功但空」，于是走满整条降级链：冷启动作代理窗 + 3 次页面重试（1.5s 间隔）
+            // + sign_mode 3/1 各一轮，实测 **41.35s / 44.86s** 才回一个空列表。
+            //
+            // 判据只看 `status_code == 4`，但**不凭一次**定案：隔 300ms 再探两次，
+            // 三次全是 4 才 404（共约 0.6s，仍比走满降级链的 41~45s 快两个数量级）。
+            // 任何一次拿到列表就按瞬态处理，直接返回那批数据。
+            if mix_not_found_is_conclusive(&resp) {
+                let mut confirmed_missing = true;
+                let mut recovered: Option<crate::http::ApiResponse> = None;
+                for _ in 0..2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    match client
+                        .get(
+                            "/aweme/v1/web/mix/aweme/",
+                            params.clone(),
+                            &[("Referer", "https://www.douyin.com/")],
+                            None,
+                            3,
+                        )
+                        .await
+                    {
+                        Ok(r) if mix_not_found_is_conclusive(&r) => {}
+                        Ok(r) => {
+                            confirmed_missing = false;
+                            recovered = Some(r);
+                            break;
+                        }
+                        // 重探本身失败：不敢断言「不存在」，交回原降级链。
+                        Err(_) => {
+                            confirmed_missing = false;
+                            break;
+                        }
+                    }
+                }
+                if confirmed_missing {
+                    eprintln!(
+                        "[mix_videos] 合集 {series_id} 连续 3 次 status_code=4 → 判为不存在/已删除，跳过降级链"
+                    );
+                    return fail_code(StatusCode::NOT_FOUND, "合集不存在或已删除");
+                }
+                if let Some(r) = recovered {
+                    let retry_items = mix_items(&r.body);
+                    if !retry_items.is_empty() {
+                        eprintln!(
+                            "[mix_videos] 重探命中 {} 条（首次 status_code=4 是瞬态）",
+                            retry_items.len()
+                        );
+                        return ok(json!({
+                            "success": true,
+                            "data": retry_items,
+                            "cursor": r.body.get("cursor").cloned().unwrap_or(Value::from(0)),
+                            "has_more": r.body.get("has_more").cloned().unwrap_or(Value::Bool(false)),
+                        }));
+                    }
+                }
+            }
+            websign_err = format!(
+                "webSign 未取到列表: http {} {}",
+                resp.status,
+                resp.message()
+            );
             eprintln!("[mix_videos] {websign_err}，回落页面上下文");
         }
         Err(err) => {
@@ -863,6 +932,18 @@ fn mix_empty_is_conclusive(resp: &crate::http::ApiResponse) -> bool {
         && resp.body.get("status_code").and_then(Value::as_i64) == Some(0)
         && resp.body.get("cursor").is_none()
         && mix_items(&resp.body).is_empty()
+}
+
+/// 「上游不认这个 mix_id」是否已经是**终态**（合集不存在 / 已删除）。
+///
+/// 判据来自实测（webSign 纯 HTTP，逐字）：不存在的 id 恒回
+/// `{"aweme_list":null,"log_pb":{…},"status_code":4}` —— HTTP 200、没有 `status_msg`、
+/// 没有 `cursor`、连打 3 次都一样；真实合集是 `status_code:0` + 带 `cursor`。
+/// 被风控/未登录会带 `needs_auth_action()`，不走这条。
+fn mix_not_found_is_conclusive(resp: &crate::http::ApiResponse) -> bool {
+    resp.status == 200
+        && !resp.needs_auth_action()
+        && resp.body.get("status_code").and_then(Value::as_i64) == Some(4)
 }
 
 /// 把 `mix/aweme` 的 `aweme_list` 归一成前端要的结构。
@@ -1241,6 +1322,39 @@ mod mix_empty_tests {
         ] {
             assert!(!valid_mix_id(bad), "非法 id 不该放行：{bad:?}");
         }
+    }
+
+    /// 回归锁（2026-12-13）：不存在的合法格式 mix_id 要立刻定案，不要再白等 45s。
+    ///
+    /// 实测（webSign 纯 HTTP，逐字）：`mix_id:"7199999999999999999"` /
+    /// `"7000000000000000001"` / 真实 id 改末位 全部回
+    /// `{"aweme_list":null,"log_pb":{…},"status_code":4}`，HTTP 200、0.16~0.23s；
+    /// 旧实现把它当「成功但空」，走满降级链实测 41.35s / 44.86s。
+    #[test]
+    fn not_found_mix_is_conclusive() {
+        // 逐字照抄的真实回包。
+        let missing = json!({
+            "aweme_list": null,
+            "log_pb": {"impr_id": "20261213095243D918CF125FDFAB8BD225"},
+            "status_code": 4
+        });
+        assert!(mix_not_found_is_conclusive(&resp(200, missing, false)));
+    }
+
+    /// 真实合集（status_code 0）、被风控（blocked）、空合集都不能被误判成「不存在」。
+    #[test]
+    fn other_mix_responses_are_not_not_found() {
+        let real = json!({"aweme_list": [{"aweme_id": "1"}], "status_code": 0, "cursor": 15});
+        assert!(!mix_not_found_is_conclusive(&resp(200, real, false)));
+        let empty = json!({"aweme_list": null, "status_code": 0, "has_more": 0});
+        assert!(!mix_not_found_is_conclusive(&resp(200, empty, false)));
+        let sc4_blocked = json!({"status_code": 4});
+        assert!(!mix_not_found_is_conclusive(&resp(
+            200,
+            sc4_blocked.clone(),
+            true
+        )));
+        assert!(!mix_not_found_is_conclusive(&resp(403, sc4_blocked, false)));
     }
 
     /// 回归锁（2026-12-12）：发弹幕这条动作必须被白名单放行。
