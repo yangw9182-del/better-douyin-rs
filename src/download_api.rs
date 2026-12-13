@@ -943,11 +943,53 @@ fn scan_media(root: &Path, dir: &Path, depth: usize) -> Vec<Value> {
     out
 }
 
-async fn open_history_file(Json(payload): Json<Value>) -> Response {
-    let Some(path) = str_field(&payload, &["path", "file_path"]) else {
+/// 下载目录（前端叫「下载根目录」）。
+fn download_root(config: &crate::config::Config) -> PathBuf {
+    if config.base_dir.trim().is_empty() {
+        crate::config::default_download_dir()
+    } else {
+        PathBuf::from(&config.base_dir)
+    }
+}
+
+/// 把路径收敛成「下载目录子树内的真实路径」，不满足就回 None。
+///
+/// ★ 2026-12-13 巡检发现的第二类问题：`delete_history` / `open_history_file` /
+/// `open_history_location` / `check_files_exist` 以前直接拿前端传来的 `path`
+/// 就用了 —— 删、用 `cmd /c start` 打开、探测存在性，**都不看它在不在下载目录里**。
+/// 主路由挂着 `tower_http::cors::CorsLayer::permissive()`，而 WebView 里跑着抖音
+/// 自己的页面，所以 WebView 里任意脚本都能不经用户同意做三件事：
+///
+///   1. `POST /api/download_history/delete {"paths":["C:/Users/…/Documents/x.docx"]}`
+///      —— 删掉任意文件（这条正是本项目吃过大亏的形态，见 watch/clear 那次）；
+///   2. `POST /api/download_history/open {"path":"C:/Users/…/Downloads/x.exe"}`
+///      —— `cmd /c start` 会把任意 exe / 脚本拉起来，等价于任意代码执行；
+///   3. `POST /api/check_files_exist` —— 当文件存在性探测器（`win.ini` 存在与否）。
+///
+/// 这里统一按「必须是 `base_dir` 子树内的真实文件/目录」判：
+/// `canonicalize` 先做，`..`、8.3 短名、目录联接/符号链接都会被收敛；不存在的
+/// 路径直接 None（删除/打开本来也对不存在的路径无所作为）。
+fn history_path_in_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(candidate).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    if target.starts_with(&root) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+async fn open_history_file(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let Some(raw) = str_field(&payload, &["path", "file_path"]) else {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
     };
-    let path = PathBuf::from(path);
+    let root = download_root(&state.config.read().await);
+    let Some(path) = history_path_in_root(&root, Path::new(&raw)) else {
+        return fail_code(
+            StatusCode::FORBIDDEN,
+            "只能打开下载目录内的文件（path 不在当前下载目录里）",
+        );
+    };
     if !path.is_file() {
         return fail_code(StatusCode::NOT_FOUND, "文件不存在");
     }
@@ -958,15 +1000,26 @@ async fn open_history_file(Json(payload): Json<Value>) -> Response {
     }
 }
 
-async fn open_history_location(Json(payload): Json<Value>) -> Response {
-    let Some(path) = str_field(&payload, &["path", "file_path"]) else {
+async fn open_history_location(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let Some(raw) = str_field(&payload, &["path", "file_path"]) else {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
     };
-    let path = PathBuf::from(path);
-    let dir = if path.is_dir() {
-        path
+    let root = download_root(&state.config.read().await);
+    let path = PathBuf::from(&raw);
+    let target = if path.is_dir() {
+        history_path_in_root(&root, &path)
     } else {
-        path.parent().map(Path::to_path_buf).unwrap_or_default()
+        path.parent()
+            .and_then(|parent| history_path_in_root(&root, parent))
+    };
+    let Some(dir) = target else {
+        return fail_code(
+            StatusCode::FORBIDDEN,
+            "只能定位下载目录内的文件（path 不在当前下载目录里）",
+        );
     };
     if !dir.exists() {
         return fail_code(StatusCode::NOT_FOUND, "目录不存在");
@@ -993,7 +1046,7 @@ async fn open_download_directory(State(state): State<SharedState>) -> Response {
     }
 }
 
-async fn delete_history(Json(payload): Json<Value>) -> Response {
+async fn delete_history(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let paths: Vec<String> = payload
         .get("paths")
         .and_then(|v| v.as_array())
@@ -1006,17 +1059,35 @@ async fn delete_history(Json(payload): Json<Value>) -> Response {
     if paths.is_empty() {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 paths");
     }
+    let root = download_root(&state.config.read().await);
     let mut removed = 0;
+    let mut skipped: Vec<String> = Vec::new();
     for raw in &paths {
-        let path = PathBuf::from(raw);
+        // ★ 2026-12-13：以前这里直接 `remove_file(前端传的 path)`。
+        // 越界的一律不删，并且明确回报，不能「success:true, removed:0」糊过去。
+        let Some(path) = history_path_in_root(&root, Path::new(raw)) else {
+            skipped.push(raw.clone());
+            continue;
+        };
         if path.is_file() && tokio::fs::remove_file(&path).await.is_ok() {
             removed += 1;
+        } else if !path.is_file() {
+            skipped.push(raw.clone());
         }
     }
-    ok(json!({ "success": true, "removed": removed }))
+    ok(json!({
+        "success": true,
+        "removed": removed,
+        "skipped": skipped,
+        "message": if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("{} 个文件不在下载目录内或已不存在，未删除", skipped.len())
+        },
+    }))
 }
 
-async fn check_files_exist(Json(payload): Json<Value>) -> Response {
+async fn check_files_exist(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let paths: Vec<String> = payload
         .get("paths")
         .and_then(|v| v.as_array())
@@ -1026,7 +1097,17 @@ async fn check_files_exist(Json(payload): Json<Value>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    let exists: Vec<bool> = paths.iter().map(|p| Path::new(p).is_file()).collect();
+    // ★ 2026-12-13：这条以前是「任意路径存在性探测器」（`C:/Windows/win.ini`
+    // 回 `true`）。它唯一的用途是前端判断下载历史里的文件还在不在，
+    // 所以只认下载目录内 —— 越界一律 `false`。
+    let root = download_root(&state.config.read().await);
+    let exists: Vec<bool> = paths
+        .iter()
+        .map(|p| {
+            history_path_in_root(&root, Path::new(p))
+                .is_some_and(|real| real.is_file())
+        })
+        .collect();
     ok(json!({ "success": true, "exists": exists }))
 }
 
@@ -1198,5 +1279,49 @@ mod tests {
         sort_history_items(&mut v, "size_desc");
         assert_eq!(v.len(), 2);
         assert_eq!(names(&v)[0], "ok");
+    }
+
+    // ── 下载历史的路径越界（删 / 打开 / 探存在性） ────────────────────────
+
+    /// 回归锁（2026-12-13）：`delete_history` / `open_history_file` /
+    /// `open_history_location` / `check_files_exist` 以前拿前端给的 `path`
+    /// 直接用。WebView 里任意脚本（抖音自己的页面 + `CorsLayer::permissive`）
+    /// 于是能删任意文件、`cmd /c start` 任意 exe、探测任意文件存不存在。
+    #[test]
+    fn history_path_must_stay_inside_download_root() {
+        let base = std::env::temp_dir().join(format!("bd_histpath_{}", std::process::id()));
+        let sub = base.join("作者");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let inside = sub.join("a.mp4");
+        std::fs::write(&inside, b"x").expect("write");
+
+        // 目录内：放行，回规范化后的真实路径。
+        assert_eq!(
+            history_path_in_root(&base, &inside),
+            std::fs::canonicalize(&inside).ok()
+        );
+        // 目录本身也算（`open_history_location` 拿目录打开资源管理器）。
+        assert!(history_path_in_root(&base, &sub).is_some());
+
+        // 目录外真实存在的文件：拒。
+        let outside = std::env::temp_dir().join("bd_histpath_outside.mp4");
+        std::fs::write(&outside, b"y").expect("write outside");
+        assert_eq!(history_path_in_root(&base, &outside), None);
+        let _ = std::fs::remove_file(&outside);
+
+        // `..` 逃逸：必须拒（canonicalize 会把它解开成目录外的真实路径）。
+        let escape = sub.join("..").join("..").join("bd_histpath_esc.mp4");
+        if std::fs::canonicalize(&escape).is_err() {
+            // 文件不存在也能被 canonicalize 解开（父目录存在即可）。
+            assert_eq!(history_path_in_root(&base, &escape), None);
+        }
+
+        // 不存在的路径：None（删除/打开本来也无从下手）。
+        assert_eq!(
+            history_path_in_root(&base, &sub.join("没有.mp4")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
