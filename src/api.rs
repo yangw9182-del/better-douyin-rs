@@ -444,8 +444,28 @@ async fn heal_signer(State(state): State<SharedState>) -> Response {
 }
 
 async fn save_config(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    // ★ 2026-12-13 巡检：代理地址先验一遍再落到 config。
+    //
+    // `build_http_client` 以前把 `Proxy::all` 的失败吞成一行日志再返回**不带代理**的
+    // client —— 设置页填最常见的 `127.0.0.1:7890`（缺 scheme）就会走到那里：界面
+    // 「更新代理已保存」、config.json 里也有这串字，但所有请求仍直连。先在入口把
+    // 地址规范化（缺 scheme 补 `http://`），真构造不出来就**当场拒绝**，
+    // 用户的设置、磁盘、实际行为三者才一致。
+    let proxy_override = match payload.get("proxy") {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => match crate::http::normalize_proxy(raw) {
+            Ok(normalized) => Some(normalized),
+            Err(message) => return fail(message),
+        },
+        Some(_) => return fail("proxy 必须是字符串或 null"),
+        None => None,
+    };
+
     let mut cfg = state.config.write().await;
     cfg.apply_patch(&payload);
+    if let Some(normalized) = proxy_override {
+        cfg.proxy = normalized;
+    }
 
     // ★ 2026-12-09：`relation_signer` 不是前端该写的字段（`to_public_json` 也不暴露它）。
     // 万一有调用方把一份**别的设备/别的批次**的 signer 塞进 patch，这里必须当场对账：

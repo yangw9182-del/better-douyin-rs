@@ -215,6 +215,46 @@ impl ApiResponse {
 /// `proxy` 支持 `http://`、`https://`、`socks5://` 三种写法（reqwest 原生支持）；
 /// 解析失败时忽略代理而不是让整个客户端构造失败 —— 否则用户填错一个字符
 /// 就会变成「全站请求都不可用」，比不生效更难排查。
+/// 把设置页填的代理地址规范化成 reqwest 真正能用的形式；非法就明确报错。
+///
+/// ★ 2026-12-13 巡检：`build_http_client` 里 `reqwest::Proxy::all(raw)` 失败时只
+/// `eprintln!` 一行，然后**照旧返回一个不带代理的 client**。设置页最常见的输入
+/// `127.0.0.1:7890`（缺 scheme）恰好会走到这条分支：界面提示「更新代理已保存」、
+/// config.json 里也确实是那串字，但所有请求仍直连 —— 用户以为自己在走代理，
+/// 实际完全没有（抓包/换出口/绕过网络限制全部落空，而且毫无提示）。
+///
+/// 这里做三件事：
+/// 1. 空值 = 清空代理（`Ok(None)`）；
+/// 2. 缺 scheme 的 `host:port` 按 `http://host:port` 处理（这就是用户的直觉）；
+/// 3. 其余用 `reqwest::Proxy::all` 真实构造一次，构造不出来就把原因说清楚。
+pub fn normalize_proxy(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|e| format!("代理地址不合法（{trimmed}）：{e}"))?;
+    match parsed.scheme() {
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+        other => {
+            return Err(format!(
+                "代理地址的协议只支持 http/https/socks5，收到 {other}（{trimmed}）"
+            ));
+        }
+    }
+    if parsed.host_str().map(|h| h.trim().is_empty()).unwrap_or(true) {
+        return Err(format!("代理地址缺少主机名（{trimmed}）"));
+    }
+    reqwest::Proxy::all(&candidate)
+        .map_err(|e| format!("代理地址不可用（{trimmed}）：{e}"))?;
+    Ok(Some(candidate))
+}
+
 pub fn build_http_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Result<Client> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(30))
@@ -222,9 +262,19 @@ pub fn build_http_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Resul
         .pool_max_idle_per_host(8)
         .danger_accept_invalid_certs(!ssl_verify);
     if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        match reqwest::Proxy::all(raw) {
-            Ok(p) => builder = builder.proxy(p),
-            Err(err) => eprintln!("[http] 代理地址 {raw} 无效，已忽略：{err}"),
+        // ★ 2026-12-13：代理地址先规范化（缺 scheme 补 `http://`），再真实构造一次。
+        //
+        // 这里**故意不因为坏代理让调用方失败**：本条路径同时是启动路径
+        // （`AppState::new` 的 `?`），用户手改 config.json 写坏一个代理不该让应用
+        // 起不来。坏代理只降级成「直连 + 大声警告」，而「保存设置」那条入口会先用
+        // `normalize_proxy` 校验并拒绝（见 `api::save_config`）—— 用户从界面填的
+        // 值不可能悄悄变成直连。
+        match normalize_proxy(raw) {
+            Ok(Some(normalized)) => builder = builder.proxy(reqwest::Proxy::all(&normalized)?),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[http] 代理 {raw} 不可用，本次退化为直连：{err}");
+            }
         }
     }
     Ok(builder.build()?)
@@ -1283,5 +1333,50 @@ mod tests {
     fn ticket_guard_without_signer_is_empty() {
         let c = DouyinClient::new("bd_ticket_guard_ticket=hash.X").expect("client");
         assert!(c.ticket_guard_headers("/x").is_empty());
+    }
+
+    // ── 代理地址规范化（2026-12-13 巡检） ────────────────────────────────
+
+    /// 设置页最常见的输入就是 `127.0.0.1:7890`（没有 scheme）。以前它会让
+    /// `Proxy::all` 失败，然后**静默直连**；现在必须被补成 `http://127.0.0.1:7890`。
+    #[test]
+    fn proxy_without_scheme_gets_http_prefix() {
+        assert_eq!(
+            normalize_proxy("127.0.0.1:7890").expect("合法代理"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            normalize_proxy("  proxy.example.com:8080  ").expect("前后空格要忽略"),
+            Some("http://proxy.example.com:8080".to_string())
+        );
+    }
+
+    /// 已经带 scheme 的原样保留（含 socks5）。
+    #[test]
+    fn proxy_with_scheme_is_kept() {
+        assert_eq!(
+            normalize_proxy("socks5://127.0.0.1:1080").expect("socks5 合法"),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            normalize_proxy("http://user:pass@127.0.0.1:7890").expect("带认证合法"),
+            Some("http://user:pass@127.0.0.1:7890".to_string())
+        );
+    }
+
+    /// 空值 = 清空代理，而不是一个「空字符串代理」。
+    #[test]
+    fn blank_proxy_means_none() {
+        assert_eq!(normalize_proxy("").expect("空值合法"), None);
+        assert_eq!(normalize_proxy("   ").expect("纯空白合法"), None);
+    }
+
+    /// 真不合法的地址必须变成 `Err`，让 `save_config` 能拒绝它 ——
+    /// 不能像以前那样「存进去 + 静默直连」。
+    #[test]
+    fn invalid_proxy_is_rejected() {
+        assert!(normalize_proxy("ftp://127.0.0.1:21").is_err(), "ftp 不是代理协议");
+        assert!(normalize_proxy("http://").is_err(), "缺主机名");
+        assert!(normalize_proxy("::::").is_err(), "纯垃圾");
     }
 }
