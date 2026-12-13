@@ -1985,6 +1985,20 @@ const DANMAKU_MAX_WINDOWS: u64 = 120;
 /// 单次 `/api/get_danmaku` 最多返回多少条（去重后），避免超大 payload。
 const DANMAKU_MAX_ITEMS: usize = 3000;
 
+/// 作品 id 是否可能是一个真实的 aweme_id。
+///
+/// ★ 2026-12-13 实测：`danmaku/get_v2` 对**不存在的 id 不报错**。`abc` / `0` / `123`
+/// 与一个格式合法但不存在的 19 位 id，回包**完全同形**（232 字节、
+/// `status_code:0`、`total:0`、`danmaku_list:null`）——和「这条作品真的没有弹幕」
+/// 一模一样。于是 `/api/get_danmaku` 对垃圾 id 回 `success:true, total:0`，
+/// 前端只会安静地不渲染弹幕，用户无从知道是 id 错了还是没人发弹幕。
+///
+/// 真实作品 id 是 19 位 snowflake，纯数字；和 `valid_mix_id` 用同一套判据
+/// （15..=24 位），接口边界上就能定案，不必再打一次上游。
+fn valid_aweme_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && (15..=24).contains(&id.len())
+}
+
 async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let aweme_id = payload
         .get("aweme_id")
@@ -1994,6 +2008,10 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
         .to_string();
     if aweme_id.is_empty() {
         return fail_with_code(StatusCode::BAD_REQUEST, "aweme_id 不能为空");
+    }
+    // 垃圾 id 上游会回「成功 + 0 条」，见 `valid_aweme_id` 的实测说明。
+    if !valid_aweme_id(&aweme_id) {
+        return fail_with_code(StatusCode::BAD_REQUEST, "作品 id 不合法");
     }
     let duration_raw = payload.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
     // ★ 单位归一化：前端 `fullscreen-player` 传的是 **秒**
@@ -2076,6 +2094,11 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
     let mut server_total: i64 = 0;
     let mut last_error = String::new();
     let mut windows_ok = 0usize;
+    // 有窗口被认证类错误拦过。`buffer_unordered(3)` 的完成顺序不保证，
+    // 所以上面「start == 0 才当认证失败」的判据可能被其它窗口抢先
+    // （0 号窗被拦、32 号窗先回），最后仍会落到「成功 + 0 条」。
+    // 这里记一笔，收尾时兜底：一条都没拿到却又被拦过，就不是「没弹幕」。
+    let mut auth_blocked = false;
 
     while let Some((start, res)) = stream.next().await {
         let resp = match res {
@@ -2091,6 +2114,7 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
             if windows_ok == 0 && start == 0 {
                 return auth_error(&resp);
             }
+            auth_blocked = true;
             continue;
         }
         windows_ok += 1;
@@ -2113,6 +2137,10 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
 
     if windows_ok == 0 && !last_error.is_empty() {
         return fail(last_error);
+    }
+    // 有窗口被拦、且一条弹幕都没拿到：说「没弹幕」是不诚实的。
+    if danmaku.is_empty() && auth_blocked {
+        return fail("获取弹幕被抖音风控拦截（部分时间片未返回），稍后重试或换个账号/网络再试");
     }
     // 上游按片返回无序，统一按出现时间排好，前端就不必再排序。
     danmaku.sort_by_key(|item| {
@@ -3385,5 +3413,29 @@ mod share_link_tests {
         assert_eq!(extract_url_from_text("7712737964660477224"), "");
         assert_eq!(extract_url_from_text("7.53 复制打开抖音，看看这个视频"), "");
         assert_eq!(extract_url_from_text("   "), "");
+    }
+
+    // ── 弹幕：垃圾 id 与「成功但空」的边界 ──────────────────────────────
+
+    /// 回归锁（2026-12-13）：`danmaku/get_v2` 对垃圾 id 与「这条作品没弹幕」
+    /// 回的是**完全同形**的 232 字节体（`status_code:0`、`total:0`、
+    /// `danmaku_list:null`）。所以 id 合法性必须在这之前判掉，否则
+    /// `/api/get_danmaku` 会把「id 写错了」渲染成「这条视频安静得像没人看」。
+    #[test]
+    fn valid_aweme_id_accepts_snowflake_and_rejects_junk() {
+        assert!(valid_aweme_id("7707914962231938313"), "19 位真实 id 必须放行");
+        assert!(valid_aweme_id("7713177761925752911"), "另一个真实 id 必须放行");
+        for bad in [
+            "",
+            "0",
+            "123",
+            "abc",
+            "12a4",
+            " 7707914962231938313",
+            "7707914962231938313\n",
+            "1234567890123456789012345",
+        ] {
+            assert!(!valid_aweme_id(bad), "非法 id 不该放行：{bad:?}");
+        }
     }
 }
