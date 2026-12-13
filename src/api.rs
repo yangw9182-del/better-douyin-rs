@@ -2349,6 +2349,104 @@ fn downsample_cover(bytes: &[u8], max_px: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `/api/media/proxy` 允许代理的主机后缀。
+///
+/// ★ 2026-12-13 实测：以前这个 handler 对 `url` 参数**一分校验都没有**，
+/// 直接拿 `state.http` 去 GET 任意地址并原样回传 —— 一个跑在 127.0.0.1:39143
+/// 的 SSRF 代理。实测三条：
+///   1. `?url=http://127.0.0.1:39143/api/config` → 200 + 本站配置 JSON；
+///   2. `?url=http://127.0.0.1:9223/json/version` → 200 + CDP 版本信息；
+///   3. `?url=http://127.0.0.1:8787/` → 200 + 隔壁 `smart_gateway.py` 的探活 JSON。
+/// 更糟的是它会把**当前账号的完整 Cookie**（8650 字节）当 `Cookie` 头发给目标：
+/// 用本机临时 HTTP server 收款，实测收到 `Cookie`(8650B) + `Referer`。
+/// 也就是说 WebView 里任意脚本都能借这条路由把登录 Cookie 打到自己的服务器上。
+///
+/// 现在只放行抖音自家的 CDN / API 域（见 `MEDIA_PROXY_ALLOW_SUFFIXES`），
+/// 并且 Cowboy 到 CDN 时**不再附带 Cookie**（实测 `douyinvod` / `douyinpic`
+/// 带不带 Cookie 都回 206，CDN 靠 URL 里的签名而不是 Cookie）。
+const MEDIA_PROXY_ALLOW_SUFFIXES: &[&str] = &[
+    "douyin.com",
+    "douyinpic.com",
+    "douyinvod.com",
+    "douyinstatic.com",
+    "douyinlive.com",
+    "douyincdn.com",
+    "amemv.com",
+    "byteimg.com",
+    "bytecdn.com",
+    "byteoversea.com",
+    "ibytedtos.com",
+    "pstatp.com",
+    "snssdk.com",
+    "bytedance.com",
+    "zijieapi.com",
+];
+
+/// `host` 是否等于 `suffix` 或它的子域（`evil-douyin.com` 不算）。
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix || host.ends_with(&format!(".{suffix}"))
+}
+
+/// 这条目标主机是否需要登录 Cookie。
+///
+/// 只有抖音的 API / 网页域需要；CDN（`douyinvod` / `douyinpic` /
+/// `douyinstatic` / `byteimg`…）用 URL 签名鉴权，塞 Cookie 只是白白暴露凭据。
+fn media_proxy_wants_cookie(host: &str) -> bool {
+    host_matches_suffix(host, "douyin.com") || host_matches_suffix(host, "amemv.com")
+}
+
+/// 校验 `/api/media/proxy` 的 `url`，返回规范化后的主机名。
+///
+/// 拒绝：非 http(s)、IP 字面量、带 userinfo（`http://a@host/`）、
+/// 非 80/443 端口、以及不在白名单里的域。
+fn media_proxy_host(url: &str) -> Result<String, (StatusCode, String)> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("url 不是合法绝对地址: {e}")))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("只支持 http/https，收到 {scheme}"),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "url 里不允许带用户名/密码".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err((StatusCode::BAD_REQUEST, "url 缺少主机名".to_string()));
+    };
+    // `http://127.0.0.1:9223/`、`http://[::1]:8787/` 这类本机目标直接拒。
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "只允许抖音的 CDN / API 域名，不接受 IP 地址".to_string(),
+        ));
+    }
+    if let Some(port) = parsed.port() {
+        if port != 80 && port != 443 {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("只允许 80/443 端口，收到 {port}"),
+            ));
+        }
+    }
+    // 末尾的点（`douyin.com.`）在 DNS 上等价，前缀比较前先削掉。
+    let host_norm = host.trim_end_matches('.').to_ascii_lowercase();
+    if !MEDIA_PROXY_ALLOW_SUFFIXES
+        .iter()
+        .any(|suffix| host_matches_suffix(&host_norm, suffix))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("只允许代理抖音的媒体域名，{host_norm} 不在白名单"),
+        ));
+    }
+    Ok(host_norm)
+}
+
 async fn media_proxy(
     State(state): State<SharedState>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -2356,6 +2454,10 @@ async fn media_proxy(
 ) -> Response {
     let Some(url) = query.get("url").cloned().filter(|u| !u.is_empty()) else {
         return fail_with_code(StatusCode::BAD_REQUEST, "缺少 url 参数");
+    };
+    let target_host = match media_proxy_host(&url) {
+        Ok(host) => host,
+        Err((code, message)) => return fail_with_code(code, message),
     };
     let media_type = query.get("media_type").cloned().unwrap_or_else(|| "video".into());
     let is_image = media_type == "image" || media_type == "cover";
@@ -2378,6 +2480,10 @@ async fn media_proxy(
         }
     });
     // 部分 CDN 会校验 Cookie，带上当前账号的。
+    //
+    // ★ 2026-12-13：只在目标确实是抖音的网页/API 域时才带。CDN 一律不带 ——
+    // 实测 `douyinvod` / `douyinpic` 带不带 Cookie 都是 206（靠 URL 签名），
+    // 而之前“无条件附加”让这条路由成了凭据外泄通道。
     let cookie_header = {
         let cfg = state.config.read().await;
         if cfg.cookie.is_empty() {
@@ -2399,9 +2505,15 @@ async fn media_proxy(
                 req = req.header(header::RANGE, value);
             }
         }
-        if let Some(cookie) = cookie_header.as_ref() {
-            if let Ok(value) = HeaderValue::from_str(cookie) {
-                req = req.header(header::COOKIE, value);
+        let wants_cookie = url::Url::parse(target)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+            .is_some_and(|h| media_proxy_wants_cookie(&h));
+        if wants_cookie {
+            if let Some(cookie) = cookie_header.as_ref() {
+                if let Ok(value) = HeaderValue::from_str(cookie) {
+                    req = req.header(header::COOKIE, value);
+                }
             }
         }
         req
@@ -3539,5 +3651,72 @@ mod share_link_tests {
         assert_eq!(code, StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ── 媒体代理：SSRF / Cookie 外泄 ─────────────────────────────────────
+
+    /// 回归锁（2026-12-13）：`/api/media/proxy` 以前对 `url` 零校验，实测
+    /// `?url=http://127.0.0.1:39143/api/config` 回 200 + 本站配置，
+    /// `?url=http://127.0.0.1:9223/json/version` 回 200，`?url=http://127.0.0.1:8787/`
+    /// 能摸到隔壁 smart_gateway 的探活；还带把 8650 字节 Cookie 发出去。
+    #[test]
+    fn media_proxy_rejects_local_and_foreign_hosts() {
+        // 真实 CDN / 网页域：放行。
+        for ok in [
+            "https://v11-weba.douyinvod.com/x/video/tos/cn/?a=1",
+            "https://p3-pc-sign.douyinpic.com/aweme/100x100/a.jpeg?x=1",
+            "https://sf11-cdn-tos.douyinstatic.com/obj/x.mp3",
+            "https://www.douyin.com/aweme/v1/play/?video_id=v0&ratio=1080p",
+            "https://api-play-hl.amemv.com/aweme/v1/play/?video_id=v1",
+            "https://p26-safelight.byteimg.com/x.jpeg",
+        ] {
+            assert!(media_proxy_host(ok).is_ok(), "应当放行：{ok}");
+        }
+
+        // 本机目标：一律拒（这正是实测能打通的三个）。
+        for local in [
+            "http://127.0.0.1:39143/api/config",
+            "http://127.0.0.1:9223/json/version",
+            "http://127.0.0.1:8787/",
+            "http://localhost:39143/api/config",
+            "http://[::1]:8787/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(
+                media_proxy_host(local).is_err(),
+                "本机/内网目标必须拒绝：{local}"
+            );
+        }
+
+        // 看着像抖音的假域、带 userinfo 的、非 http(s) 的：都要拒。
+        for bad in [
+            "https://evil-douyin.com/x.jpg",
+            "https://douyin.com.evil.tld/x.jpg",
+            "https://xin-douyin.com/x.jpg",
+            "https://user:pw@v11-weba.douyinvod.com/x",
+            "file:///C:/Windows/win.ini",
+            "ftp://v11-weba.douyinvod.com/x",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                media_proxy_host(bad).is_err(),
+                "必须拒绝：{bad}"
+            );
+        }
+    }
+
+    /// CDN 只认 URL 签名，不带 Cookie —— 而网页/API 域才需要。
+    #[test]
+    fn media_proxy_only_sends_cookie_to_douyin_api_hosts() {
+        for host in ["www.douyin.com", "api-play-hl.amemv.com", "api.amemv.com"] {
+            assert!(media_proxy_wants_cookie(host), "{host} 需要 Cookie");
+        }
+        for host in [
+            "v11-weba.douyinvod.com",
+            "p3-pc-sign.douyinpic.com",
+            "sf11-cdn-tos.douyinstatic.com",
+        ] {
+            assert!(!media_proxy_wants_cookie(host), "{host} 不该带 Cookie");
+        }
     }
 }
