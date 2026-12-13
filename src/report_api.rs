@@ -248,30 +248,205 @@ async fn read_handler(Query(query): Query<HashMap<String, String>>) -> Response 
         .into_response();
     }
     match page_proxy::page_fetch_get(&url).await {
-        Ok(parsed) => {
-            // ★ `page_fetch_get` 回的是 `{http_status, body: "<原始 JSON 字符串>"}`（body 是
-            // 字符串不是对象），直接 `parsed.get("aweme_list")` 永远是 None —— 必须再解析
-            // 一层 body，否则读接口恒回 count:0，会让人误判「上报没生效」。
-            let inner: Value = parsed
-                .get("body")
-                .and_then(|v| v.as_str())
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
-            let ids: Vec<String> = inner
-                .get("aweme_list")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            item.get("aweme_id")
-                                .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Json(json!({ "success": true, "count": ids.len(), "ids": ids })).into_response()
-        }
+        Ok(parsed) => match history_read_ids(&parsed) {
+            Ok(ids) => {
+                Json(json!({ "success": true, "count": ids.len(), "ids": ids })).into_response()
+            }
+            Err(message) => {
+                let mut payload = json!({ "success": false, "message": message });
+                if history_read_mentions_login(&message) {
+                    payload["need_login"] = json!(true);
+                }
+                Json(payload).into_response()
+            }
+        },
         Err(message) => Json(json!({ "success": false, "message": message })).into_response(),
+    }
+}
+
+/// 从 `page_fetch_get` 的 `{http_status, body}` 里取出官方历史的 aweme_id 列表。
+///
+/// ★ 2026-12-14 巡检：原来这里是三层 `unwrap_or`：
+///
+/// ```text
+/// parsed.get("body")…from_str(..).ok().unwrap_or(Value::Null)   // 解析失败 → Null
+/// inner.get("aweme_list")…unwrap_or_default()                   // 缺列表 → 空
+/// ```
+///
+/// 于是**每一种失败都收敛成 `{"success": true, "count": 0, "ids": []}`** ——
+/// 文件顶上那段注释记的正是这个坑（「冷启期失败被上报成 success:true count:0，
+/// 会让人误判「上报没生效」」），但只修了「代理窗没跑」那一层，回包这一层没动。
+/// 现在按状态码/回包形态分开判，失败一律 `Err`（调用方回 `success:false`）。
+///
+/// 判据（与 `api::list_or_error`、`action_api::notices_list_from_body` 同口径）：
+///
+/// | 回包 | 判定 |
+/// | --- | --- |
+/// | `http_status` 缺失或非 200 | `Err`（页面上下文没拿到响应） |
+/// | `body` 缺失 / 空白 | `Err`（代理页可能尚未就绪） |
+/// | `body` 不是 JSON | `Err`（带字节数，便于看出是残包还是 HTML） |
+/// | 有 `aweme_list` 数组 | `Ok`（哪怕 `status_code` 非零也照收，别丢数据） |
+/// | 无列表 + `status_code == 0` | `Ok([])` —— 真的没有历史记录 |
+/// | 无列表 + `status_code != 0` | `Err`，文案带上游 `status_msg` / `message` |
+/// | 无列表 + 无 `status_code` | `Err`（几十字节残包的典型形态） |
+fn history_read_ids(parsed: &Value) -> Result<Vec<String>, String> {
+    let http_status = parsed
+        .get("http_status")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if http_status != 200 {
+        return Err(format!(
+            "读官方历史失败：页面上下文 HTTP {http_status}（未拿到响应体）"
+        ));
+    }
+    let Some(body) = parsed.get("body").and_then(|v| v.as_str()) else {
+        return Err("读官方历史失败：页面上下文没有返回响应体".to_string());
+    };
+    if body.trim().is_empty() {
+        return Err(
+            "读官方历史失败：上游响应体为空（代理页可能尚未就绪，请稍后重试）".to_string(),
+        );
+    }
+    let Ok(inner) = serde_json::from_str::<Value>(body) else {
+        return Err(format!(
+            "读官方历史失败：上游回包不是 JSON（{} 字节）",
+            body.len()
+        ));
+    };
+    let status_code = inner.get("status_code").and_then(|v| v.as_i64());
+    if let Some(arr) = inner.get("aweme_list").and_then(|v| v.as_array()) {
+        return Ok(arr
+            .iter()
+            .filter_map(|item| {
+                item.get("aweme_id")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect());
+    }
+    match status_code {
+        Some(0) => Ok(Vec::new()),
+        Some(code) => Err(format!(
+            "读官方历史失败（status_code={code}）：{}",
+            history_read_upstream_message(&inner)
+        )),
+        None => Err(
+            "读官方历史失败：上游未返回历史列表（响应缺少 status_code，可能是接口临时异常，请稍后重试）"
+                .to_string(),
+        ),
+    }
+}
+
+fn history_read_upstream_message(inner: &Value) -> &str {
+    inner
+        .get("status_msg")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            inner
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("上游未给出原因")
+}
+
+/// 这条读接口只喂「官方已看」徽章（前端 `.catch(()=>{})`，不看 `success`），
+/// 所以 `need_login` 只是把实情带出去，不会打断用户。文案本身**不写**「请重新登录」，
+/// 免得不该重登的时候把人送去重扫码 —— 由这个判据决定要不要标记登录态。
+fn history_read_mentions_login(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "未登录",
+        "请先登录",
+        "登录态",
+        "登录已失效",
+        "status_code=8",
+        "not logged in",
+        "session expired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(&needle.to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(http_status: u64, body: &str) -> Value {
+        json!({ "http_status": http_status, "body": body })
+    }
+
+    #[test]
+    fn real_list_is_returned_unchanged() {
+        let body = r#"{"status_code":0,"aweme_list":[{"aweme_id":"111"},{"aweme_id":"222"}]}"#;
+        let ids = history_read_ids(&envelope(200, body)).expect("正常回包必须成功");
+        assert_eq!(ids, vec!["111".to_string(), "222".to_string()]);
+    }
+
+    #[test]
+    fn non_zero_status_with_list_still_keeps_data() {
+        // 上游偶尔用非零码带数据回来，别因为「要求纯」把真数据丢掉。
+        let body = r#"{"status_code":5,"status_msg":"partial","aweme_list":[{"aweme_id":"9"}]}"#;
+        let ids = history_read_ids(&envelope(200, body)).unwrap();
+        assert_eq!(ids, vec!["9".to_string()]);
+    }
+
+    #[test]
+    fn zero_status_without_list_is_genuinely_empty() {
+        let ids = history_read_ids(&envelope(200, r#"{"status_code":0}"#)).unwrap();
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn unparseable_body_is_an_error_not_empty_success() {
+        // HTML 错误页 / 被截断的 JSON 都算残包。
+        let err = history_read_ids(&envelope(200, "<html>502 Bad Gateway</html>")).unwrap_err();
+        assert!(err.contains("不是 JSON"), "实际文案: {err}");
+        assert!(err.contains("读官方历史失败"));
+    }
+
+    #[test]
+    fn residual_packet_without_status_code_is_an_error() {
+        // 实测其它只读接口在请求形态不对时回的就是这种几十字节残包。
+        let err = history_read_ids(&envelope(200, r#"{"aweme_list":null}"#)).unwrap_err();
+        assert!(err.contains("缺少 status_code"), "实际文案: {err}");
+        assert!(!err.contains("重新登录"), "残包不该把人送去重扫码: {err}");
+        assert!(!history_read_mentions_login(&err));
+    }
+
+    #[test]
+    fn non_zero_status_message_is_carried_out() {
+        let body = r#"{"status_code":8,"status_msg":"用户未登录"}"#;
+        let err = history_read_ids(&envelope(200, body)).unwrap_err();
+        assert!(err.contains("status_code=8"), "实际文案: {err}");
+        assert!(err.contains("用户未登录"));
+        assert!(history_read_mentions_login(&err));
+        let blank = history_read_ids(&envelope(200, r#"{"status_code":7}"#)).unwrap_err();
+        assert!(blank.contains("上游未给出原因"), "实际文案: {blank}");
+    }
+
+    #[test]
+    fn transport_failures_are_errors() {
+        for env in [
+            json!({ "http_status": 403, "body": "{}" }),
+            json!({ "http_status": 0, "body": "" }),
+            json!({ "body": "{}" }),
+            envelope(200, "   "),
+            json!({ "http_status": 200 }),
+        ] {
+            let err = history_read_ids(&env).unwrap_err();
+            assert!(err.starts_with("读官方历史失败"), "{env} → {err}");
+        }
+    }
+
+    #[test]
+    fn login_needle_matching_is_narrow() {
+        assert!(history_read_mentions_login("用户未登录"));
+        assert!(history_read_mentions_login("status_code=8"));
+        assert!(history_read_mentions_login("Session Expired"));
+        assert!(!history_read_mentions_login("网络超时"));
+        assert!(!history_read_mentions_login("读官方历史失败：上游响应体为空"));
+        assert!(!history_read_mentions_login(""));
     }
 }
