@@ -24,7 +24,7 @@ use crate::downloads::{
     TaskStatus,
 };
 
-const LOCAL_MEDIA_EXTENSIONS: &[&str] = &[
+pub(crate) const LOCAL_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "m4v", "webm", "mkv", "avi", "flv", "jpg", "jpeg", "png", "webp", "gif", "avif",
     "heic", "heif", "mp3", "m4a", "aac", "wav", "flac", "ogg",
 ];

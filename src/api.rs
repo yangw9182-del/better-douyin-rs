@@ -2645,14 +2645,65 @@ async fn media_proxy(
     out
 }
 
-async fn local_media(Query(query): Query<BTreeMap<String, String>>, headers: HeaderMap) -> Response {
-    let Some(path) = query.get("path").cloned().filter(|p| !p.is_empty()) else {
+/// `/api/local-media` 的放行判据。
+///
+/// ★ 2026-12-13 实测：以前这里只判 `exists() && is_file()`，于是
+/// `GET /api/local-media?path=C:/Windows/win.ini` 直接回 **200 + win.ini 全文**。
+/// 服务只监听 127.0.0.1，但 WebView 里任何页面（包括抖音自己的页面、
+/// 以及被注入的任意脚本）都能对本机端口发跨域请求，`CorsLayer::permissive()`
+/// 还替它把 CORS 头补齐了 —— 等于给整台机器开了一个任意文件读取口子。
+///
+/// 现在只放行「下载目录子树内 + 扩展名是媒体」的文件：
+/// 前端拿 `local-media` 的地方只有下载历史的 `path`（`downloads-view` 的
+/// `Pe(t.path)`、播放器的本地文件），它们全部来自对 `base_dir` 的扫描。
+fn local_media_path_allowed(
+    root: &std::path::Path,
+    requested: &std::path::Path,
+) -> Result<std::path::PathBuf, (StatusCode, &'static str)> {
+    if !requested.is_file() {
+        return Err((StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    // 必须规范化后再比：`..`、8.3 短名、目录联接/符号链接都在这步收敛掉，
+    // 否则 `D:/下载/../Windows/win.ini` 这种路径能骗过前缀判断。
+    let Ok(target) = std::fs::canonicalize(requested) else {
+        return Err((StatusCode::NOT_FOUND, "文件不存在"));
+    };
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Err((StatusCode::NOT_FOUND, "下载目录不存在，请先在设置页选择目录"));
+    };
+    if !target.starts_with(&root) {
+        return Err((StatusCode::FORBIDDEN, "只允许读取下载目录内的文件"));
+    }
+    let ext = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !crate::download_api::LOCAL_MEDIA_EXTENSIONS.contains(&ext.as_str()) {
+        return Err((StatusCode::FORBIDDEN, "只允许读取媒体文件（视频/图片/音频）"));
+    }
+    Ok(target)
+}
+
+async fn local_media(
+    State(state): State<SharedState>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(raw) = query.get("path").cloned().filter(|p| !p.is_empty()) else {
         return fail_with_code(StatusCode::BAD_REQUEST, "缺少 path 参数");
     };
-    let path = std::path::PathBuf::from(&path);
-    if !path.exists() || !path.is_file() {
-        return fail_with_code(StatusCode::NOT_FOUND, "文件不存在");
-    }
+    let root = {
+        let config = state.config.read().await;
+        if config.base_dir.trim().is_empty() {
+            crate::config::default_download_dir()
+        } else {
+            std::path::PathBuf::from(&config.base_dir)
+        }
+    };
+    let path = match local_media_path_allowed(&root, std::path::Path::new(&raw)) {
+        Ok(p) => p,
+        Err((code, message)) => return fail_with_code(code, message),
+    };
     // ★ 2026-12-04：以前这里用 `tokio::fs::read` 把**整个文件**读进内存再切片。
     // 播放器每 seek 一次就发一个 Range 请求，一个 1 GB 的 4K 视频播一遍
     // 会反复分配/释放整份文件 → 内存峰值暴涨、GC 压力大、seek 卡顿。
@@ -3437,5 +3488,56 @@ mod share_link_tests {
         ] {
             assert!(!valid_aweme_id(bad), "非法 id 不该放行：{bad:?}");
         }
+    }
+
+    // ── 本地媒体：任意文件读取口子 ──────────────────────────────────────
+
+    /// 回归锁（2026-12-13）：`GET /api/local-media?path=C:/Windows/win.ini`
+    /// 以前回 200 + win.ini 全文。只监听 127.0.0.1 不算隔离 —— WebView 里的
+    /// 任意脚本都能打本机端口，所以这等于任意文件读取。
+    #[test]
+    fn local_media_blocks_outside_root_and_non_media() {
+        let base = std::env::temp_dir().join(format!("bd_localmedia_{}", std::process::id()));
+        let inside = base.join("作者").join("片子");
+        std::fs::create_dir_all(&inside).expect("mkdir");
+        let mp4 = inside.join("a.mp4");
+        std::fs::write(&mp4, b"fake").expect("write mp4");
+        let txt = inside.join("secret.txt");
+        std::fs::write(&txt, b"secret").expect("write txt");
+
+        // 目录内的媒体：放行，并回规范化后的绝对路径。
+        let got = local_media_path_allowed(&base, &mp4).expect("目录内媒体必须放行");
+        assert_eq!(
+            got,
+            std::fs::canonicalize(&mp4).expect("canonicalize"),
+            "放行时应当返回规范化路径"
+        );
+
+        // 目录内的非媒体：拒。
+        let (code, _) = local_media_path_allowed(&base, &txt).expect_err("非媒体必须拒绝");
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 目录外（哪怕文件真的存在）：拒。
+        let outside = std::env::temp_dir().join("bd_localmedia_outside.mp4");
+        std::fs::write(&outside, b"x").expect("write outside");
+        let (code, _) = local_media_path_allowed(&base, &outside).expect_err("目录外必须拒绝");
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&outside);
+
+        // `..` 逃逸：指向目录外的 .mp4 也必须拦住。
+        let escape = inside.join("..").join("..").join("..").join("bd_localmedia_out.mp4");
+        std::fs::write(&escape, b"y").ok();
+        if escape.is_file() {
+            let (code, _) = local_media_path_allowed(&base, &escape).expect_err(".. 逃逸必须拒绝");
+            assert_eq!(code, StatusCode::FORBIDDEN);
+            let _ = std::fs::remove_file(&escape);
+        }
+
+        // 不存在的路径：404，不是 200 空体。
+        let (code, _) = local_media_path_allowed(&base, &inside.join("没有.mp4"))
+            .expect_err("不存在的文件必须 404");
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
