@@ -25,6 +25,50 @@ fn fail(message: impl Into<String>) -> Response {
     Json(json!({ "success": false, "message": message.into() })).into_response()
 }
 
+/// IM 读接口的失败文案是否属于「登录态失效」。
+///
+/// `im::im_request` 在 `status_code != 0` 时把上游 `status_msg` 原样 `bail`
+/// 出来（实测这条接口失效时就是「用户未登录」，见报告 3.20 的取证表：
+/// `/aweme/v1/web/im/spotlight/relation/` 回 `status_code:8`）。
+fn im_error_is_login(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "未登录",
+        "请先登录",
+        "登录已失效",
+        "登录态",
+        "status_code=8",
+        "not login",
+        "not logged in",
+        "session expired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(&needle.to_lowercase()))
+}
+
+/// IM 读接口的标准失败回包。
+///
+/// ★ 2026-12-14：`friend_online_status` 原来用 `Err(_)` 把 spotlight 的失败整个
+/// 丢掉，然后在「拿不到好友关系」时对用户断言「Cookie 可用」。而这条接口登录态
+/// 失效时回的正是 `status_code:8 用户未登录` —— 有证据说 Cookie 不能用，
+/// 却告诉用户能用。用户于是去查网络、查代理、重启应用，唯独不会去重新登录。
+/// 登录类失败统一带 `need_login`（与 `http::ApiResponse::needs_auth_action` 同一套
+/// 语义），其余失败沿用原来的「前缀: 原文」格式，一字不改。
+fn im_failure_payload(prefix: &str, err: &str) -> Value {
+    if im_error_is_login(err) {
+        return json!({
+            "success": false,
+            "need_login": true,
+            "message": format!("{prefix}：登录已失效（{err}），请重新登录后再试"),
+        });
+    }
+    json!({ "success": false, "message": format!("{prefix}: {err}") })
+}
+
+fn im_failure_response(prefix: &str, err: &str) -> Response {
+    ok(im_failure_payload(prefix, err))
+}
+
 fn str_of(payload: &Value, keys: &[&str]) -> String {
     for key in keys {
         if let Some(text) = payload.get(*key).and_then(|v| v.as_str()) {
@@ -199,13 +243,20 @@ async fn friend_online_status(
     let provided = sanitize_sec_user_ids(&string_list(&payload, &["sec_user_ids", "secUserIds"]));
     let conv_ids = string_list(&payload, &["conv_ids", "convIds"]);
 
-    let (mut sec_user_ids, recent) = match im::spotlight_relations(&client, 500).await {
-        Ok(response) => (
-            sanitize_sec_user_ids(&im::spotlight_sec_user_ids(&response, 500)),
-            im::recent_interactions(&response),
-        ),
-        Err(_) => (Vec::new(), Vec::new()),
-    };
+    // ★ 2026-12-14：原来这里是 `Err(_) => (Vec::new(), Vec::new())`，把 spotlight 的
+    // 失败原因整个丢掉，之后只能对用户断言「Cookie 可用」。可这条接口登录态失效时
+    // 回的正是 `status_code:8 用户未登录`（报告 3.20 取证表逐条实测）—— 有证据说
+    // Cookie 不能用，却反过来告诉用户能用。现在保留错误原文，只在「最终一条
+    // sec_uid 都没拿到」时才把它作为原因回报。
+    let (mut sec_user_ids, recent, spotlight_error) =
+        match im::spotlight_relations(&client, 500).await {
+            Ok(response) => (
+                sanitize_sec_user_ids(&im::spotlight_sec_user_ids(&response, 500)),
+                im::recent_interactions(&response),
+                None::<String>,
+            ),
+            Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
+        };
 
     // spotlight 的原始顺序里，最近聊过 / 互关的好友本应靠前，但实测拿到的顺序
     // 和 `recent_interactions` 几乎不重叠（第 1 页 20 人里 0 个有火花）。
@@ -241,10 +292,17 @@ async fn friend_online_status(
         sec_user_ids = provided;
     }
     if sec_user_ids.is_empty() {
-        return ok(json!({
-            "success": false,
-            "message": "没有获取到 IM 好友关系；Cookie 可用，但 spotlight relation 没有返回可用 sec_user_id。",
-        }));
+        // 三种成因必须分开说，否则用户会被引去修错的东西：
+        // 1. spotlight 真的失败且是登录态问题 → 带 need_login，让他去重登；
+        // 2. spotlight 失败但原因不是登录 → 报出上游原文，别再说「Cookie 可用」；
+        // 3. spotlight 成功、只是没有任何可用 sec_uid → 这才是原来那句（逐字保留）。
+        return match spotlight_error {
+            Some(err) => im_failure_response("没有获取到 IM 好友关系", &err),
+            None => ok(json!({
+                "success": false,
+                "message": "没有获取到 IM 好友关系；Cookie 可用，但 spotlight relation 没有返回可用 sec_user_id。",
+            })),
+        };
     }
 
     {
@@ -281,7 +339,7 @@ async fn friend_online_status(
                 }
                 user_info_data.extend(im::sec_uid_records(&response));
             }
-            Err(err) => return fail(format!("获取好友资料失败: {err}")),
+            Err(err) => return im_failure_response("获取好友资料失败", &err.to_string()),
         }
         match im::active_status(&client, &chunk, &conv_ids).await {
             Ok(response) => {
@@ -290,7 +348,7 @@ async fn friend_online_status(
                 }
                 active_status_data.extend(im::sec_uid_records(&response));
             }
-            Err(err) => return fail(format!("获取好友在线状态失败: {err}")),
+            Err(err) => return im_failure_response("获取好友在线状态失败", &err.to_string()),
         }
     }
 
@@ -327,7 +385,7 @@ async fn share_friends(State(state): State<SharedState>, Json(payload): Json<Val
                 "has_more": false,
             }))
         }
-        Err(err) => fail(format!("获取分享好友失败: {err}")),
+        Err(err) => im_failure_response("获取分享好友失败", &err.to_string()),
     }
 }
 
@@ -375,7 +433,7 @@ async fn friend_messages(State(state): State<SharedState>, Json(payload): Json<V
             }
             ok(value)
         }
-        Err(err) => fail(format!("获取私信历史失败: {err}")),
+        Err(err) => im_failure_response("获取私信历史失败", &err.to_string()),
     }
 }
 
@@ -491,7 +549,7 @@ async fn send_friend_message(
             crate::page_proxy::extend_im_lease();
             ok(value)
         }
-        Err(err) => fail(format!("发送私信失败: {err}")),
+        Err(err) => im_failure_response("发送私信失败", &err.to_string()),
     }
 }
 
@@ -856,5 +914,68 @@ mod tests {
         assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [{ "err_code": 5 }] })).is_err());
         // 真正确认。
         assert!(read_receipt_verdict(&json!({ "msg_ids_resp": [{ "err_code": 0 }] })).is_ok());
+    }
+
+    /// 登录态判定：`im::im_request` 会把上游 `status_msg` 原样 bail 出来，
+    /// 所以这里认的是「上游原文里的字」，不是错误码结构。
+    #[test]
+    fn im_login_error_is_recognised_from_upstream_text() {
+        // 报告 3.20 取证：`/aweme/v1/web/im/spotlight/relation/` 失效时回 status_code 8。
+        assert!(im_error_is_login("用户未登录"));
+        assert!(im_error_is_login("status_code=8"));
+        assert!(im_error_is_login("请先登录后再试"));
+        assert!(im_error_is_login("登录态已失效"));
+        // `im.rs::post_frame` 的 KICK 文案含「登录态已被作废」。
+        assert!(im_error_is_login(
+            "服务端返回 KICK：本次写操作被判为风险请求，登录态已被作废，请重新登录后再试（接口 x）"
+        ));
+        assert!(im_error_is_login("not logged in"));
+        assert!(im_error_is_login("Session Expired"));
+
+        // 与登录无关的失败不能被误标成要重登，否则用户会白白重扫一次码。
+        assert!(!im_error_is_login("网络超时"));
+        assert!(!im_error_is_login("IM 接口请求失败（HTTP 502）"));
+        assert!(!im_error_is_login("conversation not found"));
+        assert!(!im_error_is_login(""));
+    }
+
+    /// 登录类失败必须带 `need_login`，非登录类失败的文案要与改动前逐字一致。
+    #[test]
+    fn login_failure_carries_need_login_and_keeps_original_text() {
+        let payload = im_failure_payload("获取私信历史失败", "用户未登录");
+        assert_eq!(payload["success"], json!(false));
+        assert_eq!(payload["need_login"], json!(true));
+        let message = payload["message"].as_str().unwrap();
+        // 前缀和上游原文都要在，用户才知道是哪一步、上游说了什么。
+        assert!(message.contains("获取私信历史失败"));
+        assert!(message.contains("用户未登录"));
+        assert!(message.contains("登录已失效"));
+        assert!(message.contains("请重新登录"));
+    }
+
+    /// 非登录失败：不许多塞 `need_login`，也不许改文案格式。
+    ///
+    /// 这几处原来都是 `fail(format!("{前缀}: {err}"))`，前端和用户已经习惯这个
+    /// 形状；改动只应发生在「确实是登录态问题」的分支上。
+    #[test]
+    fn non_login_failure_is_byte_identical_to_before() {
+        let payload = im_failure_payload("获取好友资料失败", "网络超时");
+        assert_eq!(payload["success"], json!(false));
+        assert!(
+            payload.get("need_login").is_none(),
+            "非登录失败不能带 need_login，否则前端会弹重登"
+        );
+        assert_eq!(payload["message"], json!("获取好友资料失败: 网络超时"));
+    }
+
+    /// 「Cookie 可用」这句只允许在没有错误、且真的没返回 sec_uid 时出现。
+    #[test]
+    fn cookie_available_claim_only_when_spotlight_succeeded() {
+        // spotlight 失败 → 走 im_failure_response，不可能出现「Cookie 可用」。
+        let failed = im_failure_payload("没有获取到 IM 好友关系", "用户未登录");
+        assert!(!failed["message"].as_str().unwrap().contains("Cookie 可用"));
+
+        let unknown = im_failure_payload("没有获取到 IM 好友关系", "IM 接口请求失败（HTTP 502）");
+        assert!(!unknown["message"].as_str().unwrap().contains("Cookie 可用"));
     }
 }
