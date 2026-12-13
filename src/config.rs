@@ -81,6 +81,16 @@ impl Default for Config {
     }
 }
 
+/// `Config::decode_text` 的结果：解析出来的配置 + 为此丢掉的字段 + 是否整份失败。
+pub struct ConfigDecode {
+    pub cfg: Config,
+    /// 字段名（存在但类型不对、已回退默认值）。
+    pub dropped: Vec<String>,
+    /// 整份文本都不是 JSON 对象（截断 / 写残），配置已全部回退默认值。
+    pub fatal: bool,
+}
+
+
 impl Config {
     /// WebView2 用户数据目录：持久化后 HTTP/GPU 缓存可复用，避免每次启动重建。
     pub fn webview_data_dir() -> PathBuf {
@@ -114,14 +124,138 @@ impl Config {
 
     pub fn load() -> Self {
         let path = Self::path();
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_default(),
-            Err(_) => Config::default(),
+        let decoded = match std::fs::read_to_string(&path) {
+            Ok(text) => Self::decode_text(&text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(err) => {
+                // 文件在但读不出来（被独占、权限、盘掉线）。不能当成「没有配置」：
+                // 那会让下一次落盘把用户原来的 Cookie/账号直接盖掉。
+                Self::note_load_problem(&path, &format!("配置读取失败（{err}）"));
+                return Config::default();
+            }
         };
+        let mut cfg = decoded.cfg;
+        if !decoded.dropped.is_empty() || decoded.fatal {
+            let why = if decoded.fatal {
+                "文件整体不是合法 JSON（多半被手工改坏/被别的工具写残）".to_string()
+            } else {
+                format!("这些字段类型不对，已回退默认值：{}", decoded.dropped.join(", "))
+            };
+            // ★ 2026-12-14 巡检：原来这里是
+            //   `serde_json::from_str::<Config>(&text).unwrap_or_default()`
+            // —— **一个字段类型不对（甚至只是 cookie 写成了 null）就让整份配置
+            // 变回默认值**：Cookie、账号列表、下载目录全没了，而且一句日志都不打。
+            // 用户下次点「保存设置」时整份默认配置落盘，原文件被覆盖，
+            // 只能重新扫码登录。现在：字段级容错（坏字段只丢它自己）+ 原文件备份 +
+            // 明确日志。
+            Self::note_load_problem(&path, &why);
+        }
         if Self::purge_auth_tickets_enabled() && cfg.sanitize_auth_tickets() {
             cfg.save_best_effort();
         }
         cfg
+    }
+
+    /// 解析配置文本，坏字段只丢它自己。
+    ///
+    /// 判据：先当 JSON 解析；不是 JSON 对象（截断、写残）才整体回退默认值，
+    /// 并把 `fatal` 置真让调用方留备份 + 报日志。
+    pub fn decode_text(text: &str) -> ConfigDecode {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return ConfigDecode {
+                cfg: Config::default(),
+                dropped: Vec::new(),
+                fatal: true,
+            };
+        };
+        if !value.is_object() {
+            return ConfigDecode {
+                cfg: Config::default(),
+                dropped: Vec::new(),
+                fatal: true,
+            };
+        }
+        let (cfg, dropped) = Self::from_value_lenient(&value);
+        ConfigDecode {
+            cfg,
+            dropped,
+            fatal: false,
+        }
+    }
+
+    /// 逐字段反序列化：某个字段写坏了只回退这一个字段，其余照用。
+    ///
+    /// 与 `#[serde(default)]` 的整体反序列化结果**完全一致**（缺字段仍用默认值，
+    /// 未知字段仍被忽略），唯一的区别是「存在但类型不对」的字段不再连累全文件。
+    fn from_value_lenient(value: &serde_json::Value) -> (Config, Vec<String>) {
+        let mut cfg = Config::default();
+        let mut dropped = Vec::new();
+        macro_rules! take {
+            ($($field:ident),+ $(,)?) => {$(
+                if let Some(raw) = value.get(stringify!($field)) {
+                    match serde_json::from_value(raw.clone()) {
+                        Ok(v) => cfg.$field = v,
+                        Err(_) => dropped.push(stringify!($field).to_string()),
+                    }
+                }
+            )+};
+        }
+        take!(
+            cookie,
+            current_user_profile,
+            base_dir,
+            download_quality,
+            max_concurrent,
+            filename_template,
+            folder_name_template,
+            auto_create_folder,
+            download_live_photo_video,
+            download_live_photo_image,
+            ssl_verify,
+            accounts,
+            current_sec_uid,
+            im_friend_sec_user_ids,
+            im_friend_include_all_users,
+            im_friend_refresh_interval_seconds,
+            relation_signer,
+        );
+        // `proxy` 不能用上面的宏：它的 `deserialize_with = "empty_string_as_none"`
+        // 只在「反序列化整个 Config」时生效，`from_value::<Option<String>>` 会
+        // 把 `""` 解成 `Some("")`。必须手动走同一套归一化，否则空串代理会被当成
+        // 「设置了代理」交给 HTTP 客户端。
+        if let Some(raw) = value.get("proxy") {
+            match serde_json::from_value::<Option<String>>(raw.clone()) {
+                Ok(v) => cfg.proxy = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                Err(_) => dropped.push("proxy".to_string()),
+            }
+        }
+        (cfg, dropped)
+    }
+
+    /// 一个进程只报一次、只备份一次（`load()` 在多个模块里反复调用）。
+    fn note_load_problem(path: &Path, why: &str) {
+        static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if NOTED.set(()).is_err() {
+            return;
+        }
+        tracing::error!("[config] {why}（{}）", path.display());
+        eprintln!(
+            "[config] {why}（{}）。原文件已备份为同名 .broken 文件，\
+             重新保存设置前请勿覆盖 —— 否则 Cookie/账号会丢，需要重新扫码登录。",
+            path.display()
+        );
+        // 备份而不是改名/删除：`Config::path()` 靠「文件存在」选路径，
+        // 改名会让它回落到 CWD 的 config.json（开发期）或直接写新文件。
+        let backup = path.with_extension(format!(
+            "json.broken.{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        if let Err(err) = std::fs::copy(path, &backup) {
+            tracing::error!("[config] 备份失败（{} → {}）：{err}", path.display(), backup.display());
+        }
     }
 
     /// 是否允许启动时清票：`BD_PURGE_AUTH_TICKETS=1` 才开。
@@ -384,5 +518,102 @@ mod tests {
             "写到目录路径上必须报错，绝不能回 Ok"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一个字段类型不对，不许把整份配置（Cookie / 账号）一起打回默认值。
+    ///
+    /// 回归锁（2026-12-14）：原来是 `serde_json::from_str::<Config>(&text)
+    /// .unwrap_or_default()` —— `"cookie": null` 这种单字段错误会让整个文件失效。
+    #[test]
+    fn one_broken_field_does_not_wipe_the_whole_config() {
+        let text = r#"{
+            "cookie": null,
+            "base_dir": "D:\\下载\\保留",
+            "max_concurrent": 9,
+            "accounts": [{"sec_uid":"sec1","nickname":"甲","avatar_thumb":"","cookie":"c=1","is_valid":true}]
+        }"#;
+        let decoded = Config::decode_text(text);
+        assert!(!decoded.fatal, "字段级错误不该判成整份失败");
+        assert_eq!(decoded.dropped, vec!["cookie".to_string()]);
+        // 坏字段回退默认值，好字段必须原样保住。
+        assert_eq!(decoded.cfg.cookie, "");
+        assert_eq!(decoded.cfg.base_dir, r"D:\下载\保留");
+        assert_eq!(decoded.cfg.max_concurrent, 9);
+        assert_eq!(decoded.cfg.accounts.len(), 1);
+        assert_eq!(decoded.cfg.accounts[0].sec_uid, "sec1");
+        // 缺字段仍走默认值（与 `#[serde(default)]` 行为一致）。
+        assert_eq!(decoded.cfg.download_quality, "auto");
+        assert!(decoded.cfg.ssl_verify);
+    }
+
+    /// 真正写残的文件（不是 JSON / 不是对象）必须标记 fatal，让调用方备份 + 报日志。
+    #[test]
+    fn truncated_json_is_reported_as_fatal() {
+        for text in [r#"{"cookie":"a=1","base_dir":"D:\\x"#, "", "null", "[]", "123"] {
+            let decoded = Config::decode_text(text);
+            assert!(
+                decoded.fatal,
+                "这份文本应判为整份失败（load 才会备份+报日志）：{text:?}"
+            );
+            assert!(decoded.dropped.is_empty());
+            assert_eq!(decoded.cfg.base_dir, Config::default().base_dir);
+        }
+    }
+
+    /// 合法完整文件解码后必须与直接 serde 反序列化逐字段一致（防「容错」引入偏差）。
+    #[test]
+    fn lenient_decode_matches_serde_on_good_input() {
+        let mut original = Config::default();
+        original.cookie = "sessionid=abc; ttwid=def".into();
+        original.base_dir = r"E:\vh".into();
+        original.max_concurrent = 12;
+        original.proxy = Some("http://127.0.0.1:7890".into());
+        original.ssl_verify = false;
+        original.im_friend_sec_user_ids = vec!["u1".into(), "u2".into()];
+        original.accounts.push(Account {
+            sec_uid: "s".into(),
+            nickname: "n".into(),
+            avatar_thumb: "a".into(),
+            cookie: "c=1".into(),
+            is_valid: false,
+        });
+        let text = serde_json::to_string(&original).expect("serialize");
+        let expected: Config = serde_json::from_str(&text).expect("serde");
+        let decoded = Config::decode_text(&text);
+        assert!(!decoded.fatal);
+        assert!(decoded.dropped.is_empty(), "{:?}", decoded.dropped);
+        assert_eq!(decoded.cfg.cookie, expected.cookie);
+        assert_eq!(decoded.cfg.base_dir, expected.base_dir);
+        assert_eq!(decoded.cfg.max_concurrent, expected.max_concurrent);
+        assert_eq!(decoded.cfg.proxy, expected.proxy);
+        assert_eq!(decoded.cfg.ssl_verify, expected.ssl_verify);
+        assert_eq!(
+            decoded.cfg.im_friend_sec_user_ids,
+            expected.im_friend_sec_user_ids
+        );
+        assert_eq!(decoded.cfg.accounts.len(), expected.accounts.len());
+        assert_eq!(decoded.cfg.accounts[0].is_valid, false);
+    }
+
+    /// `proxy` 的空串归一化在逐字段解码里也必须生效（`empty_string_as_none`
+    /// 只在整份反序列化时跑，`from_value::<Option<String>>` 会给出 `Some("")`）。
+    #[test]
+    fn lenient_decode_normalises_blank_proxy() {
+        let decoded = Config::decode_text(r#"{"proxy":"   "}"#);
+        assert!(!decoded.fatal);
+        assert!(decoded.dropped.is_empty());
+        assert_eq!(decoded.cfg.proxy, None, "空白代理必须当没设置");
+    }
+
+    /// 数组字段类型不对只丢该字段，别的字段照用。
+    #[test]
+    fn broken_collection_field_is_isolated() {
+        let decoded = Config::decode_text(
+            r#"{"accounts":"oops","im_friend_sec_user_ids":["ok"],"max_concurrent":5}"#,
+        );
+        assert_eq!(decoded.dropped, vec!["accounts".to_string()]);
+        assert!(decoded.cfg.accounts.is_empty());
+        assert_eq!(decoded.cfg.im_friend_sec_user_ids, vec!["ok".to_string()]);
+        assert_eq!(decoded.cfg.max_concurrent, 5);
     }
 }
