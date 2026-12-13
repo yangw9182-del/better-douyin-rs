@@ -1223,10 +1223,10 @@ async fn fetch_aweme_from_post(
     client: &DouyinClient,
     aweme_id: &str,
     sec_uid: &str,
-) -> anyhow::Result<Value> {
+) -> Result<Value, DetailError> {
     let sec_uid = sec_uid.trim();
     if sec_uid.is_empty() {
-        anyhow::bail!("缺少 sec_user_id，无法回退到作品列表");
+        return Err(DetailError::plain("缺少 sec_user_id，无法回退到作品列表"));
     }
 
     // 作品可能不在最近 20 条里，按 max_cursor 翻最多 3 页（60 条）再放弃。
@@ -1244,7 +1244,7 @@ async fn fetch_aweme_from_post(
         params.insert("whale_cut_token".into(), String::new());
         params.insert("count".into(), "20".into());
 
-        let resp = client
+        let resp = match client
             .get(
                 "/aweme/v1/web/aweme/post/",
                 params,
@@ -1252,9 +1252,21 @@ async fn fetch_aweme_from_post(
                 None,
                 3,
             )
-            .await?;
-        if resp.needs_auth_action() {
-            anyhow::bail!("作品列表接口要求验证");
+            .await
+        {
+            Ok(resp) => resp,
+            // 传输层错误：不是认证问题，原样把原因带上去。
+            Err(err) => return Err(DetailError::plain(err.to_string())),
+        };
+        if let Some(found) = DetailAuth::from_resp(&resp) {
+            // ★ 2026-12-14：这里以前 `bail!("作品列表接口要求验证")` ——
+            // 未登录 / 滑块 / Argus 拦截三种被压成同一句，上层再也分不出来。
+            // 现在把分类带出去（上层 `fetch_aweme_detail` 会合并进总信号）。
+            return Err(DetailError {
+                message: "作品列表接口要求验证".to_string(),
+                detail: None,
+                auth: Some(found),
+            });
         }
         let list = resp
             .body
@@ -1269,7 +1281,7 @@ async fn fetch_aweme_from_post(
         if let Some(item) = list.iter().find(|item| aweme_id_matches(item, aweme_id)) {
             let has_video = item.get("video").map(|v| !v.is_null()).unwrap_or(false);
             if !has_video {
-                anyhow::bail!("作品列表里该视频没有 video 字段");
+                return Err(DetailError::plain("作品列表里该视频没有 video 字段"));
             }
             return Ok(item.clone());
         }
@@ -1290,7 +1302,7 @@ async fn fetch_aweme_from_post(
         }
         max_cursor = next.to_string();
     }
-    anyhow::bail!("{}", last_error)
+    Err(DetailError::plain(last_error))
 }
 
 /// 已删除 / 无权限作品的判定：上游用 `filter_detail` 说明「为什么这条没了」，
@@ -1365,13 +1377,146 @@ fn invalid_detail_reason(body: &Value, message: &str) -> Option<String> {
     ))
 }
 
+/// 详情链上出现过的「认证类」信号（未登录 / 要验证 / 被风控拦截）。
+///
+/// ★ 2026-12-14：`fetch_aweme_detail` 原来是 `anyhow::Result<Value>`，把详情接口
+/// 两种 sign_mode 与 `aweme/post` 回退的所有失败压成一句字符串。`/api/parse_link`
+/// 与 `/api/video_detail` 再原样回 `{"success": false, "message": "…"}` ——
+/// `need_login` / `need_verify` / `blocked` / `verify_url` 一个都没有。前端
+/// （`index-B4PgFG0T.js`）的解析流程是这样分支的：
+///
+/// ```text
+/// if (i.need_login)  { dispatch("dy-cookie-invalid"); return }
+/// if (i.need_verify) { Ye({ verifyUrl: i.verify_url, onResume: () => parse(r) }) }
+/// ```
+///
+/// 两个分支都不会命中，于是用户只看到一句「链接解析失败」：Cookie 过期不会被
+/// 引导去重新登录，撞上滑块/风控也不会弹验证窗，卡在没有出口的提示上。
+/// 这里把认证类信号从详情链里**原样带出来**，交给两个 handler 拼进回包。
+#[derive(Default, Clone)]
+struct DetailAuth {
+    need_login: bool,
+    need_verify: bool,
+    blocked: bool,
+    verify_url: Option<String>,
+}
+
+impl DetailAuth {
+    /// 只认 `needs_auth_action()` 的三种（未登录 / 要验证 / Argus 拦截）——
+    /// 「作品已删除」「ID 不合法」不是认证问题，绝不能把用户引去点滑块。
+    fn from_resp(resp: &http::ApiResponse) -> Option<Self> {
+        if !resp.needs_auth_action() {
+            return None;
+        }
+        Some(Self {
+            need_login: resp.need_login,
+            need_verify: resp.need_verify,
+            blocked: resp.blocked,
+            verify_url: resp.verify_url.clone(),
+        })
+    }
+
+    /// 合并两段链上的信号（sign_mode=3 → sign_mode=1 → `aweme/post`）。
+    ///
+    /// 三个标志取「或」：任何一段链路说过「未登录 / 要验证 / 被拦截」，用户都可能
+    /// 得先过这一关。回哪种由 [`DetailError::payload`] 的固定优先级决定
+    /// （登录 > 验证 > 拦截）—— 登录态一恢复，滑块与风控通常一起消失。
+    fn merge(self, other: Self) -> Self {
+        Self {
+            need_login: self.need_login || other.need_login,
+            need_verify: self.need_verify || other.need_verify,
+            blocked: self.blocked || other.blocked,
+            verify_url: self.verify_url.or(other.verify_url),
+        }
+    }
+}
+
+fn absorb_auth(slot: &mut Option<DetailAuth>, found: DetailAuth) {
+    *slot = Some(match slot.take() {
+        Some(prev) => prev.merge(found),
+        None => found,
+    });
+}
+
+fn note_auth(slot: &mut Option<DetailAuth>, resp: &http::ApiResponse) {
+    if let Some(found) = DetailAuth::from_resp(resp) {
+        absorb_auth(slot, found);
+    }
+}
+
+/// 详情接口失败：说清「为什么」（`message` + 可选 `detail`），并带着认证类分类。
+struct DetailError {
+    message: String,
+    /// 完整链路文案（哪个 sign_mode 失败、列表回退为什么也失败）。只进回包的
+    /// `detail` 字段与日志，不当作面向用户的主提示 —— 主提示必须是一句可操作的
+    /// 话，否则前端弹出来的还是一整串技术流水账。
+    detail: Option<String>,
+    auth: Option<DetailAuth>,
+}
+
+impl DetailError {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail: None,
+            auth: None,
+        }
+    }
+
+    fn auth(auth: DetailAuth, detail: String) -> Self {
+        let message = if auth.need_login {
+            "登录已失效，请重新登录后再试"
+        } else if auth.need_verify {
+            "需要完成滑块验证后重试"
+        } else {
+            "接口被抖音风控拦截（Argus 签名校验未通过），重试也不会通过"
+        };
+        Self {
+            message: message.to_string(),
+            detail: Some(detail),
+            auth: Some(auth),
+        }
+    }
+
+    /// `{"success": false, …}`，认证类失败额外带前端认的字段。
+    ///
+    /// 优先级固定为 登录 > 验证 > 拦截：`need_login` 成立时前端走
+    /// `dy-cookie-invalid`（重新登录能把后两者一起解决）；否则 `need_verify`
+    /// 带 `verify_url` 打开验证窗，回调里重试解析；最后才是 `blocked`
+    /// —— 那条路重试无意义，不能让人白点一次滑块。
+    fn payload(self) -> Value {
+        let mut out = json!({ "success": false, "message": self.message });
+        if let Some(detail) = self.detail {
+            out["detail"] = json!(detail);
+        }
+        if let Some(auth) = self.auth {
+            let need_login = auth.need_login;
+            let need_verify = auth.need_verify;
+            let blocked = auth.blocked;
+            let verify_url = auth
+                .verify_url
+                .unwrap_or_else(|| "https://www.douyin.com/".to_string());
+            if need_login {
+                out["need_login"] = json!(true);
+                out["verify_url"] = json!(verify_url);
+            } else if need_verify {
+                out["need_verify"] = json!(true);
+                out["verify_url"] = json!(verify_url);
+            } else if blocked {
+                out["blocked"] = json!(true);
+            }
+        }
+        out
+    }
+}
+
 /// 取视频详情：详情接口按 Python 端策略先 skip_sign(0) 再签名(1) 双试，
 /// 都失败时回退到 `aweme/post`（见 [`fetch_aweme_from_post`]）。
 async fn fetch_aweme_detail(
     client: &DouyinClient,
     aweme_id: &str,
     fallback_sec_uid: &str,
-) -> anyhow::Result<Value> {
+) -> Result<Value, DetailError> {
     let mut params = BTreeMap::new();
     params.insert("aweme_id".into(), aweme_id.to_string());
     params.insert("aid".into(), "1128".into());
@@ -1393,6 +1538,9 @@ async fn fetch_aweme_detail(
     //  作品列表接口要求验证」—— 用户被引去点滑块，而滑块永远不可能成功。
     // 保留这条具体原因，最终报告时优先于「要求验证」。
     let mut param_error: Option<String> = None;
+    // ★ 2026-12-14：两条 sign_mode 与 `aweme/post` 回退里出现过的认证类信号，
+    // 全部链路走完还没拿到详情时用来决定失败的「类别」（见 [`DetailAuth`]）。
+    let mut auth: Option<DetailAuth> = None;
     // sign_mode=3 是 webSign（`aweme/detail` 同样在受保护清单里）。
     for sign_mode in [3u8, 1u8] {
         match client
@@ -1425,13 +1573,16 @@ async fn fetch_aweme_detail(
                 // 实测（2026-12-13）：已删除 id 在 sign_mode=3 就走到了这里 —— 旧代码只判
                 // `needs_auth_action()`，于是白白再打一次 sign_mode=1 并报「详情接口要求验证」。
                 if let Some(msg) = filter_detail_conclusive(&resp.body) {
-                    anyhow::bail!("作品已删除或无权查看：{msg}");
+                    return Err(DetailError::plain(format!("作品已删除或无权查看：{msg}")));
                 }
                 if let Some(msg) = filter_detail_msg(&resp.body) {
                     filter_msg.get_or_insert(msg);
                 }
                 // 详情端点被风控时不当作「Cookie 失效」，继续换模式 / 走回退。
+                // 但这一段链路确实见过「未登录 / 要验证 / 被拦截」——
+                // 记下来，整条链都拿不到详情时它才是用户该被引导的方向。
                 if resp.needs_auth_action() {
+                    note_auth(&mut auth, &resp);
                     detail_error = format!("详情接口要求验证（sign_mode={sign_mode}）");
                     continue;
                 }
@@ -1441,27 +1592,42 @@ async fn fetch_aweme_detail(
         }
     }
 
-    let post_err = match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid).await {
+    let post_auth = match fetch_aweme_from_post(client, aweme_id, fallback_sec_uid).await {
         Ok(item) => return Ok(item),
-        Err(err) => err.to_string(),
+        Err(err) => {
+            // `fetch_aweme_from_post` 的「要求验证」也是认证类信号（以前它同样被压成字符串）。
+            if let Some(found) = err.auth {
+                absorb_auth(&mut auth, found);
+            }
+            err.message
+        }
     };
     // 作品确实没了：直接说清楚，不要拼「要求验证」把用户引去点滑块。
     if let Some(msg) = filter_msg {
-        anyhow::bail!("作品已删除或无权查看：{msg}");
+        return Err(DetailError::plain(format!("作品已删除或无权查看：{msg}")));
     }
     // 「ID 不合法」同样比「要求验证」具体，优先报出来。
     if let Some(msg) = param_error {
-        anyhow::bail!("获取视频详情失败：{msg}");
+        return Err(DetailError::plain(format!("获取视频详情失败：{msg}")));
     }
-    anyhow::bail!(
+    let summary = format!(
         "获取视频详情失败：{}；作品列表回退失败：{}",
         if detail_error.is_empty() {
             "详情接口无返回"
         } else {
             detail_error.as_str()
         },
-        post_err
-    )
+        post_auth
+    );
+    // 有认证类信号时不要再回「一句话流水账」：`message` 换成可操作的提示，
+    // 原流水账进 `detail`，`need_login`/`need_verify`/`blocked` 交给前端分支。
+    match auth {
+        Some(auth) => {
+            eprintln!("[aweme_detail] {summary}");
+            Err(DetailError::auth(auth, summary))
+        }
+        None => Err(DetailError::plain(summary)),
+    }
 }
 
 async fn video_detail(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
@@ -1493,10 +1659,7 @@ async fn video_detail(State(state): State<SharedState>, Json(payload): Json<Valu
             Some(video) => ok(json!({ "success": true, "video": video })),
             None => fail("无法解析该作品"),
         },
-        Err(err) => ok(json!({
-            "success": false,
-            "message": err.to_string(),
-        })),
+        Err(err) => ok(err.payload()),
     }
 }
 
@@ -1531,7 +1694,10 @@ async fn parse_link(State(state): State<SharedState>, Json(payload): Json<Value>
                 "user": user.map(|u| format::user_detail_payload(&u, &sec_uid, format::str_at(&author, "nickname"))),
             }))
         }
-        Err(err) => ok(json!({ "success": false, "message": err.to_string() })),
+        // ★ 2026-12-14：以前这里只回 `{"success": false, "message"}`，前端
+        // `need_login`（跳重新登录）/ `need_verify`（弹验证窗 + 回调重试解析）
+        // 两个分支都进不去。`err.payload()` 会带上分类字段。
+        Err(err) => ok(err.payload()),
     }
 }
 
@@ -3353,6 +3519,123 @@ mod filter_detail_tests {
         assert_eq!(invalid_detail_reason(&deleted, ""), None);
         // status_code 缺失 / 为 0 都不下结论。
         assert_eq!(invalid_detail_reason(&serde_json::json!({"aweme_detail": null}), ""), None);
+    }
+}
+
+/// ★ 2026-12-14：`/api/parse_link` 与 `/api/video_detail` 以前把详情链的一切失败
+/// 压成 `{"success": false, "message": "…"}`，前端 `need_login` / `need_verify`
+/// 分支永远进不去。这里锁住「分类不丢」这条口径。
+#[cfg(test)]
+mod detail_auth_tests {
+    use super::*;
+
+    fn resp(need_login: bool, need_verify: bool, blocked: bool) -> http::ApiResponse {
+        http::ApiResponse {
+            status: if blocked { 403 } else { 200 },
+            body: serde_json::json!({"status_code": 0}),
+            need_verify,
+            need_login,
+            blocked,
+            verify_url: None,
+        }
+    }
+
+    /// 未登录：回包必须带 `need_login` + `verify_url`，前端才会跳重新登录。
+    /// 且 `message` 要是可操作的一句话，不能是「详情接口要求验证（sign_mode=1）…」
+    /// 这种流水账 —— 流水账放 `detail`。
+    #[test]
+    fn login_failure_surfaces_need_login() {
+        let err = DetailError::auth(
+            DetailAuth::from_resp(&resp(true, false, false)).unwrap(),
+            "获取视频详情失败：…".into(),
+        );
+        let payload = err.payload();
+        assert_eq!(payload["success"], serde_json::json!(false));
+        assert_eq!(payload["need_login"], serde_json::json!(true));
+        assert!(payload.get("need_verify").is_none(), "{payload}");
+        assert_eq!(payload["verify_url"], serde_json::json!("https://www.douyin.com/"));
+        let msg = payload["message"].as_str().unwrap();
+        assert!(msg.contains("重新登录"), "{msg}");
+        assert!(!msg.contains("sign_mode"), "主提示不该是流水账：{msg}");
+        assert!(payload["detail"].as_str().unwrap().contains("sign_mode"));
+    }
+
+    /// 滑块：必须带 `need_verify` + `verify_url`，前端据此弹验证窗并回调重试。
+    #[test]
+    fn verify_failure_surfaces_need_verify_and_url() {
+        let mut r = resp(false, true, false);
+        r.verify_url = Some("https://www.douyin.com/search/x?verify=1".into());
+        let err = DetailError::auth(DetailAuth::from_resp(&r).unwrap(), "detail".into());
+        let payload = err.payload();
+        assert_eq!(payload["need_verify"], serde_json::json!(true));
+        assert_eq!(
+            payload["verify_url"],
+            serde_json::json!("https://www.douyin.com/search/x?verify=1"),
+            "上游给了具体验证地址就必须透传"
+        );
+        assert!(payload.get("need_login").is_none(), "{payload}");
+    }
+
+    /// Argus 拦截：只回 `blocked`，绝不能顺手打开验证窗 —— 那条路点了也过不了。
+    #[test]
+    fn blocked_failure_does_not_open_verify_window() {
+        let err = DetailError::auth(DetailAuth::from_resp(&resp(false, false, true)).unwrap(), "d".into());
+        let payload = err.payload();
+        assert_eq!(payload["blocked"], serde_json::json!(true));
+        assert!(payload.get("need_verify").is_none(), "{payload}");
+        assert!(payload.get("need_login").is_none(), "{payload}");
+        let msg = payload["message"].as_str().unwrap();
+        assert!(msg.contains("风控"), "{msg}");
+    }
+
+    /// 「作品已删除 / ID 不合法」不是认证问题：回包不能带任何认证字段，
+    /// 否则用户会被引去点一个永远不可能成功的滑块。
+    #[test]
+    fn non_auth_failures_carry_no_auth_fields() {
+        let payload = DetailError::plain("作品已删除或无权查看：因作品权限或已被删除…").payload();
+        assert_eq!(payload["success"], serde_json::json!(false));
+        for key in ["need_login", "need_verify", "blocked", "verify_url"] {
+            assert!(payload.get(key).is_none(), "{key} 不该出现：{payload}");
+        }
+        assert!(payload.get("detail").is_none(), "单句失败不需要 detail：{payload}");
+    }
+
+    /// 一定成功的响应（status_code 0 / 无认证信号）不进分类槽。
+    #[test]
+    fn healthy_response_is_not_auth_class() {
+        assert!(DetailAuth::from_resp(&resp(false, false, false)).is_none());
+    }
+
+    /// 链路合并：sign_mode=3 说「要验证」、`aweme/post` 说「未登录」时，
+    /// 两个信号都要留下（未登录优先展示，因为它能一次解决两者）。
+    #[test]
+    fn merge_keeps_signals_from_whole_chain() {
+        let mut slot: Option<DetailAuth> = None;
+        note_auth(&mut slot, &resp(false, true, false));
+        absorb_auth(&mut slot, DetailAuth::from_resp(&resp(true, false, false)).unwrap());
+        let merged = slot.unwrap();
+        assert!(merged.need_verify, "验证信号不能因为后面来了登录信号就丢");
+        assert!(merged.need_login);
+        let payload = DetailError::auth(merged, "d".into()).payload();
+        assert_eq!(payload["need_login"], serde_json::json!(true));
+        assert!(payload.get("need_verify").is_none(), "登录优先：{payload}");
+    }
+
+    /// 一路失败：两个 sign_mode 都被风控，`aweme/post` 也要求验证 ——
+    /// 旧代码最终只说「获取视频详情失败：…要求验证」，现在必须带上分类。
+    #[test]
+    fn empty_chain_with_auth_signal_is_not_bare_message() {
+        let payload = DetailError::auth(
+            DetailAuth {
+                need_verify: true,
+                ..Default::default()
+            },
+            "获取视频详情失败：详情接口要求验证（sign_mode=3）；作品列表回退失败：作品列表接口要求验证".into(),
+        )
+        .payload();
+        assert_eq!(payload["need_verify"], serde_json::json!(true));
+        assert!(payload.get("detail").is_some());
+        assert!(payload.get("verify_url").is_some(), "验证类失败必须给前端一个 URL");
     }
 }
 
