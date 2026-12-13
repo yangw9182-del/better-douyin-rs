@@ -851,7 +851,7 @@ fn parse_profile_body(body: &Value, message: &str) -> anyhow::Result<Value> {
 }
 
 /// 把服务端 `status_msg` 拼成「：xxx」后缀；为空时不加任何东西。
-fn status_suffix(msg: &str) -> String {
+pub(crate) fn status_suffix(msg: &str) -> String {
     if msg.is_empty() {
         String::new()
     } else {

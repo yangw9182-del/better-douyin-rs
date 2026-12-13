@@ -452,6 +452,38 @@ async fn get_notices(State(state): State<SharedState>, Json(payload): Json<Value
     }
 }
 
+/// 解析 `comment/list/reply/` 的响应体。
+///
+/// 约定与 `api::parse_comments_body` 一致：**有 `comments` 数组就用**（即使
+/// `status_code` 非零，只要带可用数据也不误伤）；没有数组且 `status_code` 非零
+/// 就是失败，必须报错，不能把「没拿到数据」说成「这条评论没有回复」。
+///
+/// 为什么这条要单独写一份：`get_comment_replies` 在 `action_api` 里，而
+/// `parse_comments_body` 的文案是「获取评论失败」。这里有两点不同：
+/// 1. 文案要说「获取回复」，用户点的是「展开 N 条回复」；
+/// 2. 上游现在是空 body（见调用处的取证表），`http::finish` 合成出的
+///    `status_code` 是 HTTP 状态 200，不是 0 —— 必须整条判失败。
+fn parse_reply_comments(body: &Value, message: &str) -> anyhow::Result<Vec<Value>> {
+    if let Some(list) = body.get("comments").and_then(|v| v.as_array()) {
+        return Ok(list.iter().map(crate::format::comment_item).collect());
+    }
+    let status_code = body.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if status_code == 200 && message.contains("请求失败") {
+        // http::finish 对「HTTP 200 + 0 字节」合成的就是这个形状。
+        // 报 status_code=200 对用户毫无意义，直接说明现象。
+        anyhow::bail!(
+            "获取回复失败：抖音返回了空响应（该接口当前不可用，评论列表里的回复数可能仍然可用）"
+        );
+    }
+    if status_code != 0 {
+        anyhow::bail!(
+            "获取回复失败（status_code={status_code}）{}",
+            crate::api::status_suffix(message)
+        );
+    }
+    Ok(Vec::new())
+}
+
 async fn get_comment_replies(
     State(state): State<SharedState>,
     Json(payload): Json<Value>,
@@ -510,12 +542,34 @@ async fn get_comment_replies(
             if resp.needs_auth_action() {
                 return auth_error(&resp);
             }
-            let comments: Vec<Value> = resp
-                .body
-                .get("comments")
-                .and_then(|v| v.as_array())
-                .map(|list| list.iter().map(crate::format::comment_item).collect())
-                .unwrap_or_default();
+            // ★ 2026-12-13 修复（与 §3.82 的 `get_comments` 同一类伪成功）：
+            // 上游对这个接口现在恒回 **HTTP 200 + 0 字节 body**。`http::finish`
+            // 会把空 body 合成为 `{"status_code":200,"status_msg":"请求失败",...}`，
+            // 而 `needs_auth_action()` 为 false（既非未登录也非要验证），于是旧代码
+            // 一路走到 `.get("comments").and_then(as_array).unwrap_or_default()`，
+            // 把「一个字节都没拿到」渲染成 `success:true, comments:[], total:0`。
+            // 用户点「展开 N 条回复」永远是空的，且看不出任何异常。
+            //
+            // 取证（2026-12-13，真实 cid `7714716579677848377`，`comment/list` 里
+            // `reply_comment_total` 明确是 9）：
+            // | 形态 | 结果 |
+            // | --- | --- |
+            // | www-hj + a_bogus(reply 模式) | 200 / 0 字节 |
+            // | www-hj + a_bogus(detail 模式) | 200 / 0 字节 |
+            // | www-hj + webSign（uifid+timestamp+md5 三件套） | 200 / 0 字节 |
+            // | www.douyin.com 同 host | 200 / 0 字节 |
+            // | 补 fp/verifyFp/uifid/webid + x-secsdk-csrf-token | 200 / 0 字节 |
+            // | 换 `level` / `insert_ids` / `whale_cut_token` / `reply_id` / `item_type=1` | 200 / 0 字节 |
+            // | POST（参数走 form body） | 200 / 0 字节 |
+            // | 代理窗页面内同源 fetch（真实登录态） | 200 / 0 字节 |
+            // 对照：同一连接、同一签名方式打 `comment/list/` 正常回 52 KB +
+            // `comments[0].cid` 就是那个 cid。所以这不是「少传了某个参数」，
+            // 而是该接口当前的线上语义就是空响应 —— 我们无法凭空补出数据。
+            // 既然拿不到，就必须如实报错，不能继续伪成功。
+            let comments = match parse_reply_comments(&resp.body, &resp.message()) {
+                Ok(list) => list,
+                Err(err) => return fail(err.to_string()),
+            };
             ok(json!({
                 "success": true,
                 "comments": comments,
@@ -1378,5 +1432,62 @@ mod mix_empty_tests {
         }
         assert!(!is_known_page_action("danmaku_typo"));
         assert!(!is_known_page_action(""));
+    }
+
+    /// `comment/list/reply/` 现在恒回 HTTP 200 + 0 字节。`http::finish` 对它合成的
+    /// 是 `{"status_code":200,"status_msg":"请求失败",...}`（逐字照抄该分支）。
+    /// 旧代码把它渲染成 `{"success":true,"comments":[],"total":0}` —— 用户点
+    /// 「展开 9 条回复」永远是空白，且没有任何错误提示。
+    #[test]
+    fn empty_body_reply_response_is_rejected() {
+        let body = serde_json::json!({
+            "status_code": 200,
+            "status_msg": "请求失败",
+            "message": "请求失败，请检查 Cookie 或稍后重试"
+        });
+        let err = parse_reply_comments(&body, "请求失败").unwrap_err().to_string();
+        assert!(err.contains("获取回复失败"), "{err}");
+        assert!(err.contains("空响应"), "要说明是空响应而不是让用户去查 Cookie：{err}");
+    }
+
+    /// 上游任何其它非零 `status_code` 同样必须报错，并带上原始状态码。
+    #[test]
+    fn non_zero_status_reply_body_is_rejected() {
+        let body = serde_json::json!({"status_code": 5, "comments": null, "status_msg": "参数不合法"});
+        let err = parse_reply_comments(&body, "参数不合法").unwrap_err().to_string();
+        assert!(err.contains("status_code=5"), "{err}");
+        assert!(err.contains("参数不合法"), "要把上游原话带给用户：{err}");
+    }
+
+    /// 真的拿到回复时必须照常放行（不误伤）。
+    #[test]
+    fn reply_body_with_comments_is_accepted() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "comments": [{"cid": "r1", "text": "第一条回复", "user": {"nickname": "某人"}}],
+            "total": 1,
+            "has_more": 0
+        });
+        let list = parse_reply_comments(&body, "").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["text"], "第一条回复");
+    }
+
+    /// `status_code:0` 且没有 `comments`：正常的「这条评论确实没有回复」，
+    /// 必须回空列表，不能报错。
+    #[test]
+    fn reply_body_without_comments_and_zero_status_is_empty() {
+        let body = serde_json::json!({"status_code": 0, "total": 0, "has_more": 0});
+        assert!(parse_reply_comments(&body, "").unwrap().is_empty());
+    }
+
+    /// 非零 status_code 但带可用数组：有数据就照常用（与 `parse_comments_body` 同口径）。
+    #[test]
+    fn reply_body_with_payload_under_non_zero_status_is_kept() {
+        let body = serde_json::json!({
+            "status_code": 2,
+            "comments": [{"cid": "r1", "text": "照样能显示"}]
+        });
+        assert_eq!(parse_reply_comments(&body, "").unwrap().len(), 1);
     }
 }
