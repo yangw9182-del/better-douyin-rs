@@ -877,7 +877,20 @@ async fn search_user(State(state): State<SharedState>, Json(payload): Json<Value
     if resp.needs_auth_action() {
         return auth_error(&resp);
     }
-    let users = extract_search_users(&resp.body);
+    let users = match search_users_or_error(&resp.body, &resp.message()) {
+        Ok(list) => list,
+        Err(err) => {
+            // ★ 2026-12-14 巡检：URL 直接用户这条路径上，搜索接口异常**不能**
+            // 直接报错 —— profile 接口才是这个 sec_uid 的权威来源，搜索失败
+            // （风控 / 残包）不代表这个用户不存在。这里降级成空列表，
+            // 交给下面的 profile 兜底；profile 也失败时才把它的分类错误回给前端。
+            if params.contains_key("sec_user_id") {
+                Vec::new()
+            } else {
+                return search_failure(err);
+            }
+        }
+    };
     if users.is_empty() {
         // URL 直接用户：走 profile 接口兜底。
         if let Some(sec_uid) = params.get("sec_user_id") {
@@ -929,6 +942,85 @@ fn extract_search_users(body: &Value) -> Vec<Value> {
         }
     }
     out
+}
+
+/// 搜索用户的回包判定。
+///
+/// ★ 2026-12-14 巡检：`extract_search_users` 是个只认 `data[].data[]` 的
+/// 宽松提取器 —— 上游回 0 字节、回 `{"status_code":5,...}`、回 HTML 错误页、
+/// 回残包，一律得到**空列表**。而 `search_user` 拿到空列表后回的是
+/// `{"success": false, "message": "未找到匹配的用户"}`：
+///
+/// - 关键字搜索：风控/会话失效被说成「这个关键词搜不到人」；
+/// - URL 直贴用户：ok，那条有 profile 兜底，但兜底失败时同样只剩一句
+///   「未找到匹配的用户」，`need_login` / `need_verify` 全丢。
+///
+/// 判据与 `list_or_error` 同口径 —— 有列表就用（哪怕 `status_code` 非 0，
+/// 有数据不丢）；没列表且上游明确 `status_code == 0` 才是真的搜不到；
+/// 其余（非 0、无 status_code、body 不是对象）都是错误。
+fn search_users_or_error(body: &Value, message: &str) -> Result<Vec<Value>, String> {
+    let users = extract_search_users(body);
+    if !users.is_empty() {
+        return Ok(users);
+    }
+    if !body.is_object() {
+        return Err(format!(
+            "搜索失败：上游回包不是 JSON 对象（{}）{}",
+            body_type_name(body),
+            status_suffix(message)
+        ));
+    }
+    match body.get("status_code").and_then(|v| v.as_i64()) {
+        // 上游认可这次请求，只是真的没有匹配用户。
+        Some(0) => Ok(Vec::new()),
+        Some(code) => Err(format!(
+            "搜索失败（status_code={code}）{}",
+            status_suffix(message)
+        )),
+        // 连 status_code 都没有：0 字节 / 残包 / 非搜索接口的回包形状。
+        None => Err(format!(
+            "搜索失败：上游未返回有效回包{}",
+            status_suffix(message)
+        )),
+    }
+}
+
+/// 只用于错误文案：把 JSON 值说成人能看懂的类型，避免把整段 body 打出去。
+fn body_type_name(body: &Value) -> &'static str {
+    match body {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+/// 关键字搜索失败的回包。
+///
+/// 前端（`web/assets/index-B4PgFG0T.js`）分支顺序是：先看 `need_login`、
+/// 再看 `need_verify`、最后 `!success` 才弹普通错误。所以这里在文案含
+/// 登录类字眼时补 `need_login: true`，否则「会话失效」会被渲染成一条
+/// 「搜索失败」的黄色 toast —— 用户被引向重新输入关键词，而不是重新登录。
+fn search_failure(message: String) -> Response {
+    let mut payload = json!({ "success": false, "message": message.clone() });
+    if search_message_mentions_login(&message) {
+        payload["need_login"] = json!(true);
+    }
+    ok(payload)
+}
+
+/// 搜索失败文案里是否提到了登录态。抽成纯函数，单测与 `search_failure` 共用
+/// 同一套 needle，避免「测试里写了一份、实现里写了一份」两边漂移。
+fn search_message_mentions_login(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    message.contains("status_code=8")
+        || message.contains("未登录")
+        || message.contains("请先登录")
+        || message.contains("登录已失效")
+        || lower.contains("session expired")
+        || lower.contains("not logged in")
 }
 
 /// 取作者资料卡。
@@ -4219,5 +4311,125 @@ mod share_link_tests {
         // 子域名/后缀伪装不能混进来。
         assert!(!origin_allowed("http://127.0.0.1.evil.tld:39143", 39143));
         assert!(!origin_allowed("http://localhost.evil.tld:39143", 39143));
+    }
+}
+
+#[cfg(test)]
+mod search_body_tests {
+    use super::*;
+
+    fn user(sec_uid: &str) -> Value {
+        serde_json::json!({ "type": 1, "user_info": { "sec_uid": sec_uid } })
+    }
+
+    /// 正常回包：`data[].data[]` 里的用户条目照旧提取出来，顺序不变。
+    #[test]
+    fn real_search_payload_is_returned_unchanged() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "data": [
+                { "type": 1, "data": [user("a"), user("b")] },
+                { "type": 1, "data": [user("c")] },
+            ],
+        });
+        let list = search_users_or_error(&body, "").expect("normal payload");
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            list[2].get("user_info").and_then(|v| v.get("sec_uid")).and_then(|v| v.as_str()),
+            Some("c")
+        );
+    }
+
+    /// `status_code:0` + 没有 `data` 键 = 上游明确说「没有匹配用户」，
+    /// 这是正常空态，不能报错。
+    #[test]
+    fn explicit_zero_without_data_is_a_genuine_empty() {
+        let body = serde_json::json!({ "status_code": 0 });
+        assert!(
+            search_users_or_error(&body, "").expect("status 0 means genuinely empty").is_empty()
+        );
+    }
+
+    /// 非零 `status_code` 但带着可用条目：有数据就不丢（与 `list_or_error` 同口径）。
+    #[test]
+    fn non_zero_status_with_data_still_keeps_the_data() {
+        let body = serde_json::json!({
+            "status_code": 5,
+            "data": [{ "type": 1, "data": [user("a")] }],
+        });
+        let list = search_users_or_error(&body, "").expect("data wins over status code");
+        assert_eq!(list.len(), 1);
+    }
+
+    /// 回归锁（2026-12-14）：上游回空对象 / 残包 / 非 0 码时，旧实现一律
+    /// 得到空列表 → `search_user` 回「未找到匹配的用户」，把风控和会话失效
+    /// 说成「这个关键词搜不到人」。
+    #[test]
+    fn residual_packets_are_errors_not_empty_results() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "status_code": 5 }),
+            serde_json::json!({ "status_code": 8, "status_msg": "用户未登录" }),
+            serde_json::json!({ "data": null }),
+            serde_json::json!({ "status_code": 0, "data": [] }),
+        ] {
+            // 最后一条 `data: []` 是「真的没有候选」，属于正常空态。
+            if body.get("status_code").and_then(|v| v.as_i64()) == Some(0)
+                && body.get("data").is_some()
+            {
+                let list = search_users_or_error(&body, "").expect("explicit empty is ok");
+                assert!(list.is_empty());
+                continue;
+            }
+            let err = search_users_or_error(&body, "").unwrap_err();
+            assert!(err.contains("搜索失败"), "unexpected: {err}");
+        }
+    }
+
+    /// 上游回 0 字节时 `finish()` 会合成 `status_code` 字段吗？不会 ——
+    /// 搜索这条链路根本没有合成逻辑，所以「无 status_code 的空对象」是最常见的
+    /// 伪成功来源。文案必须说清「上游未返回有效回包」，且带上上游 msg。
+    #[test]
+    fn missing_status_code_is_reported_with_upstream_message() {
+        let err = search_users_or_error(&serde_json::json!({}), "请求失败").unwrap_err();
+        assert!(err.contains("未返回有效回包"), "{err}");
+        assert!(err.contains("请求失败"), "上游文案要带上：{err}");
+    }
+
+    /// body 不是对象（HTML 错误页会被 `page_fetch` 之外的上游路径喂成字符串）
+    /// 必须报错，并说清类型，而不是渲染成「搜不到人」。
+    #[test]
+    fn non_object_body_is_an_error_with_a_readable_type() {
+        let err = search_users_or_error(&Value::String("<html>502</html>".into()), "").unwrap_err();
+        assert!(err.contains("不是 JSON 对象"), "{err}");
+        assert!(err.contains("字符串"), "{err}");
+        assert!(body_type_name(&Value::Null) == "null");
+        assert!(body_type_name(&serde_json::json!([])) == "数组");
+    }
+
+    /// `need_login` 只在文案真的提到登录态时才补，避免把参数问题也送去重扫码。
+    #[test]
+    fn search_failure_marks_login_only_for_login_words() {
+        assert!(search_message_mentions_login(
+            "搜索失败（status_code=8）：用户未登录"
+        ));
+        assert!(search_message_mentions_login("搜索失败（status_code=8）"));
+        assert!(search_message_mentions_login("Session Expired"));
+        assert!(!search_message_mentions_login("搜索失败（status_code=5）"));
+        assert!(!search_message_mentions_login(
+            "搜索失败：上游未返回有效回包"
+        ));
+    }
+
+    /// 关键字搜索在「残包 + 未登录」时，回包必须同时带上 `success:false` 与
+    /// `need_login:true`，否则前端只会弹一条普通的「搜索失败」toast。
+    #[test]
+    fn login_gap_in_search_reply_sets_need_login() {
+        let err = search_users_or_error(
+            &serde_json::json!({ "status_code": 8, "status_msg": "用户未登录" }),
+            "",
+        )
+        .unwrap_err();
+        assert!(search_message_mentions_login(&err), "{err}");
     }
 }
