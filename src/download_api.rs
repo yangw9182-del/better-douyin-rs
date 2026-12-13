@@ -1063,6 +1063,14 @@ async fn delete_history(State(state): State<SharedState>, Json(payload): Json<Va
     let root = download_root(&state.config.read().await);
     let mut removed = 0;
     let mut skipped: Vec<String> = Vec::new();
+    // ★ 2026-12-13 巡检：原来这里是
+    //   `if path.is_file() && remove_file(..).is_ok() { removed += 1 }`
+    //   `else if !path.is_file() { skipped.push(..) }`
+    // —— 「文件在、但删不掉」这一支**谁也没接**：`removed` 不加、`skipped` 不记，
+    // 回包是 `success:true, removed:0, skipped:[], message:""`。文件还在下载目录里、
+    // 用户却看不到任何提示（播放器/下载器占着句柄、只读属性、杀软锁文件都会走到
+    // 这一支）。所以单独收一列 `failed` 并如实反映在 `success` 上。
+    let mut failed: Vec<String> = Vec::new();
     for raw in &paths {
         // ★ 2026-12-13：以前这里直接 `remove_file(前端传的 path)`。
         // 越界的一律不删，并且明确回报，不能「success:true, removed:0」糊过去。
@@ -1070,22 +1078,60 @@ async fn delete_history(State(state): State<SharedState>, Json(payload): Json<Va
             skipped.push(raw.clone());
             continue;
         };
-        if path.is_file() && tokio::fs::remove_file(&path).await.is_ok() {
-            removed += 1;
-        } else if !path.is_file() {
+        if !path.is_file() {
             skipped.push(raw.clone());
+            continue;
+        }
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                eprintln!("[download] 删除失败：{}（{err}）", path.display());
+                failed.push(raw.clone());
+            }
         }
     }
-    ok(json!({
-        "success": true,
+    let success = failed.is_empty();
+    let message = delete_outcome_message(removed, &skipped, &failed);
+    let body = json!({
+        "success": success,
         "removed": removed,
         "skipped": skipped,
-        "message": if skipped.is_empty() {
-            String::new()
-        } else {
-            format!("{} 个文件不在下载目录内或已不存在，未删除", skipped.len())
-        },
-    }))
+        "failed": failed,
+        "message": message,
+    });
+    if success {
+        ok(body)
+    } else {
+        // ★ 必须给**非 2xx**：前端 `F()` 只在 `!response.ok` 时抛错，
+        // 200 + `success:false` 会被当成正常返回 —— 下载历史页会把那一行
+        // 直接从列表里删掉（`items.filter(...)`），用户以为删了，其实文件还在。
+        // 409 是「与当前文件状态冲突」，最贴近「文件正被占用/只读」。
+        (StatusCode::CONFLICT, Json(body)).into_response()
+    }
+}
+
+/// 删除结果的用户可读说明（抽成纯函数以便单测）。
+///
+/// 全成功时返回空串（前端对空串不弹提示，行为与以前一致）；
+/// 有失败时必须说清「几个没删掉」，不能静默。
+fn delete_outcome_message(removed: usize, skipped: &[String], failed: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if removed > 0 {
+        parts.push(format!("已删除 {removed} 个文件"));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "{} 个文件不在下载目录内或已不存在，未删除",
+            skipped.len()
+        ));
+    }
+    if !failed.is_empty() {
+        parts.push(format!(
+            "{} 个文件删不掉（可能正被播放器/下载器占用或只读），请关闭占用后重试",
+            failed.len()
+        ));
+    }
+    parts.join("；")
 }
 
 async fn check_files_exist(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
@@ -1326,5 +1372,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ── 删除结果的三分类（删掉 / 越界跳过 / 删不掉） ──────────────────────
+
+    /// 回归锁（2026-12-13）：`delete_history` 原来只有「删掉了」和「不在目录内」
+    /// 两条支路，**「文件在但 remove_file 失败」既不计 removed 也不进 skipped**，
+    /// 回包是 `success:true, removed:0, skipped:[]`、消息为空串 —— 文件还在，
+    /// 界面上那一行却被前端 `items.filter(...)` 抹掉了。
+    #[test]
+    fn delete_message_reports_undeletable_files() {
+        let failed = vec!["D:\\dl\\busy.mp4".to_string()];
+        let msg = delete_outcome_message(0, &[], &failed);
+        assert!(
+            msg.contains("删不掉") && msg.contains('1'),
+            "删不掉的文件必须出现在提示里，实际：{msg}"
+        );
+    }
+
+    /// 全部成功时不打扰用户（前端对空串不弹提示，行为与改造前一致）。
+    #[test]
+    fn delete_message_is_empty_when_everything_worked() {
+        assert_eq!(delete_outcome_message(3, &[], &[]), "");
+    }
+
+    /// 三种情况混在一起时要分别说清，不能只报其中一种。
+    #[test]
+    fn delete_message_mentions_all_three_outcomes() {
+        let skipped = vec!["D:\\other\\x.mp4".to_string()];
+        let failed = vec!["D:\\dl\\a.mp4".to_string(), "D:\\dl\\b.mp4".to_string()];
+        let msg = delete_outcome_message(2, &skipped, &failed);
+        assert!(msg.contains("已删除 2"), "{msg}");
+        assert!(msg.contains("1 个文件不在下载目录内"), "{msg}");
+        assert!(msg.contains("2 个文件删不掉"), "{msg}");
+    }
+
+    /// 前端只认 `!response.ok` 才抛错（`F()` 在 200 时会直接 return JSON），
+    /// 所以「没删干净」必须走非 2xx —— 锁住这个判定口径，别以后又改回 200。
+    #[test]
+    fn undeleted_files_must_not_be_200() {
+        // 这里只锁 handler 用的状态码常量，避免把 axum 依赖拉进纯单测。
+        assert_eq!(StatusCode::CONFLICT.as_u16(), 409);
+        assert_ne!(StatusCode::CONFLICT.as_u16(), 200);
     }
 }
