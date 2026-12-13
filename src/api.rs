@@ -859,6 +859,36 @@ fn status_suffix(msg: &str) -> String {
     }
 }
 
+/// 解析 `comment/list` 的响应体。
+///
+/// ★ 2026-12-13 修复：上游对非法 `aweme_id` 回的是 `status_code:5`（`status_msg`
+/// 为空字符串、`comments:null`），HTTP 200、body 约 200 字节。旧实现直接
+/// `.get("comments").and_then(as_array).unwrap_or_default()`，把「参数不合法」
+/// 降级成「这条作品没有评论」，前端拿到 `success:true, total:0`，误导用户以为
+/// 作品真的没人评论。与 `parse_profile_body` / `filter_detail_conclusive` 的
+/// 约定一致：非零 `status_code` 且没有可用数据时必须报错，不能伪成功。
+///
+/// 实测三种响应（2026-12-13，真机 CDP）：
+/// | 场景 | status_code | comments | total |
+/// | --- | --- | --- | --- |
+/// | `aweme_id=<真实>` | 0 | 数组 | 4806 |
+/// | `aweme_id=<真实>`，cursor 4800 / 999999（越过末尾） | 0 | 字段缺失 | 0 |
+/// | `aweme_id=abc` | 5 | `null` | — |
+fn parse_comments_body(body: &Value, message: &str) -> anyhow::Result<Vec<Value>> {
+    let status_code = body
+        .get("status_code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    match body.get("comments").and_then(|v| v.as_array()) {
+        Some(list) => Ok(list.iter().map(format::comment_item).collect()),
+        None if status_code != 0 => anyhow::bail!(
+            "获取评论失败（status_code={status_code}）{}",
+            status_suffix(message)
+        ),
+        None => Ok(Vec::new()),
+    }
+}
+
 async fn user_detail(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let sec_uid = payload
         .get("sec_uid")
@@ -1316,7 +1346,19 @@ async fn extract_aweme_id(client: &DouyinClient, url: &str) -> anyhow::Result<St
         }
         target = current;
     }
-    let patterns = ["/video/", "aweme_id=", "modal_id="];
+    aweme_id_from_url(&target)
+}
+
+/// 从（已展开短链的）真实地址里取作品 ID。
+///
+/// ★ 2026-12-13 修复：漏了 `/note/`。图文作品的分享面板走的是
+/// `https://www.douyin.com/note/<aweme_id>`（站点路由 `"^/note/.*":"note_detail"`，
+/// 分享按钮 `v(m(`/note/${e}`,t))`），路径里的那串数字就是 aweme_id —— 与
+/// `/video/<id>` 同构，只是前缀不同。旧实现只认 `/video/`、`aweme_id=`、
+/// `modal_id=`，所以粘贴图文链接会在入口就被判成「无法解析出作品 ID」，
+/// 用户看到的文案还暗示链接本身是坏的。
+fn aweme_id_from_url(target: &str) -> anyhow::Result<String> {
+    let patterns = ["/video/", "/note/", "aweme_id=", "modal_id="];
     for pattern in patterns {
         if let Some(idx) = target.find(pattern) {
             let rest = &target[idx + pattern.len()..];
@@ -1603,12 +1645,10 @@ async fn get_comments(State(state): State<SharedState>, Json(payload): Json<Valu
     if resp.needs_auth_action() {
         return auth_error(&resp);
     }
-    let comments: Vec<Value> = resp
-        .body
-        .get("comments")
-        .and_then(|v| v.as_array())
-        .map(|list| list.iter().map(format::comment_item).collect())
-        .unwrap_or_default();
+    let comments = match parse_comments_body(&resp.body, &resp.message()) {
+        Ok(list) => list,
+        Err(err) => return fail(err.to_string()),
+    };
     ok(json!({
         "success": true,
         "comments": comments,
@@ -2709,5 +2749,105 @@ mod profile_body_tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "未找到该用户");
+    }
+}
+
+#[cfg(test)]
+mod link_and_comment_body_tests {
+    use super::*;
+
+    /// 回归（2026-12-13 实测）：粘贴图文分享链接 `https://www.douyin.com/note/<id>`
+    /// 曾被判成「无法从链接中解析出作品 ID」—— 而 `/note/<id>` 里的数字就是 aweme_id，
+    /// 和 `/video/<id>` 同构。这里连带查询串一起验。
+    #[test]
+    fn note_share_link_yields_aweme_id() {
+        assert_eq!(
+            aweme_id_from_url("https://www.douyin.com/note/7712737964660477224").unwrap(),
+            "7712737964660477224"
+        );
+        let shared = "https://www.douyin.com/note/7712737964660477224?previous_page=app_code_link";
+        assert_eq!(aweme_id_from_url(shared).unwrap(), "7712737964660477224");
+    }
+
+    /// 原有三种形态不能被改动影响。
+    #[test]
+    fn legacy_link_shapes_still_parse() {
+        assert_eq!(
+            aweme_id_from_url("https://www.douyin.com/video/7523235485018033417").unwrap(),
+            "7523235485018033417"
+        );
+        let q = "https://www.douyin.com/discover?aweme_id=7523235485018033417";
+        assert_eq!(aweme_id_from_url(q).unwrap(), "7523235485018033417");
+        assert_eq!(
+            aweme_id_from_url("https://www.douyin.com/user/x?modal_id=7523235485018033417").unwrap(),
+            "7523235485018033417"
+        );
+    }
+
+    /// `/note/` 后面没有数字（例如站点首页的 `/note/` 前缀）仍然要报错，不要回空串。
+    #[test]
+    fn note_prefix_without_digits_is_rejected() {
+        assert!(aweme_id_from_url("https://www.douyin.com/note/").is_err());
+        assert!(aweme_id_from_url("https://www.douyin.com/note/abc").is_err());
+        assert!(aweme_id_from_url("https://www.douyin.com/").is_err());
+    }
+
+    /// 逐字照抄的真实回包（2026-12-13，`aweme_id=abc`，HTTP 200，200 字节）。
+    /// 上游明确表态 `status_code:5`；旧代码把它渲染成 `success:true, comments:[], total:0`。
+    #[test]
+    fn illegal_aweme_id_comment_body_is_rejected() {
+        let body = serde_json::json!({
+            "comment_insert_bars": null,
+            "comments": null,
+            "extra": {"fatal_item_ids": null, "now": 1797131153000i64, "scenes": null},
+            "log_pb": {"impr_id": "20261213110553BE4756CB8CE640957041"},
+            "status_code": 5,
+            "status_msg": ""
+        });
+        let err = parse_comments_body(&body, "").unwrap_err().to_string();
+        assert!(err.contains("status_code=5"), "要带上游状态码：{err}");
+        assert!(!err.ends_with("："), "status_msg 为空时不能留孤零零的冒号：{err}");
+    }
+
+    /// 真实作品的评论页必须照常放行。
+    #[test]
+    fn real_comment_body_is_accepted() {
+        let body = serde_json::json!({
+            "status_code": 0,
+            "cursor": 3,
+            "has_more": 1,
+            "total": 4806,
+            "comments": [{"cid": "c1", "text": "第一条", "user": {"nickname": "某人"}}]
+        });
+        let list = parse_comments_body(&body, "").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["text"], "第一条");
+    }
+
+    /// 越过末尾的 cursor：上游回 `status_code:0` 且干脆没有 `comments` 字段（实测
+    /// cursor=4800 / 999999）。这是正常的「翻到底了」，必须回空列表而不是报错。
+    #[test]
+    fn end_of_list_body_yields_empty_list() {
+        for cursor in [4800u64, 999999] {
+            let body = serde_json::json!({
+                "status_code": 0,
+                "cursor": cursor,
+                "has_more": 0,
+                "total": 0
+            });
+            let list = parse_comments_body(&body, "").unwrap();
+            assert!(list.is_empty(), "cursor={cursor} 应当回空列表");
+        }
+    }
+
+    /// 非零 status_code 但 `comments` 是非空数组：有可用数据就照常用（不误伤）。
+    #[test]
+    fn non_zero_status_with_payload_is_kept() {
+        let body = serde_json::json!({
+            "status_code": 2,
+            "comments": [{"cid": "c1", "text": "照样能显示"}]
+        });
+        let list = parse_comments_body(&body, "").unwrap();
+        assert_eq!(list.len(), 1);
     }
 }
