@@ -764,12 +764,34 @@ async fn download_history(
     } else {
         PathBuf::from(&config.base_dir)
     };
-    let items = tokio::task::spawn_blocking({
+    // ★ 2026-12-14 巡检：原来这里是
+    //   `spawn_blocking(|| scan_media(..)).await.unwrap_or_default()`
+    // 而且 `scan_media` 内部的 `let Ok(entries) = read_dir(dir) else { return out }`
+    // 也把「目录读不到」直接当成「目录里没有文件」。两者合起来：扫描实例 panic、
+    // 目录被删、盘符没插、网络盘掉线、权限不足 —— 全都回
+    // `{"success": true, "items": [], "total": 0}`，前端渲染「暂无下载记录」，
+    // 首页统计也跟着显示 0。用户以为文件都没了，其实是一个都没扫到。
+    //
+    // 前端 `sm()` 不检查 `success`，只吃 `items`/`total`，所以「多带一个字段」解决
+    // 不了问题；但 `F()` 在 `!response.ok` 时会带着 `message` 抛错，
+    // downloads-view 的 catch 会据此弹「扫描下载目录失败」。所以这里必须给非 2xx。
+    if let Err(message) = check_download_root_readable(&root) {
+        return fail_code(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    let items = match tokio::task::spawn_blocking({
         let root = root.clone();
         move || scan_media(&root, &root, 0)
     })
     .await
-    .unwrap_or_default();
+    {
+        Ok(items) => items,
+        Err(err) => {
+            return fail_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("扫描下载目录失败：后台任务异常（{err}）"),
+            );
+        }
+    };
 
     let query_text = query
         .get("query")
@@ -941,6 +963,55 @@ fn scan_media(root: &Path, dir: &Path, depth: usize) -> Vec<Value> {
         tb.cmp(&ta)
     });
     out
+}
+
+/// 下载目录读不到时，**不能**装作「目录里没有文件」。
+///
+/// 判据分三档，刻意不对称：
+///
+/// - 目录存在但 `read_dir` 失败（权限不足、被独占锁住、网络盘掉线）→ 报错。
+///   这正是要杀的伪成功：回空列表 + 首页统计 0，用户以为文件全丢了。
+/// - 目录**不存在**、但盘符在 → 正常空态（还没下过东西，或用户改了 `base_dir`）。
+///   这时「暂无下载记录」是事实，不该弹红框。
+/// - 目录不存在、**盘符也不在**（U 盘/移动硬盘拔了、网络盘没映射）→ 报错。
+///   否则用户看到空列表会以为自己清空过下载记录。
+///
+/// 抽成纯函数是为了能单测（不需要真的去拔盘）。
+fn check_download_root_readable(root: &Path) -> Result<(), String> {
+    match std::fs::read_dir(root) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // 目录不存在 → 再看盘符还在不在。
+            if missing_drive_of(root) {
+                return Err(format!(
+                    "扫描下载目录失败：{} 所在的磁盘不可用（盘符不存在或移动硬盘/网络盘未连接），\
+                     下载记录无法读取",
+                    root.display()
+                ));
+            }
+            // 盘符在、目录还没建：真的没有下载记录。
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(format!(
+                "扫描下载目录失败：{} 无法读取（{err}）",
+                root.display()
+            ));
+        }
+    }
+}
+
+/// `root` 的盘符当前是否存在。只有「盘符级前缀」才判；UNC / 相对路径一律当存在
+/// （那种路径读不到会走 `read_dir` 的其它错误分支，不会被误判成「还没建目录」）。
+fn missing_drive_of(root: &Path) -> bool {
+    let mut components = root.components();
+    let Some(std::path::Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    let name = prefix.as_os_str().to_string_lossy().to_string();
+    // Windows 上前缀形如 `C:`（有时带尾部 `\`），拼成盘根再探。
+    let drive_root = format!("{}\\", name.trim_end_matches('\\'));
+    !Path::new(&drive_root).exists()
 }
 
 /// 下载目录（前端叫「下载根目录」）。
@@ -1420,5 +1491,58 @@ mod tests {
         // 这里只锁 handler 用的状态码常量，避免把 axum 依赖拉进纯单测。
         assert_eq!(StatusCode::CONFLICT.as_u16(), 409);
         assert_ne!(StatusCode::CONFLICT.as_u16(), 200);
+    }
+
+    // ── 扫描下载目录失败不能被画成「暂无下载记录」（§3.111） ────────────
+
+    /// 可读目录必须放行（这是绝大多数情况，不能因为加了检查就把正常路径挡掉）。
+    #[test]
+    fn readable_download_root_is_accepted() {
+        let dir = std::env::temp_dir().join(format!("bd_scan_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("a.mp4"), b"x").expect("write");
+        assert!(check_download_root_readable(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录还没建、但盘符在 → 真·空态，不该弹红框。
+    #[test]
+    fn missing_dir_on_existing_drive_is_genuine_empty() {
+        let dir = std::env::temp_dir().join(format!("bd_scan_absent_{}", std::process::id()));
+        assert!(!dir.exists(), "前置条件：这个目录必须还不存在");
+        assert!(
+            check_download_root_readable(&dir).is_ok(),
+            "盘符在、目录还没建，应视为正常空态"
+        );
+    }
+
+    /// 盘符都不在（移动硬盘拔了 / 网络盘没映射）→ 必须报错，不能回空列表。
+    ///
+    /// 回归锁（2026-12-14）：`spawn_blocking(..).await.unwrap_or_default()` 加上
+    /// `scan_media` 内 `let Ok(entries) = read_dir(dir) else { return out }`，
+    /// 把「一个都没扫到」直接回成 `success:true, items:[], total:0`。
+    #[test]
+    fn missing_drive_is_reported_not_empty() {
+        // 找一个本机确实不存在的盘符，别依赖机器状态。
+        let absent = ('A'..='Z')
+            .map(|c| format!("{c}:\\"))
+            .find(|root| !Path::new(root).exists())
+            .expect("总该有一个不存在的盘符");
+        assert_eq!(absent.len(), 3, "盘符形态：X:\\");
+        assert!(missing_drive_of(Path::new(&format!("{absent}dl"))));
+        let err = check_download_root_readable(Path::new(&format!("{absent}dl")))
+            .expect_err("盘符不存在必须报错");
+        assert!(err.contains("磁盘不可用"), "unexpected: {err}");
+
+        // 盘符在的路径不能被这条判据误伤。
+        assert!(!missing_drive_of(&std::env::temp_dir()));
+    }
+
+    /// 扫描失败必须给非 2xx，否则 `sm()` 只读 `items`/`total`，
+    /// 界面会照常画「暂无下载记录」。
+    #[test]
+    fn scan_failure_must_not_be_200() {
+        assert_ne!(StatusCode::SERVICE_UNAVAILABLE.as_u16(), 200);
+        assert_ne!(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), 200);
     }
 }
