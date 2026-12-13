@@ -957,8 +957,9 @@ fn download_root(config: &crate::config::Config) -> PathBuf {
 /// ★ 2026-12-13 巡检发现的第二类问题：`delete_history` / `open_history_file` /
 /// `open_history_location` / `check_files_exist` 以前直接拿前端传来的 `path`
 /// 就用了 —— 删、用 `cmd /c start` 打开、探测存在性，**都不看它在不在下载目录里**。
-/// 主路由挂着 `tower_http::cors::CorsLayer::permissive()`，而 WebView 里跑着抖音
-/// 自己的页面，所以 WebView 里任意脚本都能不经用户同意做三件事：
+/// 主路由当时挂着 `tower_http::cors::CorsLayer::permissive()`（已在 §3.99
+/// 收窄到本应用 Origin），而 WebView 里跑着抖音自己的页面，所以 WebView 里
+/// 任意脚本都能不经用户同意做三件事：
 ///
 ///   1. `POST /api/download_history/delete {"paths":["C:/Users/…/Documents/x.docx"]}`
 ///      —— 删掉任意文件（这条正是本项目吃过大亏的形态，见 watch/clear 那次）；
@@ -1285,8 +1286,10 @@ mod tests {
 
     /// 回归锁（2026-12-13）：`delete_history` / `open_history_file` /
     /// `open_history_location` / `check_files_exist` 以前拿前端给的 `path`
-    /// 直接用。WebView 里任意脚本（抖音自己的页面 + `CorsLayer::permissive`）
-    /// 于是能删任意文件、`cmd /c start` 任意 exe、探测任意文件存不存在。
+    /// 直接用。WebView 里任意脚本（抖音自己的页面 + 当时那个
+    /// `CorsLayer::permissive`）于是能删任意文件、`cmd /c start` 任意 exe、
+    /// 探测任意文件存不存在。（CORS 已在 §3.99 收窄到本应用 Origin，入口也
+    /// 会拒跨站请求；这层路径校验是独立的第二道闸。）
     #[test]
     fn history_path_must_stay_inside_download_root() {
         let base = std::env::temp_dir().join(format!("bd_histpath_{}", std::process::id()));
