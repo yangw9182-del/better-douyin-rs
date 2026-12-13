@@ -3,7 +3,7 @@
 //! 前端（Python 版构建产物）通过 `window.pywebview.api.{minimize,toggle_maximize,close,open_external_url}`
 //! 调用窗口按钮，这里注入一个同名对象，把调用转发到 Rust 侧的 tao 窗口。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tao::{
@@ -46,6 +46,59 @@ pub enum ShellCommand {
     /// 才出真实界面」。改成等前端主动报到再显示，用户第一次看到窗口就是完整界面。
     /// 为防止前端异常导致窗口永不出现，事件循环里还有一个兜底超时。
     UiReady,
+    /// 真正的「立即重启」。由 `/api/restart_app`（更新对话框最后一步）经
+    /// [`request_restart_soon`] 送到这里，事件循环走「收尾 → 拉起新实例 → 退出」。
+    ///
+    /// 为什么必须绕到事件循环：`wry::WebView` 与窗口都不是 `Send`，只能在主线程
+    /// 上拆；而 axum 后端跑在另一个线程的 tokio 运行时里，它自己既不能 teardown
+    /// 也不能拉起干净的新实例（旧实例的音频/子进程会和新实例叠在一起）。
+    Restart,
+}
+
+/// axum 线程要把「重启」送进 tao 的主事件循环，而 `EventLoopProxy` 只在
+/// [`run`] 里创建过一次。这里存一份克隆，供 HTTP 侧使用。
+static SHELL_PROXY: OnceLock<EventLoopProxy<ShellCommand>> = OnceLock::new();
+
+/// 重启请求只会被受理一次（前端连点、多个窗口同时点都不该拉起两个实例）。
+static RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 请求主线程重启应用；`after` 是故意延迟，用来让调用方的 HTTP 响应先冲刷出去。
+///
+/// 返回 `Err` 表示此刻压根没法自动重启（事件循环还没起来 / 已在退出 / 无窗口
+/// 的 `--headless` 模式）。调用方必须把 `Err` 如实告诉用户，**不能**再回
+/// `success:true` —— 之前 `/api/restart_app` 就是这么干的：回一句
+/// 「请手动重启程序使改动生效」却什么也没做，前端 `Ru()` 只认 `success !== false`，
+/// 于是对话框显示「已重启」，实际用户还得自己去关掉再打开。
+pub fn request_restart_soon(after: Duration) -> Result<(), String> {
+    // `--headless` / `--server` 根本不进事件循环（`main.rs` 里那条分支只保活），
+    // 先明确拒掉，别让用户等一个永远不会出现的窗口。
+    if std::env::args().any(|a| a == "--headless" || a == "--server") {
+        return Err("当前是 --headless 后端模式，没有窗口可重启；请手动重启该进程".to_string());
+    }
+    let proxy = SHELL_PROXY
+        .get()
+        .ok_or_else(|| "窗口事件循环尚未就绪，无法自动重启；请手动关闭并重新打开程序".to_string())?
+        .clone();
+    // 已经在排队就直接回成功：用户连点两下「立即重启」不该看到一条「重启失败」，
+    // 他要的效果（重启）确实正在发生。
+    if RESTART_REQUESTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name("restart-soon".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            if proxy.send_event(ShellCommand::Restart).is_err() {
+                // 事件循环已经没了（正在退出）—— 放开闸门，让下次点击还能再试。
+                RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("[shell] 重启请求送不进事件循环（已在退出），忽略");
+            }
+        })
+        .map_err(|err| {
+            RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+            format!("无法安排重启：{err}")
+        })?;
+    Ok(())
 }
 
 /// 注入到页面的桥：模拟 pywebview 的 `window.pywebview.api`。
@@ -579,6 +632,10 @@ pub fn run(url: String) -> wry::Result<()> {
     reap_stale_webview_children();
     let event_loop = EventLoopBuilder::<ShellCommand>::with_user_event().build();
     let proxy: EventLoopProxy<ShellCommand> = event_loop.create_proxy();
+    // ★ 2026-12-13：给 HTTP 侧留一个入口，`/api/restart_app` 才能真的重启。
+    // 只在第一次成功时写入；重复 `run()`（正常不会发生）保留先前的代理，
+    // 反正旧事件循环已经退出，`send_event` 会自己报错。
+    let _ = SHELL_PROXY.set(proxy.clone());
 
     let window: Window = WindowBuilder::new()
         .with_title("抖音")
@@ -969,6 +1026,15 @@ pub fn run(url: String) -> wry::Result<()> {
                         show_window();
                     }
                 }
+                ShellCommand::Restart => {
+                    // 和 WebView2 看门狗那条自愈路径同一套顺序（见下面 1057 行附近）：
+                    // 先 teardown 静音 + 杀登录/代理子进程 + 落盘，再拉起新实例，
+                    // 最后退出。只拉起不 teardown 就会出现「旧实例声音还在响」。
+                    eprintln!("[shell] 收到重启请求，收尾后拉起新实例");
+                    teardown(&webview_for_event);
+                    restart_self(false);
+                    *control_flow = ControlFlow::Exit;
+                }
             },
             Event::MainEventsCleared => {
                 // 兜底：前端没能报到（脚本崩了、超时）也要在 3s 后把窗口显示出来，
@@ -1068,7 +1134,7 @@ pub fn run(url: String) -> wry::Result<()> {
                             // 子进程完全可能还活着并继续出声。必须和关窗路径一样：
                             // 先静音所有媒体，再收拾子进程，最后才拉起新实例。
                             teardown(&webview_for_event);
-                            restart_self();
+                            restart_self(true);
                             *control_flow = ControlFlow::Exit;
                         }
                     }
@@ -1208,8 +1274,13 @@ fn set_webview_visible(_webview: &wry::WebView, _visible: bool) -> bool {
 
 /// 原地重启：拉起同一份 exe（继承当前环境变量），随后由调用方让本进程退出。
 ///
-/// 只在「WebView2 已经彻底不可用」时调用，见事件循环里的存活看门狗。
-fn restart_self() {
+/// `as_self_heal` 决定要不要打 `BD_RESTARTED=1`：
+///  - 自愈路径（WebView2 已死的看门狗）必须打，否则新实例再遇到同样问题会
+///    无限重启，比黑屏更烦人；
+///  - **用户主动点「立即重启」不该打** —— 用户重启的动机是「让改动生效」，
+///    新实例应当保留自己那次一次性的自愈额度，而不是一上来就被判成「已经
+///    重启过一次了」。
+fn restart_self(as_self_heal: bool) {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
@@ -1221,14 +1292,25 @@ fn restart_self() {
     if let Ok(dir) = std::env::current_dir() {
         cmd.current_dir(dir);
     }
-    // 让新实例先等端口释放（旧实例还要走完 tao 事件循环的退出流程）。
-    cmd.env("BD_RESTART_WAIT_MS", "2500");
-    // 标记「这是自愈拉起的实例」，防止 WebView2 起不来时无限重启。
-    cmd.env("BD_RESTARTED", "1");
+    for (key, value) in restart_env_pairs(as_self_heal) {
+        cmd.env(key, value);
+    }
     match cmd.spawn() {
         Ok(child) => eprintln!("[shell] 已启动新实例 pid={}", child.id()),
         Err(err) => eprintln!("[shell] 自动重启失败：{err}"),
     }
+}
+
+/// `restart_self` 要传给新实例的环境变量（抽出来是为了能单测——
+/// 直接跑 `spawn` 会把测试进程自己再拉一遍）。
+fn restart_env_pairs(as_self_heal: bool) -> Vec<(&'static str, &'static str)> {
+    // 让新实例先等端口释放（旧实例还要走完 tao 事件循环的退出流程）。
+    let mut pairs = vec![("BD_RESTART_WAIT_MS", "2500")];
+    if as_self_heal {
+        // 标记「这是自愈拉起的实例」，防止 WebView2 起不来时无限重启。
+        pairs.push(("BD_RESTARTED", "1"));
+    }
+    pairs
 }
 
 /// 切换 WebView2 的**内存目标档位**（官方 API，`ICoreWebView2_19`）。
@@ -1434,5 +1516,39 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 用户主动点「立即重启」拉起的实例**不能**带 `BD_RESTARTED=1`：带了就等于
+    /// 告诉新实例「你已经是自愈重启过一次的进程」，它遇到 WebView2 起不来时会
+    /// 直接放弃自愈（见事件循环里那条 `BD_RESTARTED` 判断），用户还得手动再开。
+    #[test]
+    fn user_restart_does_not_consume_self_heal_quota() {
+        let pairs = restart_env_pairs(false);
+        assert!(
+            pairs.iter().any(|(k, v)| *k == "BD_RESTART_WAIT_MS" && *v == "2500"),
+            "任何重启都必须等旧实例释放端口"
+        );
+        assert!(
+            !pairs.iter().any(|(k, _)| *k == "BD_RESTARTED"),
+            "用户主动重启不该打自愈标记"
+        );
+    }
+
+    /// 自愈路径反过来必须打标记，否则 WebView2 持续坏掉时会无限重启 ——
+    /// 这比黑屏更烦人，是刻意保留的「只自愈一次」闸门。
+    #[test]
+    fn self_heal_restart_sets_the_guard_flag() {
+        let pairs = restart_env_pairs(true);
+        assert!(
+            pairs.iter().any(|(k, v)| *k == "BD_RESTARTED" && *v == "1"),
+            "自愈重启必须带 BD_RESTARTED=1"
+        );
+        assert!(pairs.iter().any(|(k, _)| *k == "BD_RESTART_WAIT_MS"));
+        assert_eq!(pairs.len(), 2, "只该有这两个变量，别偷偷传别的");
     }
 }

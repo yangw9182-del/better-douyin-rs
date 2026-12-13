@@ -1331,12 +1331,28 @@ async fn comment_publish(State(_state): State<SharedState>, Json(payload): Json<
     page_action_response(via_page_ensure(&payload, "comment_publish").await)
 }
 
+/// 更新对话框的「立即重启」。
+///
+/// ★ 2026-12-13 巡检：这里原来只回一句 `success:true, "请手动重启程序使改动生效"`
+/// 却什么也没做。前端 `Ru()` 的判定是 `if (e && e.success === !1) throw`，也就是
+/// **只要不是明确的 false 就当成「已经重启」**，于是对话框写「已重启」、用户盯着
+/// 一个其实还在跑旧代码的窗口。现在改成真的把重启请求投递进 tao 事件循环
+/// （`shell::request_restart_soon`），并如实回报「受理 / 失败」。
+///
+/// 延迟 400ms 是留给这次 HTTP 响应先冲刷出去 —— 否则事件循环在响应写出前就把
+/// 进程拆了，前端只会看到一个网络错误，而不是「重启中」。
 async fn restart_app() -> Response {
-    ok(json!({
-        "success": true,
-        "message": "请手动重启程序使改动生效",
-        "version": APP_VERSION,
-    }))
+    match crate::shell::request_restart_soon(std::time::Duration::from_millis(400)) {
+        Ok(()) => ok(json!({
+            "success": true,
+            "restarting": true,
+            "message": "正在重启，窗口稍后重新出现",
+            "version": APP_VERSION,
+        })),
+        // 无窗口的 `--headless` 模式、事件循环还没起来、或多窗口并发点击：
+        // 都不能假装成功，前端要能把这个话说给用户听。
+        Err(message) => fail(message),
+    }
 }
 
 /// 供内部复用的详情拉取（与 api.rs 中的同名逻辑保持一致）。
