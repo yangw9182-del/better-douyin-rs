@@ -7,12 +7,14 @@
 //! `cursor` 与 `internal_ext` 带上，丢了就等于从头开始。所以这里按 `room_id` 维护
 //! 一组 `LivePoller`，前端只要反复打同一个接口即可。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::State,
+    body::Body,
+    extract::{Query, State},
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -28,6 +30,14 @@ fn ok(value: impl Into<Value>) -> Response {
 
 fn fail(message: impl Into<String>) -> Response {
     Json(json!({ "success": false, "message": message.into() })).into_response()
+}
+
+/// 需要给出 HTTP 状态码的失败（目前只有 HLS 转发用：上游 403 要和本地 400 分开，
+/// 否则前端无法区分「链接过期」和「参数写错」）。
+fn fail_code(code: StatusCode, message: impl Into<String>) -> Response {
+    let mut resp = Json(json!({ "success": false, "message": message.into() })).into_response();
+    *resp.status_mut() = code;
+    resp
 }
 
 fn str_of(payload: &Value, keys: &[&str]) -> String {
@@ -285,6 +295,164 @@ async fn live_share(State(state): State<SharedState>, Json(payload): Json<Value>
     }
 }
 
+/// 把播放列表里的一条 URI 改写成走本服务的转发地址。
+///
+/// 用 `url::Url::join` 解析：`line` 可能是相对路径（`seg-1.ts`、`/stage/xxx.ts`），
+/// 也可能已经是绝对地址（CDN 常直接下发绝对 URL）；join 对两者都正确。
+fn relay_url(base: &str, target: &str) -> String {
+    let absolute = match url::Url::parse(base).and_then(|b| b.join(target)) {
+        Ok(url) => url.to_string(),
+        // 解析不了就原样保留：宁可让播放器自己去试，也不要把一条本来可用的
+        // 相对路径抹成空串。
+        Err(_) => return target.to_string(),
+    };
+    format!("/api/live_hls?url={}", urlencoding::encode(&absolute))
+}
+
+/// 改写标签行里的 `URI="..."`（`#EXT-X-KEY` / `#EXT-X-MAP` / `#EXT-X-MEDIA` /
+/// `#EXT-X-I-FRAME-STREAM-INF` 都可能带这个属性）。
+fn rewrite_attributes(line: &str, base: &str) -> String {
+    let mut out = String::with_capacity(line.len() * 2);
+    let mut rest = line;
+    while let Some(pos) = rest.find("URI=\"") {
+        let (head, tail) = rest.split_at(pos + 5);
+        out.push_str(head);
+        match tail.find('"') {
+            Some(end) => {
+                out.push_str(&relay_url(base, &tail[..end]));
+                out.push('"');
+                rest = &tail[end + 1..];
+            }
+            // 引号没闭合：这行本身坏了，原样吐出去，交给播放器报错。
+            None => {
+                out.push_str(tail);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 把一份 m3u8 里**所有**取流地址改写成走本服务。
+///
+/// 为什么必须整体改写：直播 CDN 的拉流地址带 `expire` 签名且**绑定 Referer**，
+/// 浏览器里直接 `<video src=hls>` 或 hls.js 直连都会因为 Referer/CORS 被拒；
+/// 而相对路径（分片、子播放列表）只有按播放列表自己的 base 解析才对得上。
+/// 逐行改写后，前端拿到的是一个只有相对地址的播放列表，所有请求都回到本机。
+pub fn rewrite_playlist(text: &str, base: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(&rewrite_attributes(trimmed, base));
+        } else {
+            out.push_str(&relay_url(base, trimmed));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 直播 HLS 转发：`/api/live_hls?url=<绝对地址>`。
+///
+/// 前端（hls.js）只看到本机地址，所有上游请求由这里发出：
+///   · 主播放列表 / 子播放列表 → 读成文本，逐行改写成 `relay_url` 后返回；
+///   · 分片 / 密钥 → 原样字节流转发（不缓冲，直播分片可以很大）。
+///
+/// 上游主机必须过 `/api/media/proxy` 的同一份白名单（`api::media_proxy_host`），
+/// 否则这条路由就是第二个任意 URL 代理 —— 它比 media/proxy 更危险，因为不设
+/// Range 上限、还会把整段响应流式吐回给调用方。
+async fn live_hls(
+    State(state): State<SharedState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(url) = query.get("url").cloned().filter(|u| !u.is_empty()) else {
+        return fail_code(StatusCode::BAD_REQUEST, "缺少 url 参数");
+    };
+    if let Err((code, message)) = crate::api::media_proxy_host(&url) {
+        return fail_code(code, message);
+    }
+
+    let http = state.http_client().await;
+    let upstream = match http
+        .get(url.as_str())
+        .header(header::USER_AGENT, crate::http::UA)
+        .header(header::REFERER, "https://live.douyin.com/")
+        .header(header::ACCEPT, "*/*")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return fail_code(StatusCode::BAD_GATEWAY, format!("上游请求失败: {err}"));
+        }
+    };
+    let status = upstream.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        return fail_code(
+            StatusCode::BAD_GATEWAY,
+            format!("上游拉流地址不可用（HTTP {code}，链接可能已过签名有效期）"),
+        );
+    }
+
+    // 播放列表判定：路径以 `.m3u8` 结尾，或上游自己说是 mpegurl，或正文以
+    // `#EXTM3U` 开头。三者取或 —— 有的 CDN 路径不带扩展名。
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_is_playlist = url::Url::parse(&url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
+        .unwrap_or(false);
+
+    if path_is_playlist || content_type.contains("mpegurl") || content_type.contains("m3u8") {
+        let body = match upstream.text().await {
+            Ok(t) => t,
+            Err(err) => {
+                return fail_code(StatusCode::BAD_GATEWAY, format!("读取播放列表失败: {err}"));
+            }
+        };
+        if !body.trim_start().starts_with("#EXTM3U") {
+            return fail_code(
+                StatusCode::BAD_GATEWAY,
+                "上游返回的不是播放列表（可能是签名过期后的错误页）",
+            );
+        }
+        let rewritten = rewrite_playlist(&body, &url);
+        let mut resp = Response::new(Body::from(rewritten));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+        );
+        // 播放列表每次请求都要看到最新的分片序列，绝不能缓存。
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    // 分片 / 密钥：流式透传，不落内存。
+    let mut resp = Response::new(Body::empty());
+    if let Some(value) = upstream.headers().get(header::CONTENT_TYPE) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, value.clone());
+    }
+    if let Some(value) = upstream.headers().get(header::CONTENT_LENGTH) {
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, value.clone());
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    *resp.body_mut() = Body::from_stream(upstream.bytes_stream());
+    resp
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/live_room", post(live_room))
@@ -294,4 +462,85 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/live_partition_rooms", post(live_partition_rooms))
         .route("/api/live_home_rooms", get(live_home_rooms))
         .route("/api/live_share", post(live_share))
+        .route("/api/live_hls", get(live_hls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "https://pull-hls.douyincdn.com/stage/123_abc/index.m3u8?expire=1790000000&sign=deadbeef";
+
+    #[test]
+    fn playlist_rewrites_segments_relative_and_absolute() {
+        let text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg-1.ts\n#EXTINF:2.0,\n/stage/123_abc/seg-2.ts\n";
+        let out = rewrite_playlist(text, BASE);
+        // 两条分片都必须变成本机转发地址，且保留原始 base 的查询串（签名）。
+        assert_eq!(out.matches("/api/live_hls?url=").count(), 2);
+        assert!(out.contains("expire%3D1790000000"), "签名参数丢失: {out}");
+        assert!(!out.contains("\nseg-1.ts"), "相对路径没被改写: {out}");
+        // 相对路径按播放列表自身的目录解析，绝对路径按站点根解析。
+        let decoded = percent_decode(&out);
+        assert!(
+            decoded.contains("https://pull-hls.douyincdn.com/stage/123_abc/seg-1.ts"),
+            "{decoded}"
+        );
+        assert!(
+            decoded.contains("https://pull-hls.douyincdn.com/stage/123_abc/seg-2.ts"),
+            "{decoded}"
+        );
+    }
+
+    #[test]
+    fn playlist_rewrites_tag_uri_attributes() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n#EXT-X-MAP:URI=\"https://pull-hls.douyincdn.com/init.mp4\"\n#EXTINF:1,\nseg.ts\n";
+        let out = rewrite_playlist(text, BASE);
+        let decoded = percent_decode(&out);
+        // URI 属性里的地址被换掉，但 METHOD / IV 这些属性必须原样保留。
+        assert!(decoded.contains("METHOD=AES-128"), "{decoded}");
+        assert!(decoded.contains("IV=0x1"), "{decoded}");
+        assert!(
+            decoded.contains("/api/live_hls?url=https%3A%2F%2Fpull-hls.douyincdn.com%2Fstage%2F123_abc%2Fkey.bin"),
+            "{decoded}"
+        );
+        assert!(
+            decoded.contains("/api/live_hls?url=https%3A%2F%2Fpull-hls.douyincdn.com%2Finit.mp4"),
+            "{decoded}"
+        );
+    }
+
+    #[test]
+    fn playlist_keeps_broken_uri_quotes_as_is() {
+        // 引号没闭合的行不能吞掉后续内容，也不能把整份播放列表吃掉。
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"unterminated\n#EXTINF:1,\nseg.ts\n";
+        let out = rewrite_playlist(text, BASE);
+        assert!(out.contains("#EXTINF:1,"), "{out}");
+        assert!(out.contains("/api/live_hls?url="), "{out}");
+    }
+
+    #[test]
+    fn relay_url_keeps_unparseable_target() {
+        // base 坏了也不要返回空串：前端拿到空地址会静默黑屏，比报错更难查。
+        assert_eq!(relay_url("::not a url::", "seg.ts"), "seg.ts");
+    }
+
+    /// 测试里用：把 `%XX` 还原成人眼可读的 URL，方便断言。
+    fn percent_decode(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
 }

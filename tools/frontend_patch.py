@@ -16,6 +16,15 @@
 | settings-view-CUJcVxKM.js | +2,079 B |
 | friends-status-view-zKCU_Lgs.js | +733 B |
 
+另有 3 份文件**不在上游构建里**，重建后会整个消失（不会报错，只 404），
+由 `EXTRA_FILES` 在 apply 阶段一并复制：
+
+| 文件 | 来源 |
+|---|---|
+| live-view-BdLiveV1.js | 手写的直播视图 ES 模块 |
+| hls.light.min.js | hls.js 1.7.5 light 版（Apache-2.0），播放 HLS 用 |
+| hls.LICENSE.txt | 上面那份的许可证原文 |
+
 这些补丁撑着 7 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
 `history/read` 官方已看对账、私信重试、带货过滤、毛玻璃 CSS）。**只要前端重建一次，
 它们全部静默消失，而且没有任何报错。**
@@ -75,6 +84,42 @@ def load_index():
         return json.load(handle)
 
 
+# 上游 `vite build` 里根本没有、只存在于本仓库 web/assets 的文件。
+#
+# 它们不是「minified 产物上的补丁」，而是**整份手写/第三方的资源**，重建后
+# 会整个消失（不会有报错，只会 404）。所以 apply 阶段必须把它们一起复制过去：
+#   · live-view-BdLiveV1.js —— 直播视图，手写的 ES 模块（不参与构建，见其文件头）；
+#   · hls.light.min.js     —— hls.js 1.7.5 的 light UMD 版（Apache-2.0），
+#                             Chromium 桌面版没有原生 HLS，直播间靠它播放；
+#   · hls.LICENSE.txt      —— 上面那份的许可证原文，分发必须带上。
+EXTRA_FILES = [
+    "live-view-BdLiveV1.js",
+    "hls.light.min.js",
+    "hls.LICENSE.txt",
+]
+
+
+def cmd_extra(dist_dir):
+    """把 EXTRA_FILES 复制进新构建目录（覆盖同名文件）。
+
+    只在这三个文件确实存在于 `web/assets` 时复制 —— 它们才是权威来源，
+    和 hunk 补丁一样「以现 web/assets 为准」。
+    """
+    missing = 0
+    for name in EXTRA_FILES:
+        src = os.path.join(SHIPPED, name)
+        if not os.path.isfile(src):
+            print("MISS  %s（web/assets 里没有这份文件）" % name)
+            missing += 1
+            continue
+        dst = os.path.join(dist_dir, name)
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        with open(src, "rb") as reader, open(dst, "wb") as writer:
+            writer.write(reader.read())
+        print("COPY  %-38s %8dB" % (name, os.path.getsize(src)))
+    return 1 if missing else 0
+
+
 def apply_one(upstream_text, hunks):
     """按 hunk 位置把补丁贴上去。
 
@@ -128,6 +173,10 @@ def cmd_apply(dist_dir):
         print("\n%d 个文件没贴上 —— 前端不要部署。" % failed)
         return 1
     print("\n全部 %d 个文件已贴上并逐字节校验通过。" % len(index))
+    extra_failed = cmd_extra(dist_dir)
+    if extra_failed:
+        print("\n手写/第三方资源没复制全 —— 前端不要部署。")
+        return 1
     return 0
 
 
@@ -187,7 +236,6 @@ def main():
     if args.cmd == "apply":
         return cmd_apply(args.dist)
     return cmd_capture()
-
 
 if __name__ == "__main__":
     sys.exit(main())

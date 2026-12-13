@@ -2944,7 +2944,7 @@ fn media_proxy_wants_cookie(host: &str) -> bool {
 ///
 /// 拒绝：非 http(s)、IP 字面量、带 userinfo（`http://a@host/`）、
 /// 非 80/443 端口、以及不在白名单里的域。
-fn media_proxy_host(url: &str) -> Result<String, (StatusCode, String)> {
+pub(crate) fn media_proxy_host(url: &str) -> Result<String, (StatusCode, String)> {
     let parsed = url::Url::parse(url)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("url 不是合法绝对地址: {e}")))?;
     let scheme = parsed.scheme();

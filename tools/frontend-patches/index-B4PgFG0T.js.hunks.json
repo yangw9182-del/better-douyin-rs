@@ -1,5 +1,12 @@
 [
  {
+  "at": 1214,
+  "drop": 1,
+  "ins": [
+   "const wi=[\"home\",\"recommended\",\"downloads\",\"liked\",\"collected\",\"liked-authors\",\"notices\",\"friends-status\",\"live\"],bi=\"dy_last_view\";"
+  ]
+ },
+ {
   "at": 1479,
   "drop": 1,
   "ins": [
@@ -36,6 +43,21 @@
    "：登录已失效，请到「设置 - 账号管理」重新登录抖音账号`:/error sending request for url|dns error|connection refused|timed out|tcp connect error/i.test(r)?`${",
    "t}",
    "：网络请求失败，请检查网络或代理设置`:/https?:\\/\\/(?:www\\.)?douyin\\.com/i.test(r)&&r.length>180?`${"
+  ]
+ },
+ {
+  "at": 3673,
+  "drop": 0,
+  "ins": [
+   "id:\"live\",label:\"直播\",shortcut:\"B\",group:\"main\"}",
+   ",{"
+  ]
+ },
+ {
+  "at": 3683,
+  "drop": 1,
+  "ins": [
+   "home:Pc,recommended:wt,search:Ie,\"friends-status\":zt,user:Re,collected:Mr,liked:Xt,downloads:Es,\"liked-authors\":zt,notices:Cs,link:wt,live:rn,settings:ks}"
   ]
  },
  {
@@ -353,6 +375,27 @@
    "):null,e.update_time>0?n.jsx(\"span\",{",
    "children:[\"更新于 \",Ps(e.update_time)]}",
    "):null]}"
+  ]
+ },
+ {
+  "at": 9207,
+  "drop": 0,
+  "ins": [
+   "))),Qw=p.lazy(()=>Oe(()=>import(\"./live-view-BdLiveV1.js\"),[],import.meta.url).then(e=>({",
+   "default:e.LiveView}"
+  ]
+ },
+ {
+  "at": 9332,
+  "drop": 0,
+  "ins": [
+   "case\"live\":return n.jsx(H.div,{",
+   "...t,transition:r,className:\"p-6\",children:n.jsx(ut,{",
+   "children:n.jsx(Qw,{",
+   "}",
+   ")}",
+   ")}",
+   ",\"live\");"
   ]
  },
  {
