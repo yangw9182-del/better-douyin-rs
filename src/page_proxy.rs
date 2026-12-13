@@ -2830,10 +2830,41 @@ pub async fn follow(user_id: &str, follow: bool) -> Result<Value, String> {
         .map(|parsed| json!({ "success": true, "follow": follow, "user_id": user_id, "detail": parsed }))
 }
 
+/// 「不感兴趣」上报的请求形态：路径 + form body。
+///
+/// ★★ 2026-12-13 实测定论 —— 旧路径已下架，上报一直是 404。
+///
+/// 原来打的是 `/aweme/v1/web/commit/item/dislike/`，这条是照「digg 同族」猜的。
+/// 现网（`route.manifest.1-0-9-7411.json` 的 208 个 async chunk，共 48MB bundle）
+/// 里 `/aweme/v1/web/commit/item/digg`、`commit/follow/user`、`comment/publish`
+/// 都在受保护清单里出现 7~10 次，**唯独 `commit/item/dislike` 一次都没有**；
+/// 直连它回 `404 Unsupported path(Janus)`，页面内 fetch 回 `404`（同一窗口里
+/// digg/collect/follow 都能走到业务层）。
+///
+/// 真实前端是 `_dy_js` 模块 833165 的 `w()`：
+/// ```js
+/// async function a(e){ let t=await v_("/aweme/v1/web/commit/dislike/item/",
+///                          {...{aweme_id:e}, ...COMMON_SEARCH_PARAMS}, {aweme_id:e}); }
+/// ```
+/// 撤销走同模块的 `m()`：`/aweme/v1/web/dislike/dimension/update/`（body `block_type=2`）。
+///
+/// 同窗 A/B（同一代理页、同一 Cookie/SDK、只改 path/body）：
+/// | 请求                                      | 结果                              |
+/// |------------------------------------------|-----------------------------------|
+/// | `commit/item/dislike/` + 旧三参数          | `404`（现网代码）                  |
+/// | `commit/dislike/item/` + body `aweme_id`  | `status_code:0`，153ms / 188ms    |
+/// 与 aweme_id 是否真实无关（服务端不校验），失败与否只取决于路径对不对。
+fn dislike_request(aweme_id: &str) -> (&'static str, String) {
+    (
+        "/aweme/v1/web/commit/dislike/item/",
+        form_body(&[("aweme_id", aweme_id)]),
+    )
+}
+
 /// 「不感兴趣」上报（fire-and-forget 类，也走页面上下文避免烧会话）。
 pub async fn dislike(aweme_id: &str) -> Result<Value, String> {
-    let url = query_url("/aweme/v1/web/commit/item/dislike/").await;
-    let body = form_body(&[("aweme_id", aweme_id), ("item_type", "0"), ("type", "1")]);
+    let (path, body) = dislike_request(aweme_id);
+    let url = query_url(path).await;
     page_fetch_parsed(&url, &body)
         .await
         .map(|parsed| json!({ "success": true, "aweme_id": aweme_id, "detail": parsed }))
@@ -3049,6 +3080,24 @@ mod tests {
         // 真实前端不带这些字段：`aweme_id`/`danmaku_type`/`text_extra` 是照读接口猜的。
         for bad in ["aweme_id=", "danmaku_type=", "text_extra="] {
             assert!(!qs.contains(bad), "不应再发 {bad}：{qs}");
+        }
+    }
+
+    /// 回归锁：「不感兴趣」必须打**现网存在的路径**，且不要再发旧的三参数。
+    ///
+    /// 2026-12-13 实测（见 `dislike_request` 注释）：旧路径
+    /// `/aweme/v1/web/commit/item/dislike/` 在 48MB 站点 bundle 里 0 命中，
+    /// 直连与页面内都是 `404`，功能一直是死的；真实路径是
+    /// `/aweme/v1/web/commit/dislike/item/`，body 只带 `aweme_id`。
+    #[test]
+    fn dislike_hits_live_path_with_single_param() {
+        let (path, body) = dislike_request("7712737964660477224");
+        assert_eq!(path, "/aweme/v1/web/commit/dislike/item/");
+        assert_eq!(body, "aweme_id=7712737964660477224");
+        // 旧路径/旧参数一旦回潮，就又会 404。
+        assert!(!path.contains("commit/item/dislike"));
+        for bad in ["item_type=", "type="] {
+            assert!(!body.contains(bad), "不应再发 {bad}：{body}");
         }
     }
 
