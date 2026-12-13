@@ -1039,7 +1039,13 @@ async fn open_download_directory(State(state): State<SharedState>) -> Response {
     } else {
         PathBuf::from(&config.base_dir)
     };
-    let _ = std::fs::create_dir_all(&root);
+    // ★ 2026-12-13 巡检：原来是 `let _ = create_dir_all(&root);`，建不出来也继续
+    // 往下走 —— `cmd /c start <不存在的路径>` 照样「启动成功」（cmd 自己退出码 0），
+    // 于是回包是 `success:true` 而资源管理器一个窗口都没弹出来。目录建不出来
+    // （盘符不存在、父目录只读、网络盘掉线）时必须如实报错。
+    if let Err(err) = std::fs::create_dir_all(&root) {
+        return fail(format!("创建下载目录失败（{}）：{err}", root.display()));
+    }
     if shell_open(&root, None).is_ok() {
         ok(json!({ "success": true, "path": root.to_string_lossy().to_string() }))
     } else {

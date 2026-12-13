@@ -3048,17 +3048,30 @@ async fn clipboard_write(Json(payload): Json<Value>) -> Response {
         // tokio 的 Command 自带 creation_flags（Windows）。
         cmd.creation_flags(0x0800_0000);
     }
-    let result = cmd.spawn();
-    match result {
-        Ok(mut child) => {
-            use tokio::io::AsyncWriteExt;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes()).await;
-            }
+    // ★ 2026-12-13 巡检：原来 `spawn` 成功就回 `success:true`，`write_all` 和
+    // `wait` 的结果全是 `let _ =`。clip.exe 在无桌面会话 / 被策略禁用 / 管道写入
+    // 失败时都会「起得来但什么也没复制」，前端照样提示「已复制」，用户粘贴出来
+    // 是上一份旧内容 —— 典型的伪成功。现在三件事都要看到成功才算成功：
+    // 进程起来、文本写完并关闭 stdin、退出码为 0。
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return fail(format!("写入剪贴板失败: {err}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        if let Err(err) = stdin.write_all(text.as_bytes()).await {
+            // 写不进去就关掉管道（clip 会自己退出），别把子进程留在那儿等 EOF。
+            drop(stdin);
             let _ = child.wait().await;
-            ok(json!({ "success": true }))
+            return fail(format!("写入剪贴板失败（传输中断）: {err}"));
         }
-        Err(err) => fail(format!("写入剪贴板失败: {err}")),
+        // 必须显式关闭：`clip` 要读到 stdin 的 EOF 才会把内容交给系统。
+        drop(stdin);
+    }
+    match child.wait().await {
+        Ok(status) if status.success() => ok(json!({ "success": true })),
+        Ok(status) => fail(format!("写入剪贴板失败（clip 退出码 {status}）")),
+        Err(err) => fail(format!("写入剪贴板失败（等待 clip 失败）: {err}")),
     }
 }
 
