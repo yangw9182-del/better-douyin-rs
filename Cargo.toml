@@ -31,6 +31,9 @@ bytes = "1"
 mime_guess = "2"
 dirs = "5"
 rpassword = "7"
+# 直播推送是 gzip 包着的 protobuf（参考项目 live_messages.go 用 compress/gzip）。
+# flate2 本来就在依赖树里（reqwest/tower-http 带进来的），这里只是直接引用它。
+flate2 = "1"
 wry = "0.53"
 tao = "0.34"
 image = "0.25"

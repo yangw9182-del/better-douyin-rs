@@ -230,6 +230,10 @@ pub fn set_setting_info_body(
 pub enum Field {
     Varint(u64),
     Bytes(usize, usize),
+    /// wire type 1：64 位定长（`fixed64` / `double`）。存原始 8 字节的区间。
+    Fixed64(usize, usize),
+    /// wire type 5：32 位定长（`fixed32` / `float`）。存原始 4 字节的区间。
+    Fixed32(usize, usize),
 }
 
 /// 解析出的字段表：字段号 -> 出现顺序的取值切片引用。
@@ -260,6 +264,30 @@ impl Fields {
                     entries.push((field, Field::Bytes(index, end)));
                     index = end;
                 }
+                // ★ 2026-12-14：补上 wire 1 / 5。
+                //
+                // 原来 here 是 `_ => break` —— 遇到定长字段就**整条消息停止解析**，
+                // 后面所有字段全部丢失。私信自己的帧里恰好不出现这两种 wire，所以
+                // 一直没暴露；但直播推送（`/webcast/im/fetch/`、WS 帧）的 protobuf
+                // 里 double/float 很常见，一旦命中就等于「解析出半条消息」。
+                // 参考项目 `internal/dy/im.go:52` 的 `fields()` 对 1/5 是跳过并继续。
+                1 => {
+                    // 64 位定长：8 字节。
+                    if index + 8 > data.len() {
+                        break;
+                    }
+                    entries.push((field, Field::Fixed64(index, index + 8)));
+                    index += 8;
+                }
+                5 => {
+                    // 32 位定长：4 字节。
+                    if index + 4 > data.len() {
+                        break;
+                    }
+                    entries.push((field, Field::Fixed32(index, index + 4)));
+                    index += 4;
+                }
+                // wire 3/4（已废弃的 group 起止）和 6/7 非法值：无从判断边界，只能停。
                 _ => break,
             }
         }
@@ -295,13 +323,15 @@ impl Fields {
         String::from_utf8_lossy(self.first_bytes(field)).into_owned()
     }
 
-    /// 诊断用：报告某字段在原始 wire 上的编码类型（"varint" / "bytes" / 缺失）。
+    /// 诊断用：报告某字段在原始 wire 上的编码类型。
     pub fn wire_type_of(&self, field: u32) -> &'static str {
         for (f, value) in &self.entries {
             if *f == field {
                 return match value {
                     Field::Varint(_) => "varint",
                     Field::Bytes(_, _) => "bytes",
+                    Field::Fixed64(_, _) => "fixed64",
+                    Field::Fixed32(_, _) => "fixed32",
                 };
             }
         }
@@ -329,6 +359,13 @@ impl Fields {
                     }
                     return "0".to_string();
                 }
+                // 定长整型按小端读成十进制，语义上仍是「一个整数」。
+                Field::Fixed64(start, end) => {
+                    return self.le_int(*start, *end).to_string();
+                }
+                Field::Fixed32(start, end) => {
+                    return self.le_int(*start, *end).to_string();
+                }
             }
         }
         "0".to_string()
@@ -351,6 +388,42 @@ impl Fields {
             .into_iter()
             .map(|raw| String::from_utf8_lossy(raw).into_owned())
             .collect()
+    }
+
+    /// 按出现顺序遍历全部字段（字段号 + 值引用）。
+    ///
+    /// 直播推送解码要用这个而不是 `first_*`/`all_*`：既要读到**重复**的同号字段，
+    /// 又要区分同一字段号是按 wire 0 还是 wire 2 出现的 —— 参考项目
+    /// `live_messages.go` 的徽章顺序就依赖这个差别（`case 2` 里 `f.raw == nil`
+    /// 才算单个 varint，否则按 packed 解）。
+    pub fn entries(&self) -> &[(u32, Field)] {
+        &self.entries
+    }
+
+    /// 取字段的字节内容（wire 2）；其它 wire 类型返回空切片。
+    pub fn bytes_of(&self, field: &Field) -> &[u8] {
+        match field {
+            Field::Bytes(start, end) => &self.buf[*start..*end],
+            _ => &[],
+        }
+    }
+
+    /// 取字段的整数值：varint 直接给；定长（wire 1/5）按小端读；bytes 不做转换。
+    pub fn int_of(&self, field: &Field) -> u64 {
+        match field {
+            Field::Varint(v) => *v,
+            Field::Fixed64(start, end) | Field::Fixed32(start, end) => self.le_int(*start, *end),
+            Field::Bytes(_, _) => 0,
+        }
+    }
+
+    /// 把 `buf[start..end]` 当小端无符号整数读（wire 1/5 定长字段用）。
+    fn le_int(&self, start: usize, end: usize) -> u64 {
+        let mut value = 0u64;
+        for (i, byte) in self.buf[start..end].iter().enumerate().take(8) {
+            value |= (*byte as u64) << (8 * i);
+        }
+        value
     }
 }
 
@@ -584,6 +657,45 @@ mod tests {
         assert_eq!(varint(127), vec![127]);
         assert_eq!(varint(128), vec![0x80, 1]);
         assert_eq!(varint(300), vec![0xac, 2]);
+    }
+
+    /// 回归锁：定长 wire（1/5）不得截断解析。
+    ///
+    /// 参考项目 `internal/dy/im.go:52` 的 `fields()` 对 wire 1/5 是「读够字节跳过、
+    /// 继续解析后面的字段」。我们原来是 `_ => break`，遇到 double/float 就把**后面
+    /// 所有字段全丢掉**。直播推送的 protobuf 里这两种 wire 很常见（如礼物价格、
+    /// 进度条时间戳），这条锁保证以后不会再退回去。
+    #[test]
+    fn fixed_width_wires_do_not_stop_parsing() {
+        let mut body = int_field(1, 7);
+        // wire 1：64 位定长，值 0x0102030405060708（小端）。
+        body.extend(key(2, 1));
+        body.extend([8u8, 7, 6, 5, 4, 3, 2, 1]);
+        // wire 5：32 位定长，值 0x0a0b0c0d。
+        body.extend(key(3, 5));
+        body.extend([13u8, 12, 11, 10]);
+        // 定长之后的字段必须还能读到。
+        body.extend(string_field(4, "after"));
+
+        let fields = Fields::parse(&body);
+        assert_eq!(fields.first_int(1), 7);
+        assert_eq!(fields.wire_type_of(2), "fixed64");
+        assert_eq!(fields.wire_type_of(3), "fixed32");
+        assert_eq!(fields.first_string(4), "after");
+        // 小端读出来应该是原样的大小端反转。
+        assert_eq!(fields.first_int_or_string(2), 0x0102030405060708u64.to_string());
+        assert_eq!(fields.first_int_or_string(3), 0x0a0b0c0du64.to_string());
+    }
+
+    /// 定长字段被截断（字节不够）时必须停下来，不能越界读。
+    #[test]
+    fn truncated_fixed_width_stops_safely() {
+        let mut body = int_field(1, 7);
+        body.extend(key(2, 1));
+        body.extend([1u8, 2, 3]); // 只给了 3 字节，不足 8
+        let fields = Fields::parse(&body);
+        assert_eq!(fields.first_int(1), 7);
+        assert_eq!(fields.wire_type_of(2), "absent");
     }
 
     #[test]
