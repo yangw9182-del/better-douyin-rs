@@ -20,8 +20,8 @@ use tokio::sync::RwLock;
 
 use crate::api::{SharedState, APP_VERSION};
 use crate::downloads::{
-    download_to_file, new_task_id, now_ms, pick_media_url_for_quality, resolve_save_path, Task,
-    TaskStatus,
+    batch_final_status, batch_progress, download_to_file, new_task_id, now_ms,
+    pick_media_url_for_quality, resolve_save_path, Task, TaskStatus,
 };
 
 pub(crate) const LOCAL_MEDIA_EXTENSIONS: &[&str] = &[
@@ -642,14 +642,26 @@ async fn batch_download(state: SharedState, videos: Vec<Value>, name: String) ->
                 &quality,
             );
             if url.is_empty() {
+                // ★ 2026-12-14 巡检：这里原来只 `failed += 1; continue;` ——
+                // 既没写 `guard.failed_files`，也没推进 `progress`。于是「挑不到
+                // 下载地址」的文件对任务状态完全隐形：一个 10 个作品的批次里
+                // 9 个挑不到地址，界面照样显示 0% 卡住，最后只要有 1 个成功
+                // 就报 `completed`，失败数恒为 0。
                 failed += 1;
+                let mut guard = handle.write().await;
+                guard.failed_files = failed;
+                if guard.error_message.is_empty() {
+                    guard.error_message = "部分作品未找到可下载的媒体地址".to_string();
+                }
+                guard.progress = batch_progress(succeeded + failed, total as u32);
+                drop(guard);
                 continue;
             }
             let target = resolve_save_path(&config, payload, media_type, index, total);
             {
                 let mut guard = handle.write().await;
                 guard.downloaded_bytes = 0;
-                guard.progress = index as f64 / total as f64 * 100.0;
+                guard.progress = batch_progress(index as u32, total as u32);
                 guard.save_path = target.to_string_lossy().to_string();
             }
             // 每个文件单独排队，批量任务之间也共享同一个并发上限。
@@ -662,7 +674,7 @@ async fn batch_download(state: SharedState, videos: Vec<Value>, name: String) ->
                     guard.completed_files = succeeded;
                     guard.total_bytes += bytes;
                     guard.downloaded_bytes = guard.total_bytes;
-                    guard.progress = (succeeded + failed) as f64 / total as f64 * 100.0;
+                    guard.progress = batch_progress(succeeded + failed, total as u32);
                 }
                 Err(err) => {
                     if err.to_string() == "cancelled" {
@@ -672,22 +684,29 @@ async fn batch_download(state: SharedState, videos: Vec<Value>, name: String) ->
                     let mut guard = handle.write().await;
                     guard.failed_files = failed;
                     guard.error_message = err.to_string();
-                    guard.progress = (succeeded + failed) as f64 / total as f64 * 100.0;
+                    guard.progress = batch_progress(succeeded + failed, total as u32);
                 }
             }
         }
         let mut guard = handle.write().await;
         guard.end_ms = now_ms();
         let cancelled = guard.cancelled.load(Ordering::Relaxed);
-        guard.status = if cancelled {
-            TaskStatus::Cancelled
-        } else if succeeded == 0 {
-            TaskStatus::Failed
-        } else {
-            TaskStatus::Completed
-        };
+        guard.status = batch_final_status(cancelled, succeeded);
         if guard.status == TaskStatus::Completed {
             guard.progress = 100.0;
+        }
+        guard.completed_files = succeeded;
+        guard.failed_files = failed;
+        // 部分失败时 `error_message` 里只有最后一个错误；把它留在
+        // `error_msg` 别名上供前端展示，同时补一句「失败 N 个」让用户
+        // 知道整批下了多少个。真正的个数看 `failed` / `failed_count`。
+        if failed > 0 && succeeded > 0 {
+            let detail = std::mem::take(&mut guard.error_message);
+            guard.error_message = if detail.is_empty() {
+                format!("{failed} 个作品下载失败")
+            } else {
+                format!("{failed} 个作品下载失败（最后一个错误：{detail}）")
+            };
         }
         drop(guard);
         state.downloads.prune().await;

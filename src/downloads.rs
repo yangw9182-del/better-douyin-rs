@@ -103,6 +103,15 @@ impl Task {
             "completed_files": self.completed_files,
             "processed": self.completed_files,
             "failed_files": self.failed_files,
+            // ★ 2026-12-14 巡检：前端 `tf()`（`web/assets/index-B4PgFG0T.js`）读的是
+            //   `t.failed != null ? t.failed : t.failed_count`
+            // 和 `t.error_msg`，而这里只发 `failed_files` / `error_message`。
+            // 于是「失败 N」那个橙色小标签**永远不显示**（值恒 undefined），
+            // 批量任务里失败的个数对用户完全不可见。两个别名是给前端的契约字段，
+            // 老名字保留给别处的消费方。
+            "failed": self.failed_files,
+            "failed_count": self.failed_files,
+            "error_msg": self.error_message.clone(),
             "file_index": (self.completed_files + 1).min(self.total_files.max(1)),
             "file_total": self.total_files,
             "total_size": self.total_bytes,
@@ -122,6 +131,40 @@ impl Task {
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// 批量任务收尾时给前端的状态。
+///
+/// ★ 2026-12-14 巡检：这条判定原来内联在 `download_api::batch_download` 里，
+/// 三个分支的取舍是刻意的，抽出来是为了能用单测锁住：
+///
+/// - **取消优先**：用户按了取消，即使已经下好几个也不能报 `completed`，
+///   否则界面会把它画成绿色「完成」，用户以为没下完的也下完了；
+/// - **一个都没成功 → `failed`**：`succeeded == 0` 时没有任何可打开的文件，
+///   报 `completed` 会让「打开位置」指向一个不存在的路径；
+/// - **部分成功 → 仍然 `completed`**：下到 7/10 个不该整批判成失败（否则
+///   `downloads-view` 会把它归进「错误」桶、藏起那 7 个已下载的文件、逼用户
+///   整批重下）。失败的个数由 `failed_files` / `failed` / `failed_count`
+///   单独带出去，界面上是「完成 + 失败 N」的橙色小标签。
+pub fn batch_final_status(cancelled: bool, succeeded: u32) -> TaskStatus {
+    if cancelled {
+        TaskStatus::Cancelled
+    } else if succeeded == 0 {
+        // 一个都不可用（含「循环一次没跑」这种 `total == 0` 的退化情形）：
+        // 没有文件落地，就别报成功。
+        TaskStatus::Failed
+    } else {
+        TaskStatus::Completed
+    }
+}
+
+/// 批量任务进度百分比。`total == 0` 时返回 0.0，避免 `0/0` 算出 NaN
+/// 再被 `serde_json` 序列化成 `null` 让前端进度条直接消失。
+pub fn batch_progress(processed: u32, total: u32) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    (processed as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
 }
 
 #[derive(Default)]
@@ -651,6 +694,78 @@ async fn download_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 批量收尾判定：取消优先、零成功必须失败、部分成功仍算完成（靠
+    /// `failed` 字段单独带失败数）。
+    ///
+    /// 回归锁（2026-12-14）：这段判定以前内联在 `download_api::batch_download`，
+    /// 而「挑不到媒体地址」的分支既不记 `failed_files` 也不推进进度 —— 10 个
+    /// 作品里 9 个挑不到地址、1 个成功，任务照样报 `completed` 且失败数为 0。
+    #[test]
+    fn batch_final_status_is_cancelled_first_then_failed_when_nothing_landed() {
+        assert_eq!(
+            batch_final_status(true, 5),
+            TaskStatus::Cancelled,
+            "用户按了取消，下了 5 个也只能报取消"
+        );
+        assert_eq!(
+            batch_final_status(false, 0),
+            TaskStatus::Failed,
+            "一个都没落地，不能报成功"
+        );
+        assert_eq!(
+            batch_final_status(false, 3),
+            TaskStatus::Completed,
+            "部分成功仍算完成，失败数走 failed 字段"
+        );
+    }
+
+    /// `total == 0` 不能算出 NaN —— `serde_json` 会把 NaN 序列化成 `null`，
+    /// 前端 `rf()` 就退回按 `processed/total` 重算，进度条直接消失。
+    #[test]
+    fn batch_progress_never_nan() {
+        assert_eq!(batch_progress(0, 0), 0.0);
+        assert_eq!(batch_progress(3, 10), 30.0);
+        assert_eq!(batch_progress(10, 10), 100.0);
+        assert_eq!(batch_progress(11, 10), 100.0, "越界要夹紧");
+        assert!(batch_progress(1, 3).is_finite());
+    }
+
+    /// 前端 `tf()` 读 `t.failed ?? t.failed_count` 与 `t.error_msg`，
+    /// `failed_files` 这个老名字它根本不看。少了别名 → 「失败 N」标签永不显示。
+    #[test]
+    fn task_json_carries_the_field_names_the_frontend_reads() {
+        let mut task = Task::new("id".into(), "标题".into(), "C:/tmp".into());
+        task.is_batch = true;
+        task.total_files = 4;
+        task.completed_files = 3;
+        task.failed_files = 1;
+        task.error_message = "HTTP 403".into();
+        let out = task.to_json();
+        assert_eq!(out.get("failed").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(out.get("failed_count").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            out.get("error_msg").and_then(|v| v.as_str()),
+            Some("HTTP 403")
+        );
+        // 老名字保留，别处消费方还在用。
+        assert_eq!(out.get("failed_files").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            out.get("error_message").and_then(|v| v.as_str()),
+            Some("HTTP 403")
+        );
+        assert_eq!(out.get("status").and_then(|v| v.as_str()), Some("pending"));
+    }
+
+    /// 没有失败时，`error_msg` 必须是空串而不是 `null`：前端做 `.trim()`，
+    /// `null.trim()` 会抛 TypeError 把整个任务卡片渲染炸掉。
+    #[test]
+    fn empty_error_message_is_an_empty_string_not_null() {
+        let task = Task::new("id".into(), "标题".into(), "C:/tmp".into());
+        let out = task.to_json();
+        assert_eq!(out.get("error_msg").and_then(|v| v.as_str()), Some(""));
+        assert_eq!(out.get("failed").and_then(|v| v.as_u64()), Some(0));
+    }
 
     #[test]
     fn render_replaces_known_tokens() {
