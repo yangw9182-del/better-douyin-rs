@@ -1363,7 +1363,19 @@ async fn parse_link(State(state): State<SharedState>, Json(payload): Json<Value>
 }
 
 async fn extract_aweme_id(client: &DouyinClient, url: &str) -> anyhow::Result<String> {
-    let mut target = url.to_string();
+    // ★ 2026-12-13 修复：用户粘进来的绝大多数不是「纯链接」，而是抖音分享文案
+    // （`7.53 复制打开抖音，看看【某某的作品】 https://v.douyin.com/xxx/ 复制此链接…`）。
+    // 旧实现把整段文案当 URL 处理：`v.douyin.com` 命中了但 `client.http.get(<整段文案>)`
+    // 必然失败 → break → 拿整段文案去匹配 `/video/` → 回「无法从链接中解析出作品 ID」。
+    // 实测（本机 39143）：
+    //   纯短链        → 1085ms，解析出 id 并去请求详情（失败点往后移到了详情接口）
+    //   文案 + 短链   →    1ms，「无法从链接中解析出作品 ID」
+    //   文案 + 完整链 →  583ms，成功（因为纯数字 id 就在文案里，恰好被 `/video/` 匹配到）
+    // 所以先在文本里把 URL 抠出来，后面所有逻辑都只针对这个 URL。
+    let mut target = extract_url_from_text(url);
+    if target.is_empty() {
+        anyhow::bail!("无法从链接中解析出作品 ID");
+    }
     if target.contains("v.douyin.com") {
         // 短链跟着跳转取真实地址（最多 5 跳）。
         let mut current = target.clone();
@@ -1386,6 +1398,54 @@ async fn extract_aweme_id(client: &DouyinClient, url: &str) -> anyhow::Result<St
         target = current;
     }
     aweme_id_from_url(&target)
+}
+
+/// 从用户粘贴的文本里抠出第一个抖音链接。
+///
+/// 对齐 Python 版 `video_details.py::parse_share_link` 的做法：先匹配
+/// `https?://…` / `www.…`，再用中英文标点截断（分享文案里 URL 后面通常紧跟
+/// `复制此链接，打开Dou音搜索…`）。
+///
+/// 纯 URL、文案夹 URL、URL 带 query、`www.` 开头（补 `https://`）都要认；
+/// 文本里根本没有链接就返回空串，交给调用方报「无法解析」。
+fn extract_url_from_text(text: &str) -> String {
+    let text = text.trim();
+    let start = match text
+        .find("https://")
+        .or_else(|| text.find("http://"))
+        .or_else(|| text.find("www."))
+        .or_else(|| text.find("v.douyin.com"))
+        .or_else(|| text.find("douyin.com"))
+    {
+        Some(idx) => idx,
+        // 没有 scheme：只有当整串本身像 URL 时才当作链接（兜底，避免把纯 id 当链接）。
+        None => {
+            return if text.contains('/') || text.contains(".com") {
+                text.to_string()
+            } else {
+                String::new()
+            };
+        }
+    };
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。' | '！' | '？' | '；' | '、' | ',' | '!' | ';' | '"' | '<' | '>' | '】'
+                )
+        })
+        .unwrap_or(tail.len());
+    let mut url = tail[..end].trim().to_string();
+    // 句末的 `.` / `)` 不可能是链接的一部分，清掉。
+    while url.ends_with('.') || url.ends_with(')') {
+        url.pop();
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        url = format!("https://{url}");
+    }
+    url
 }
 
 /// 从（已展开短链的）真实地址里取作品 ID。
@@ -3152,5 +3212,51 @@ mod list_body_tests {
         assert!(!empty_my_list_needs_login(&http::CookieState::Valid(
             serde_json::json!({"nickname": "小水怪"})
         )));
+    }
+}
+
+#[cfg(test)]
+mod share_link_tests {
+    use super::*;
+
+    /// 抖音分享文案的真实形状（2026-12-13 实测：旧代码对这段文案 1ms 就回
+    /// 「无法从链接中解析出作品 ID」，而对纯短链会真的去请求）。
+    #[test]
+    fn url_is_extracted_from_share_text() {
+        let text = "7.53 复制打开抖音，看看【某某的作品】 https://v.douyin.com/iRNBho6u/ 复制此链接，打开Dou音搜索";
+        assert_eq!(extract_url_from_text(text), "https://v.douyin.com/iRNBho6u/");
+    }
+
+    #[test]
+    fn trailing_chinese_punctuation_is_trimmed() {
+        assert_eq!(
+            extract_url_from_text("看看这个 https://www.douyin.com/video/7712737964660477224，好看"),
+            "https://www.douyin.com/video/7712737964660477224"
+        );
+        assert_eq!(
+            extract_url_from_text("(来源 https://www.douyin.com/note/7712737964660477224)."),
+            "https://www.douyin.com/note/7712737964660477224"
+        );
+    }
+
+    #[test]
+    fn bare_url_and_bare_www_are_kept() {
+        assert_eq!(
+            extract_url_from_text(" https://www.douyin.com/video/7712737964660477224?previous_page=app "),
+            "https://www.douyin.com/video/7712737964660477224?previous_page=app"
+        );
+        assert_eq!(
+            extract_url_from_text("www.douyin.com/video/7712737964660477224"),
+            "https://www.douyin.com/video/7712737964660477224"
+        );
+    }
+
+    /// 纯 id / 没有链接的文案必须回空串（由调用方报「无法解析」），
+    /// 不能把用户输入原样当 URL 发出去。
+    #[test]
+    fn non_url_text_yields_empty() {
+        assert_eq!(extract_url_from_text("7712737964660477224"), "");
+        assert_eq!(extract_url_from_text("7.53 复制打开抖音，看看这个视频"), "");
+        assert_eq!(extract_url_from_text("   "), "");
     }
 }
