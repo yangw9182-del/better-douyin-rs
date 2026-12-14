@@ -48,6 +48,18 @@
     # 重新采集（现 web/assets 是权威来源）
     py -I tools/frontend_patch.py capture
 
+## 补丁改完必须真机跑一遍
+
+`capture`/`apply` 只保证字节相等，`esbuild --bundle` 只保证语法合法 ——
+2026-12-14 两次运行时崩溃（`bduEmoState is not defined`、`e.jsx is not
+a function`）都是「两项校验全过、真机一开就白屏」。所以最后一关是
+
+    py -I tools/cdp_eval.py --reload
+
+它走 `Network.setCacheDisabled` + `Page.reload(ignoreCache)`（WebView2 对
+`/assets/*.js` 有强缓存，普通 reload 会拿旧文件），然后把 `innerText`
+打出来；看到「应用加载出错」就是补丁有问题。
+
 ## 这还不是终点
 
 真正的修法是把这 13 项功能回植到 `frontend/src/**/*.tsx`，让它由 `vite build` 原生编出来。
