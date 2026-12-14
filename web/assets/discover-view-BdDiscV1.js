@@ -28,7 +28,10 @@
  *   `/api/bili/status`  `/api/bili/qr_generate`  `/api/bili/qr_poll`
  *   `/api/bili/recommend`  `/api/bili/popular`  `/api/bili/space_videos`
  *   `/api/bili/search`  `/api/bili/suggest`  `/api/bili/hot_search`  `/api/bili/ranking`
- *   `/api/bili/preview`  `/api/bili/tags`（播放页的进度条预览帧与标签）
+ *   `/api/bili/preview`  `/api/bili/tags`  `/api/bili/chapters`
+ *     （播放页的进度条预览帧、标签、章节看点刻度）
+ *   `/api/bili/interact_state`  `/api/bili/like|coin|fav|follow`  `/api/bili/dm_send`
+ *     （后四个是**写接口**，只在用户点击时发，不发探测请求）
  *
  * 三处刻意的取舍：
  *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
@@ -1111,6 +1114,99 @@ function BiliInteractBar({ loggedIn, aid, bvid, mid, onLog }) {
   );
 }
 
+/* ───────────────────────── 发弹幕（写接口，只在点击时发）───────────────────────── */
+
+/**
+ * 发一条弹幕。
+ *
+ * ★ 这是**写接口**：发出去就真到 B 站上了，撤不回来。所以：
+ * 1. 未登录整块不渲染（后端也会拒绝，但别让用户白填）；
+ * 2. 只在点「发送」时打 `/api/bili/dm_send`，输入框回车也算一次显式动作；
+ * 3. `progress` 用**当前播放位置的毫秒数**，跟网页端一致；
+ * 4. 成功后清空输入框并提示，失败保留输入内容（用户不用重打）。
+ */
+function BiliDmSender({ loggedIn, bvid, cid, videoRef, onLog }) {
+  const [text, setText] = useState("");
+  const [mode, setMode] = useState(1);
+  const [color, setColor] = useState("#ffffff");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+
+  if (!loggedIn) return null;
+
+  const send = async () => {
+    if (busy) return;
+    const body = text.trim();
+    if (!body) {
+      setNote("先写点什么");
+      return;
+    }
+    const el = videoRef.current;
+    const progress = el ? Math.max(0, Math.round(Number(el.currentTime || 0) * 1000)) : 0;
+    const hex = String(color || "#ffffff").replace("#", "");
+    const value = parseInt(hex.length === 6 ? hex : "ffffff", 16);
+    setBusy(true);
+    setNote("");
+    try {
+      const data = await postJson("/api/bili/dm_send", {
+        bvid,
+        cid,
+        text: body,
+        progress_ms: progress,
+        mode,
+        color: Number.isFinite(value) ? value : 0xffffff,
+        fontsize: 25,
+      });
+      if (data.success === false) throw new Error(String(data.message || "发送失败"));
+      setText("");
+      setNote(`已发到 ${clockText(progress / 1000)} 处`);
+      if (onLog) onLog(`B 站弹幕：已发送「${body.slice(0, 20)}」`, "info");
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      setNote(message.slice(0, 120));
+      if (onLog) onLog(`B 站弹幕：${message.slice(0, 80)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return h(
+    "div",
+    { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+    h("input", {
+      type: "text",
+      value: text,
+      maxLength: 100,
+      placeholder: "发一条弹幕（Enter 发送）",
+      style: { ...S.input, flex: "1 1 240px", height: "32px" },
+      onChange: (event) => setText(event.target.value),
+      onKeyDown: (event) => {
+        if (event.key === "Enter") send();
+      },
+    }),
+    h(
+      "select",
+      {
+        value: String(mode),
+        style: { ...S.input, flex: "0 0 96px", height: "32px" },
+        onChange: (event) => setMode(Number(event.target.value) || 1),
+      },
+      h("option", { value: "1" }, "滚动"),
+      h("option", { value: "4" }, "底部"),
+      h("option", { value: "5" }, "顶部"),
+    ),
+    h("input", {
+      type: "color",
+      value: color,
+      title: "弹幕颜色",
+      style: { width: "32px", height: "32px", padding: "0", border: "none", background: "transparent" },
+      onChange: (event) => setColor(event.target.value || "#ffffff"),
+    }),
+    h("button", { type: "button", style: S.buttonSmall, disabled: busy, onClick: send }, busy ? "发送中…" : "发送"),
+    note ? h("span", { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } }, note) : null,
+  );
+}
+
 /* ───────────────────────── 进度条预览帧（雪碧图）───────────────────────── */
 
 /**
@@ -1125,7 +1221,7 @@ function BiliInteractBar({ loggedIn, aid, bvid, mid, onLog }) {
  * `usable` 为假（没雪碧图/没秒数）时整块不渲染 —— 长视频 `index` 为空、受版权
  * 限制的片子也会空，这时静默隐藏比显示一条空条更好。
  */
-function BiliPreviewStrip({ preview, duration, videoRef }) {
+function BiliPreviewStrip({ preview, duration, videoRef, chapters }) {
   const [hover, setHover] = useState(null); // {ratio, index}
   const sheets = (preview && Array.isArray(preview.sheets) && preview.sheets) || [];
   const times = (preview && Array.isArray(preview.times) && preview.times) || [];
@@ -1134,6 +1230,11 @@ function BiliPreviewStrip({ preview, duration, videoRef }) {
   const cellW = Number((preview && preview.cell_w) || 0);
   const cellH = Number((preview && preview.cell_h) || 0);
   if (!preview || !preview.usable || !sheets.length || !times.length || !duration) return null;
+
+  // 章节刻度：`from` 落在 (0, duration) 之间才画线（0 秒那条在左端点，画了也看不出）。
+  const marks = (Array.isArray(chapters) ? chapters : []).filter(
+    (ch) => Number(ch.from) > 0 && Number(ch.from) < Number(duration),
+  );
 
   const area = cols * rows;
   // times 单调递增（实测就是），用二分找最近的一格。
@@ -1238,6 +1339,24 @@ function BiliPreviewStrip({ preview, duration, videoRef }) {
             },
           })
         : null,
+      // 章节分界：一条 2px 竖线。没有文案，只在 hover 时由下面的 title 提示。
+      marks.map((ch) =>
+        h("div", {
+          key: `ch-${ch.from}`,
+          title: ch.content,
+          style: {
+            position: "absolute",
+            left: `${(Number(ch.from) / Number(duration)) * 100}%`,
+            top: "-2px",
+            bottom: "-2px",
+            width: "2px",
+            marginLeft: "-1px",
+            borderRadius: "1px",
+            background: "var(--color-text-muted)",
+            opacity: 0.8,
+          },
+        }),
+      ),
     ),
     h("span", { style: { fontSize: "0.68rem", color: "var(--color-text-muted)", fontVariantNumeric: "tabular-nums" } }, `${times.length} 帧预览`)),
   );
@@ -1361,6 +1480,7 @@ function clockText(seconds) {
  *   `/api/bili/related`
  *   `/api/bili/preview`      （进度条雪碧图 + 逐张秒数，见 `BiliPreviewStrip`）
  *   `/api/bili/tags`         （`view/detail/tag`，点标签去 B 站搜索页）
+ *   `/api/bili/chapters`     （`player/v2` 的 view_points：进度条刻度 + 章节列表）
  *
  * 后四个（预览帧、标签）都是装饰信息：接口失败就静默不显示，不影响播放。
  *
@@ -1382,12 +1502,14 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
   const [related, setRelated] = useState([]);
   const [tags, setTags] = useState([]);
   const [preview, setPreview] = useState(null);
+  const [chapters, setChapters] = useState([]);
+  // 当前播放线路下标：0 = 主线路，1.. = backup_urls 里的第 n 条。
+  const [line, setLine] = useState(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const videoRef = useRef(null);
   const boxRef = useRef(null);
-  const backupRef = useRef(0);
   useDanmaku(videoRef, boxRef, danmaku, danmakuOn);
 
   const fail = useCallback(
@@ -1410,7 +1532,7 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
     setDanmaku([]);
     setRelated([]);
     setComments({ items: [], offset: "", hasMore: false, total: 0 });
-    backupRef.current = 0;
+    setLine(0);
     postJson("/api/bili/video_detail", { bvid: curBvid })
       .then((data) => {
         if (!alive) return;
@@ -1545,29 +1667,52 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
     };
   }, [curBvid]);
 
+  // 7) 章节看点：只给 aid+cid（实测只给 cid 会 -400）。没有章节的视频回空数组。
+  useEffect(() => {
+    if (!cid) return undefined;
+    let alive = true;
+    setChapters([]);
+    postJson("/api/bili/chapters", { bvid: curBvid, aid, cid })
+      .then((data) => {
+        if (alive) setChapters(Array.isArray(data.chapters) ? data.chapters : []);
+      })
+      .catch(() => {
+        if (alive) setChapters([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid, cid, aid]);
+
   const info = detail || {};
   const video = info.video || {};
   const pages = Array.isArray(info.pages) ? info.pages : [];
   const episodes = info.season && Array.isArray(info.season.episodes) ? info.season.episodes : [];
   const mp4 = play && play.mp4 ? play.mp4 : null;
   const canPlay = Boolean(mp4 && mp4.url);
-  const src = canPlay ? `/api/bili/stream?url=${encodeURIComponent(mp4.url)}` : "";
   const accept = play && Array.isArray(play.accept) ? play.accept : [];
 
   // 主线路挂了换备份线路（B 站每条流都给 2-3 个 CDN 备份）。
-  const handleMediaError = useCallback(() => {
+  //
+  // ★ 线路选择必须是**状态**（`line`），不能像以前那样直接写 `el.src`：
+  // `<video>` 的 `src` 是 React 管的属性，`setNotice` 触发的重渲会把它刷回主线路，
+  // 备份切换会被悄悄回滚（CDP 验证里就是这个现象）。这里只改状态，`key={src}`
+  // 会让 React 换成新元素。
+  const lines = useMemo(() => {
+    const primary = (mp4 && mp4.url) || "";
     const backups = (mp4 && Array.isArray(mp4.backup_urls) && mp4.backup_urls) || [];
-    const next = backupRef.current;
-    const el = videoRef.current;
-    if (next < backups.length && el) {
-      backupRef.current = next + 1;
-      el.src = `/api/bili/stream?url=${encodeURIComponent(backups[next])}`;
-      el.play().catch(() => {});
-      setNotice(`主线路不可用，已切到备份线路 ${next + 1}`);
+    return [primary, ...backups].filter((url) => url);
+  }, [mp4]);
+  const src = line < lines.length ? `/api/bili/stream?url=${encodeURIComponent(lines[line] || "")}` : "";
+
+  const handleMediaError = useCallback(() => {
+    if (line + 1 < lines.length) {
+      setLine(line + 1);
+      setNotice(`主线路不可用，已切到备份线路 ${line + 1}`);
       return;
     }
     setError("播放失败：所有线路都取不到数据（可能在别的地区被限）");
-  }, [mp4]);
+  }, [line, lines.length]);
 
   return h(
     "div",
@@ -1638,7 +1783,10 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
               busy ? "正在取播放地址…" : play ? "这个视频没有可内置播放的 MP4 流（可能只有 DASH 或受版权限制），可以点右上角在浏览器打开。" : "没有拿到播放地址。",
             )
           : null,
-        canPlay ? h(BiliPreviewStrip, { preview, duration: Number(video.duration) || 0, videoRef }) : null,
+        canPlay ? h(BiliPreviewStrip, { preview, duration: Number(video.duration) || 0, videoRef, chapters }) : null,
+        canPlay
+          ? h(BiliDmSender, { loggedIn: Boolean(pageLoggedIn), bvid: curBvid, cid, videoRef, onLog })
+          : null,
         tags.length
           ? h(
               "div",
@@ -1654,6 +1802,38 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
                     onClick: () => openExternal(`https://search.bilibili.com/all?keyword=${encodeURIComponent(tag.name)}`),
                   },
                   `#${tag.name}`,
+                ),
+              ),
+            )
+          : null,
+        chapters.length
+          ? h(
+              "div",
+              { style: S.panel },
+              h("div", { style: S.panelTitle }, `章节看点（${chapters.length}）`),
+              h(
+                "div",
+                { style: S.epRow },
+                chapters.map((ch) =>
+                  h(
+                    "button",
+                    {
+                      key: `ch-${ch.from}`,
+                      type: "button",
+                      style: S.buttonSmall,
+                      title: `${clockText(ch.from)} - ${clockText(ch.to)}`,
+                      onClick: () => {
+                        const el = videoRef.current;
+                        if (!el) return;
+                        try {
+                          el.currentTime = Number(ch.from) || 0;
+                        } catch {
+                          /* 未加载完时浏览器可能拒绝 seek，忽略 */
+                        }
+                      },
+                    },
+                    `${clockText(ch.from)} ${ch.content}`,
+                  ),
                 ),
               ),
             )

@@ -661,11 +661,13 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/related", post(related))
         .route("/api/bili/preview", post(preview))
         .route("/api/bili/tags", post(tag_list))
+        .route("/api/bili/chapters", post(chapters))
         // 互动写接口：都必须登录 + bili_jct。前端只在播放页/卡片上点点，别自动调。
         .route("/api/bili/like", post(like))
         .route("/api/bili/coin", post(coin))
         .route("/api/bili/fav", post(fav))
         .route("/api/bili/follow", post(follow))
+        .route("/api/bili/dm_send", post(dm_send))
         // 只读：拿「已赞/已投币/已收藏/已关注」四个状态（未登录一律 null）。
         .route("/api/bili/interact_state", post(interact_state))
         .route("/api/bili/fav_folders", post(fav_folders))
@@ -2364,6 +2366,92 @@ async fn tag_list(State(state): State<SharedState>, Json(payload): Json<Value>) 
     ok(json!({ "success": true, "bvid": bvid, "tags": tags_of(&items) }))
 }
 
+/// `/x/player/v2` 的 `data.view_points` → 章节列表。
+///
+/// ★ 实测（2026-12-14，排行榜前 30 条里挑出 3 个样本）：`view_points` 是
+/// `[{type:2, from, to, content, imgUrl, logoUrl, team_type, team_name}]`，
+/// `from`/`to` 是**秒**，`imgUrl` 是章节首帧（`http://i0.hdslb.com/bfs/vchapter/…`）。
+/// `type:2` 是普通章节，其它 type 见过但没语义，先只留 2。
+///
+/// 章节之间有 1 秒左右的空洞是正常的（B 站按看点切），所以这里不尝试「补齐」
+/// —— 补出来的是假章节，比空着更糟。
+fn chapters_of(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let content = item
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let from = field_i64(item, "from").max(0);
+            let to = field_i64(item, "to").max(0);
+            if content.is_empty() || to <= from {
+                return None;
+            }
+            // type 缺省时按章节处理（实测都有 type:2，但别因此丢章节）。
+            let kind = field_i64(item, "type");
+            if kind != 0 && kind != 2 {
+                return None;
+            }
+            Some(json!({
+                "from": from,
+                "to": to,
+                "content": content,
+                "img": sheet_url(item.get("imgUrl").and_then(|v| v.as_str()).unwrap_or("")),
+            }))
+        })
+        .collect()
+}
+
+/// `POST /api/bili/chapters` body: `{"bvid": "BV…", "cid": 123}`
+///
+/// 章节看点来自 `/x/player/v2`。★ 实测这个接口**免签名**（2026-12-14：
+/// 带 `aid`+`cid` 回 `code:0`；只给 `cid` 回 `-400`），所以不必走 WBI，
+/// 少一次 key 刷新。`view_points` 空（多数短视频）时回空数组，不是错误。
+async fn chapters(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    let aid = int_of(&payload, "aid", 0);
+    let cid = int_of(&payload, "cid", 0);
+    if cid <= 0 || (aid <= 0 && bvid.is_empty()) {
+        return fail("缺少 cid（还需要 aid 或 bvid，只给 cid 会 -400）");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let mut query = vec![("cid", cid.to_string())];
+    if aid > 0 {
+        query.push(("aid", aid.to_string()));
+    }
+    if !bvid.is_empty() {
+        query.push(("bvid", bvid.clone()));
+    }
+    let url = query_url("/x/player/v2", &query);
+    let referer = if bvid.is_empty() {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/video/{bvid}/")
+    };
+    let body = match get_json_ref(&http, &url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let items = body
+        .pointer("/data/view_points")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    ok(json!({ "success": true, "bvid": bvid, "cid": cid, "chapters": chapters_of(&items) }))
+}
+
 /* ─────────────────────── 互动写接口（点赞 / 投币 / 收藏 / 关注）─────────────────────── */
 
 /// 一次表单 POST。
@@ -2671,6 +2759,121 @@ async fn follow(State(state): State<SharedState>, Json(payload): Json<Value>) ->
         return fail(code_text(code, &envelope_message(&body)));
     }
     ok(json!({ "success": true, "mid": mid, "following": want }))
+}
+
+/// 弹幕文案校验：去首尾空白后必须非空、≤100 字（B 站网页端的硬限制），
+/// 且不能含控制字符（换行/制表会破坏弹幕渲染）。
+fn sane_dm_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 100 {
+        return None;
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// 弹幕表单归一。
+///
+/// ★ 这几个值**直接进表单**，越界会被 B 站按风控拒绝（甚至记一次风控），
+/// 所以都在这里夹死：`mode` 只允许 1 滚动 / 4 底部 / 5 顶部，
+/// `color` 0..=0xFFFFFF，`fontsize` 只允许 18/25/36，`progress` 非负。
+fn dm_form(
+    csrf: &str,
+    cid: i64,
+    bvid: &str,
+    text: &str,
+    progress_ms: i64,
+    mode: i64,
+    color: i64,
+    fontsize: i64,
+) -> Result<Vec<(&'static str, String)>, &'static str> {
+    if cid <= 0 {
+        return Err("缺少 cid");
+    }
+    let msg = match sane_dm_text(text) {
+        Some(value) => value,
+        None => return Err("弹幕内容要去掉首尾空白后 1~100 字，且不能有换行"),
+    };
+    if !(0..=0x00FF_FFFF).contains(&color) {
+        return Err("弹幕颜色必须是 0~16777215（0xFFFFFF）");
+    }
+    if ![1, 4, 5].contains(&mode) {
+        return Err("弹幕模式只支持 1（滚动）/ 4（底部）/ 5（顶部）");
+    }
+    if ![18, 25, 36].contains(&fontsize) {
+        return Err("弹幕字号只支持 18 / 25 / 36");
+    }
+    Ok(vec![
+        ("type", "1".to_string()),
+        ("oid", cid.to_string()),
+        ("msg", msg),
+        ("bvid", bvid.to_string()),
+        ("progress", progress_ms.max(0).to_string()),
+        ("mode", mode.to_string()),
+        ("color", color.to_string()),
+        ("fontsize", fontsize.to_string()),
+        ("pool", "0".to_string()),
+        ("plat", "1".to_string()),
+        ("csrf", csrf.to_string()),
+    ])
+}
+
+/// `POST /api/bili/dm_send` body:
+/// `{"bvid": "BV…", "cid": 123, "text": "…", "progress_ms": 12345,
+///   "mode": 1, "color": 16777215, "fontsize": 25}`
+///
+/// `/x/v2/dm/post`：发一条弹幕。★ 这是**写接口**，会真发到 B 站，
+/// 所以和点赞/投币一样只在用户显式点击时调用，`csrf` 只从登录态取。
+/// `progress` 单位是**毫秒**（网页端就是这么传的），不是秒。
+async fn dm_send(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    let cid = int_of(&payload, "cid", 0);
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let csrf = match csrf_of(&session) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let form = match dm_form(
+        &csrf,
+        cid,
+        &bvid,
+        &str_of(&payload, "text"),
+        int_of(&payload, "progress_ms", 0),
+        int_of(&payload, "mode", 1),
+        int_of(&payload, "color", 0x00FF_FFFF),
+        int_of(&payload, "fontsize", 25),
+    ) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = format!("{BASE_API}/x/v2/dm/post");
+    let referer = if bvid.is_empty() {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/video/{bvid}/")
+    };
+    let body = match post_form(&http, &url, &cookie, &referer, &form).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    ok(json!({
+        "success": true,
+        "cid": cid,
+        // 实测成功时 `data` 里有 `dm_str`/`dmid` 之类，原样交出去给前端做「已发出」提示。
+        "data": body.get("data").cloned().unwrap_or(Value::Null),
+    }))
 }
 
 /// `POST /api/bili/fav_folders` body: `{}`
@@ -3994,6 +4197,76 @@ mod tests {
         assert_eq!(tags[0]["id"], 15223081);
         assert_eq!(tags[1]["name"], "音乐");
         assert!(tags_of(&[]).is_empty());
+    }
+
+    /// 章节看点：只留 `type=2`（缺省也认）、秒数合法、文案非空的项；
+    /// `imgUrl` 的 `http://` 原样保留（B 站给的就是 http，代理会补 Referer）。
+    #[test]
+    fn chapters_of_keeps_typed_sane_ranges() {
+        let items = vec![
+            json!({ "type": 2, "from": 0, "to": 50, "content": " 开场 ",
+                    "imgUrl": "http://i0.hdslb.com/bfs/vchapter/44354702065_0.jpg" }),
+            json!({ "type": 2, "from": 50, "to": 184, "content": "新地图", "imgUrl": "" }),
+            // 没有 type 也算章节（实测都有 2，但不能因为这个丢数据）
+            json!({ "from": 184, "to": 300, "content": "没有 type 的一节" }),
+            // 文案空、区间反向/为零、非章节 type 一律丢掉
+            json!({ "type": 2, "from": 300, "to": 400, "content": "   " }),
+            json!({ "type": 2, "from": 500, "to": 500, "content": "零长" }),
+            json!({ "type": 2, "from": 600, "to": 500, "content": "反向" }),
+            json!({ "type": 1, "from": 700, "to": 800, "content": "别的类型" }),
+        ];
+        let chapters = chapters_of(&items);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0]["content"], "开场");
+        assert_eq!(chapters[0]["from"], 0);
+        assert_eq!(chapters[0]["to"], 50);
+        assert_eq!(
+            chapters[0]["img"],
+            "http://i0.hdslb.com/bfs/vchapter/44354702065_0.jpg"
+        );
+        assert_eq!(chapters[1]["content"], "新地图");
+        // 空 imgUrl 归一成空串，前端据此不画缩略图
+        assert_eq!(chapters[1]["img"], "");
+        assert_eq!(chapters[2]["content"], "没有 type 的一节");
+        // 多数短视频没有 view_points —— 空数组而不是报错
+        assert!(chapters_of(&[]).is_empty());
+    }
+
+    /// 发弹幕表单：越界一律拒绝（`progress` 单位是毫秒，负数夹成 0）。
+    #[test]
+    fn dm_form_guards_text_mode_and_colors() {
+        assert_eq!(sane_dm_text("  "), None);
+        assert_eq!(sane_dm_text("a\nb"), None);
+        assert_eq!(sane_dm_text(&"字".repeat(101)), None);
+        assert_eq!(sane_dm_text("  好耶  ").as_deref(), Some("好耶"));
+
+        let form = dm_form("csrf123", 42, "BV1xx411c7mD", "  好耶 ", -5, 1, 0, 25).unwrap();
+        let pick = |key: &str| {
+            form.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(pick("oid"), "42");
+        assert_eq!(pick("msg"), "好耶");
+        assert_eq!(pick("bvid"), "BV1xx411c7mD");
+        assert_eq!(pick("progress"), "0"); // 负数夹成 0
+        assert_eq!(pick("mode"), "1");
+        assert_eq!(pick("fontsize"), "25");
+        // csrf 永远最后（跟互动写接口一致的约定）
+        assert_eq!(form.last().map(|(k, _)| *k), Some("csrf"));
+        assert_eq!(pick("csrf"), "csrf123");
+
+        // 各字段门禁
+        assert!(dm_form("c", 0, "", "x", 0, 1, 0, 25).is_err());
+        assert!(dm_form("c", 1, "", "", 0, 1, 0, 25).is_err());
+        assert!(dm_form("c", 1, "", "x", 0, 2, 0, 25).is_err());
+        assert!(dm_form("c", 1, "", "x", 0, 1, 0x0100_0000, 25).is_err());
+        assert!(dm_form("c", 1, "", "x", 0, 1, -1, 25).is_err());
+        assert!(dm_form("c", 1, "", "x", 0, 1, 0, 24).is_err());
+        // 边界值是合法
+        assert!(dm_form("c", 1, "", "x", 0, 4, 0, 18).is_ok());
+        assert!(dm_form("c", 1, "", "x", 0, 5, 0xFF_FFFF, 36).is_ok());
     }
 
     /// CSRF 门禁：未登录 / 没有 bili_jct 都必须拒绝，而且拒绝原因要说人话。
