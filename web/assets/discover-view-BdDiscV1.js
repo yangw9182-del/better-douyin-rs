@@ -987,12 +987,29 @@ function BiliPgcCard({ ep, onOpen }) {
 /**
  * 单集播放页。跟 `BiliPlayer` 同一个套路（渐进式 MP4 + 备份线路切状态），
  * 差别只是取流接口和分集来源：这里分集是季度里的 `episodes`，不是 bvid。
+ *
+ * ★ 弹幕 / 预览帧 / 评语这三样 PGC 没有自己的接口，但**现有的 UGC 接口直接认番剧的
+ * `cid` / `bvid` / `aid`**（实测 ep8557749：`seg.so` 三段共 6 KB、`videoshot` 170 帧、
+ * 未签名的 `reply/main` 访客 `code:0` 有 3 条），所以这里复用 `/api/bili/danmaku`、
+ * `/api/bili/preview`、`/api/bili/comments`，一个新后端接口都不用加。
  */
 function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
   const [play, setPlay] = useState(null);
   const [line, setLine] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [danmaku, setDanmaku] = useState([]);
+  const [danmakuOn, setDanmakuOn] = useState(true);
+  const [preview, setPreview] = useState(null);
+  const [comments, setComments] = useState({ items: [], offset: "", hasMore: false, total: 0 });
+  const videoRef = useRef(null);
+  const boxRef = useRef(null);
+  useDanmaku(videoRef, boxRef, danmaku, danmakuOn);
+
+  const epBvid = String(ep.bvid || "");
+  const epAid = Number(ep.aid) || 0;
+  const epCid = Number(ep.cid) || 0;
+  const epSeconds = Number(ep.duration) || 0;
 
   useEffect(() => {
     let alive = true;
@@ -1017,6 +1034,71 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
       alive = false;
     };
   }, [ep, onLog]);
+
+  // 弹幕按 cid 取，跟 UGC 一模一样；失败静默（没弹幕也能看）。
+  useEffect(() => {
+    if (!epCid) return undefined;
+    let alive = true;
+    setDanmaku([]);
+    postJson("/api/bili/danmaku", { cid: epCid, duration: epSeconds })
+      .then((data) => {
+        if (!alive) return;
+        const list = Array.isArray(data.items) ? data.items : [];
+        setDanmaku(list);
+        if (onLog) onLog(`B 站番剧弹幕：${list.length} 条`, "info");
+      })
+      .catch(() => {
+        if (alive) setDanmaku([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [epCid, epSeconds, onLog]);
+
+  // 预览帧要 bvid + cid；番剧分集通常带 bvid，没有就不显示进度条缩略图。
+  useEffect(() => {
+    if (!epCid || !epBvid) return undefined;
+    let alive = true;
+    setPreview(null);
+    postJson("/api/bili/preview", { bvid: epBvid, cid: epCid })
+      .then((data) => {
+        if (alive) setPreview(data.preview || null);
+      })
+      .catch(() => {
+        if (alive) setPreview(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [epCid, epBvid]);
+
+  // 评语：番剧分集有 aid，走未签名的 reply/main（跟 UGC 同一条路）。
+  const loadComments = useCallback(
+    async (offset, append) => {
+      if (!epAid) return;
+      try {
+        const data = await postJson("/api/bili/comments", { aid: epAid, offset: offset || "" });
+        const list = Array.isArray(data.items) ? data.items : [];
+        setComments((prev) => ({
+          items: append ? prev.items.concat(list) : list,
+          offset: String(data.next_offset || ""),
+          hasMore: Boolean(data.has_more),
+          total: Number(data.total) || 0,
+        }));
+      } catch {
+        /* 番剧关评或风控时静默，不打断播放 */
+      }
+    },
+    [epAid],
+  );
+
+  useEffect(() => {
+    setComments({ items: [], offset: "", hasMore: false, total: 0 });
+    if (!epAid) return;
+    loadComments("", false);
+    // 只在 aid 变化时重拉第一页。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [epAid]);
 
   const mp4 = play && play.mp4 ? play.mp4 : null;
   // 跟 UGC 播放页同一套「线路 = 状态」的处理：直接写 el.src 会被重渲刷回去。
@@ -1056,6 +1138,15 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
         },
         "在浏览器打开",
       ),
+      h(
+        "button",
+        {
+          type: "button",
+          style: S.buttonGhost,
+          onClick: () => setDanmakuOn((prev) => !prev),
+        },
+        danmakuOn ? `弹幕 开（${danmaku.length}）` : "弹幕 关",
+      ),
     ),
     notice ? h("div", { style: { ...S.hint, padding: "0 0 10px" } }, notice) : null,
     error ? h("div", { style: S.error }, error) : null,
@@ -1067,10 +1158,11 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
         { style: S.playerCol },
         h(
           "div",
-          { style: S.playerBox },
+          { style: S.playerBox, ref: boxRef },
           canPlay
             ? h("video", {
                 key: src,
+                ref: videoRef,
                 style: S.video,
                 src,
                 controls: true,
@@ -1082,6 +1174,7 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
           h("div", { style: S.dmLayer }),
         ),
         !canPlay ? h("div", { style: S.hint }, play ? "这一集没有可内置播放的 MP4 流（可能只有 DASH 或要大会员），可以点右上角在浏览器打开。" : "正在取播放地址…") : null,
+        canPlay ? h(BiliPreviewStrip, { preview, duration: epSeconds, videoRef, chapters: [] }) : null,
         play && play.quality_label ? h("div", { style: S.cardMeta }, `当前 ${play.quality_label}`) : null,
         episodes.length > 1
           ? h(
@@ -1112,6 +1205,38 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
         loggedIn
           ? null
           : h("div", { style: { ...S.hint, padding: "4px 0" } }, "未登录也能看：番剧按访客上限下发清晰度（通常 720P）。"),
+        h(
+          "div",
+          { style: S.panel },
+          h("div", { style: S.panelTitle }, `评语 ${comments.total ? `（${formatCount(comments.total)}）` : ""}`),
+          comments.items.length
+            ? comments.items.map((item) =>
+                h(
+                  "div",
+                  { key: String(item.rpid), style: S.commentRow },
+                  h(
+                    "div",
+                    { style: S.commentHead },
+                    item.pinned ? h("span", { style: S.chip }, "置顶") : null,
+                    h("span", { style: { fontWeight: 700, color: "var(--color-text-secondary)" } }, item.author || "匿名"),
+                    h("span", null, `· ${formatCount(item.likes)} 赞`),
+                  ),
+                  h("div", { style: S.commentBody }, item.message),
+                ),
+              )
+            : h("div", { style: S.hint, padding: "4px 0" }, epAid ? "这一集还没有评语（或未开放评语）" : "分集没给 aid，取不到评语"),
+          comments.hasMore
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  style: S.buttonGhost,
+                  onClick: () => loadComments(comments.offset, true),
+                },
+                "加载更多评语",
+              )
+            : null,
+        ),
       ),
     ),
   );

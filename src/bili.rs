@@ -2670,10 +2670,15 @@ async fn pgc_season(State(state): State<SharedState>, Json(payload): Json<Value>
 
 /// `POST /api/bili/pgc_playurl` body: `{"ep_id": 8557749, "cid": 44073684364, "qn": 80, "mode": "mp4"}`
 ///
-/// `/pgc/player/web/playurl`：番剧单集取流。实测（2026-12-14，ep_id=8557749）：
+/// 番剧单集取流。实测（2026-12-14，ep_id=8557749）：
 /// - `fnval=16` → `result.dash.{video,audio}`（4 视频 + 3 音频），`accept_quality=[64,32,16]`；
 /// - `fnval=1`  → `result.durl[0]`（1 条渐进式 MP4，带 `backup_url`/`size`/`length`）；
 /// - 回包字段同样是 `result`，不是 `data`。
+///
+/// ★ 弹幕 / 预览帧 / 评语**不需要新接口**：番剧分集自带 `cid` / `bvid` / `aid`，
+/// 现有 UGC 的三条路直接可用（实测 ep8557749：`seg.so` 前 3 段 3275/1502/1353 字节、
+/// `videoshot` 170 帧 480x270、未签名 `reply/main` 访客 `code:0` 3 条）。只有签名的
+/// `reply/wbi/main` 对番剧 aid 回 `-403`，所以评语必须走未签名那条（现有实现就是）。
 ///
 /// ★ 番剧的 `qn` 上限跟账号有关（非大会员常见 720P 封顶），所以拿不到目标
 /// 清晰度时不要报错，按 B 站下发的为准。
@@ -4552,6 +4557,11 @@ mod tests {
         assert_eq!(eps[0]["title"], "米奇的新帮手"); // long_title 优先
         assert_eq!(eps[0]["index"], "1");
         assert_eq!(eps[0]["cover"], "http://i0.hdslb.com/b.png");
+        // ★ 这三个字段前端要拿去**复用 UGC 接口**：aid → reply/main 取评语、
+        // bvid+cid → videoshot 取预览帧、bvid+cid → seg.so 取弹幕。少一个功能就断。
+        assert_eq!(eps[0]["aid"], 117710256081488);
+        assert_eq!(eps[0]["bvid"], "BV1ka1vzTEou");
+        assert_eq!(eps[0]["cid"], 44073684364);
         assert_eq!(eps[1]["ep_id"], 700);
         assert_eq!(eps[1]["title"], "2"); // 没有 long_title 就用 title
         assert_eq!(eps[1]["duration"], 0);
