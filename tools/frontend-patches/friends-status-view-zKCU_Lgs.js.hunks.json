@@ -25,7 +25,62 @@
   "at": 80,
   "drop": 1,
   "ins": [
-   "friend:s,draft:f,messages:v,historyError:k,historyLoading:b,canLoadOlder:A,currentUserAvatar:B,onDraftChange:M,onSendMessage:O,onRetryMessage:R,onSendImage:p,onLoadOlder:E,onOpenProfile:oe,onOpenSharedVideo:ee,sharedPlayerLoadingId:te,flat:K=!1}"
+   "friend:s,draft:f,messages:v,historyError:k,historyLoading:b,canLoadOlder:A,currentUserAvatar:B,onDraftChange:M,onSendMessage:O,onRetryMessage:R,onSendImage:p,onSendSticker:Y,onLoadOlder:E,onOpenProfile:oe,onOpenSharedVideo:ee,sharedPlayerLoadingId:te,flat:K=!1}"
+  ]
+ },
+ {
+  "at": 82,
+  "drop": 1,
+  "ins": [
+   "const H=ls(s),[C,q]=a.useState([]),X=a.useRef([]),$=!!f.trim(),W=C.length>0,se=!!(s&&($||W)),P=v.some(o=>o.status===\"pending\"&&!o.imagePreviewUrl),J=a.useRef(null),ce=a.useRef(null),pe=a.useRef(null),re=a.useRef(null),le=a.useRef(0),de=a.useRef(!1),Ce=a.useRef(0),Q=a.useRef(0),ue=a.useRef(0),we=a.useRef(0),[bdStickTab,bdSetStickTab]=a.useState(\"interactive\"),[bdStickOpen,bdSetStickOpen]=a.useState(!1),[bdStickList,bdSetStickList]=a.useState({",
+   "}",
+   "),[bdStickBusy,bdSetStickBusy]=a.useState(!1),[bdStickErr,bdSetStickErr]=a.useState(\"\"),He=v.length>0?v[v.length-1].id:\"\",Ge=v.length>0?v[0].id:\"\",ve=a.useCallback(()=>{"
+  ]
+ },
+ {
+  "at": 190,
+  "drop": 1,
+  "ins": [
+   ",bdLoadStick=a.useCallback(async(o)=>{",
+   "const tab=bdStickTab;",
+   "if(!o&&bdStickList[tab])return;",
+   "bdSetStickBusy(!0),bdSetStickErr(\"\");",
+   "try{",
+   "const r=await fetch(\"/api/im_stickers\",{",
+   "method:\"POST\",headers:{",
+   "\"content-type\":\"application/json\"}",
+   ",credentials:\"same-origin\",body:JSON.stringify({",
+   "tab:tab,cursor:0}",
+   ")}",
+   ");",
+   "const j=await r.json();",
+   "if(!j||!j.success){",
+   "bdSetStickErr((j&&j.message)||\"表情加载失败\"),bdSetStickBusy(!1);",
+   "return}",
+   "bdSetStickList(bdPrev=>({",
+   "...bdPrev,[tab]:j.stickers||[]}",
+   ")),bdSetStickBusy(!1)}",
+   "catch(bdErr){",
+   "bdSetStickErr(\"表情加载失败，请稍后重试\"),bdSetStickBusy(!1)}",
+   "}",
+   ",[bdStickTab,bdStickList]),bdStickPick=a.useCallback(bdPick=>{",
+   "if(!s){",
+   "bdSetStickErr(\"先在左侧选一个好友再发表情\");",
+   "return}",
+   "if(!s.uid){",
+   "bdSetStickErr(\"缺少好友数字 uid，无法发送表情\");",
+   "return}",
+   "if(Y)Y(s,bdPick)}",
+   ",[s,Y]),Pe=o=>{"
+  ]
+ },
+ {
+  "at": 193,
+  "drop": 0,
+  "ins": [
+   "a.useEffect(()=>{",
+   "bdStickOpen&&bdLoadStick(!1)}",
+   ",[bdStickOpen,bdStickTab]);"
   ]
  },
  {
@@ -44,6 +99,55 @@
   ]
  },
  {
+  "at": 276,
+  "drop": 1,
+  "ins": [
+   "className:\"grid grid-cols-[auto_1fr_auto] items-center gap-2\",children:[bdStickOpen&&e.jsxs(\"div\",{",
+   "className:\"col-span-3 mb-1 rounded-[14px] border border-border bg-surface-solid p-2\",children:[e.jsxs(\"div\",{",
+   "className:\"mb-2 flex items-center gap-1.5\",children:[[[\"interactive\",\"互动\"],[\"favorites\",\"收藏\"],[\"gifs\",\"热门\"]].map(([bdv,bdl])=>e.jsx(\"button\",{",
+   "type:\"button\",onClick:()=>{",
+   "bdSetStickTab(bdv),bdSetStickErr(\"\")}",
+   ",className:_(\"rounded-full border px-2 py-0.5 text-[0.68rem] transition\",bdStickTab===bdv?\"border-accent/60 bg-accent-soft text-accent\":\"border-border text-text-muted hover:text-text\"),children:bdl}",
+   ",bdv)),e.jsx(\"button\",{",
+   "type:\"button\",onClick:()=>bdSetStickOpen(!1),className:\"ml-auto flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition hover:bg-white/[0.06] hover:text-text\",\"aria-label\":\"关闭表情面板\",children:\"×\"}",
+   ")]}",
+   "),bdStickErr?e.jsx(\"p\",{",
+   "className:\"px-1 py-2 text-[0.7rem] text-danger\",children:bdStickErr}",
+   "):bdStickBusy?e.jsxs(\"div\",{",
+   "className:\"flex items-center justify-center gap-2 py-4 text-[0.7rem] text-text-muted\",children:[e.jsx(ne,{",
+   "className:\"h-3.5 w-3.5 animate-spin\"}",
+   "),\"表情加载中\"]}",
+   "):e.jsx(\"div\",{",
+   "className:\"grid max-h-40 grid-cols-[repeat(auto-fill,minmax(54px,1fr))] gap-1.5 overflow-y-auto\",children:(bdStickList[bdStickTab]||[]).length===0?e.jsx(\"p\",{",
+   "className:\"col-span-full px-1 py-2 text-[0.7rem] text-text-muted\",children:\"这个分类暂时没有表情\"}",
+   "):(bdStickList[bdStickTab]||[]).map((bdp,bdi)=>e.jsx(\"button\",{",
+   "type:\"button\",title:bdp.name||\"表情\",onClick:()=>bdStickPick(bdp),className:\"flex h-14 items-center justify-center overflow-hidden rounded-lg border border-border bg-surface-raised p-1 transition hover:border-accent/50\",children:e.jsx(\"img\",{",
+   "src:bdp.preview,alt:bdp.name||\"\",loading:\"lazy\",className:\"max-h-full max-w-full object-contain\"}",
+   ")}",
+   ",bdp.tab+\"-\"+bdi))}",
+   ")]}",
+   "),e.jsx(\"input\",{"
+  ]
+ },
+ {
+  "at": 288,
+  "drop": 0,
+  "ins": [
+   "),e.jsxs(\"div\",{",
+   "className:\"flex items-center gap-1\",children:[e.jsx(qe,{",
+   "type:\"button\",variant:bdStickOpen?\"default\":\"outline\",disabled:!s,onClick:()=>{",
+   "bdSetStickOpen(!bdStickOpen),bdSetStickErr(\"\")}",
+   ",className:\"h-10 px-2 text-[0.7rem]\",title:\"表情\",\"aria-pressed\":bdStickOpen,children:\"表情\"}"
+  ]
+ },
+ {
+  "at": 292,
+  "drop": 0,
+  "ins": [
+   ")]}"
+  ]
+ },
+ {
   "at": 757,
   "drop": 1,
   "ins": [
@@ -55,6 +159,47 @@
    "return ke(c,z.current),c}",
    "),ss(t,n.text)}",
    ",[ss]),rs=a.useCallback(async(t,n)=>{"
+  ]
+ },
+ {
+  "at": 796,
+  "drop": 0,
+  "ins": [
+   ")}",
+   "}",
+   ",[fe]),bdSendSticker=a.useCallback(async(t,n)=>{",
+   "if(!t.uid){",
+   "I(\"缺少好友数字 uid，无法发送表情\");",
+   "return}",
+   "const l={",
+   "id:`${",
+   "t.secUid}",
+   "-${",
+   "Date.now()}",
+   "`,text:\"[表情]\"+(n&&n.name?\" \"+n.name:\"\"),rawContent:void 0,imagePreviewUrl:n&&n.preview?n.preview:void 0,createdAt:Date.now(),status:\"pending\",direction:\"out\"}",
+   ";",
+   "H(c=>{",
+   "const j={",
+   "...c,[t.secUid]:[...c[t.secUid]||[],l]}",
+   ";",
+   "return ke(j,z.current),j}",
+   ");",
+   "try{",
+   "const c=await fetch(\"/api/send_friend_sticker\",{",
+   "method:\"POST\",headers:{",
+   "\"content-type\":\"application/json\"}",
+   ",credentials:\"same-origin\",body:JSON.stringify({",
+   "to_user_id:t.uid,toUserId:t.uid,tab:n&&n.tab,sticker:n}",
+   ")}",
+   ");",
+   "const j=await c.json();",
+   "if(!j||!j.success)throw new Error((j&&j.message)||\"发送表情失败\");",
+   "fe(t.secUid,l.id,{",
+   "status:\"sent\",error:\"\"}",
+   ")}",
+   "catch(c){",
+   "fe(t.secUid,l.id,{",
+   "status:\"error\",error:c instanceof Error?c.message:\"发送表情失败\"}"
   ]
  },
  {
@@ -110,7 +255,7 @@
   "at": 1166,
   "drop": 1,
   "ins": [
-   "friend:L,draft:L&&ee[L.secUid]||\"\",messages:Yt,historyError:(G==null?void 0:G.error)||\"\",historyLoading:!!(G!=null&&G.loading),canLoadOlder:!!(L&&(G!=null&&G.nextCursor)&&G.hasMore!==!1),currentUserAvatar:Ge,onDraftChange:at,onSendMessage:ss,onRetryMessage:sr,onSendImage:rs,onLoadOlder:()=>L&&(G!=null&&G.nextCursor)?nt(L,G.nextCursor):Promise.resolve(),onOpenProfile:_t,onOpenSharedVideo:es,sharedPlayerLoadingId:Re,flat:f}"
+   "friend:L,draft:L&&ee[L.secUid]||\"\",messages:Yt,historyError:(G==null?void 0:G.error)||\"\",historyLoading:!!(G!=null&&G.loading),canLoadOlder:!!(L&&(G!=null&&G.nextCursor)&&G.hasMore!==!1),currentUserAvatar:Ge,onDraftChange:at,onSendMessage:ss,onRetryMessage:sr,onSendImage:rs,onSendSticker:bdSendSticker,onLoadOlder:()=>L&&(G!=null&&G.nextCursor)?nt(L,G.nextCursor):Promise.resolve(),onOpenProfile:_t,onOpenSharedVideo:es,sharedPlayerLoadingId:Re,flat:f}"
   ]
  },
  {

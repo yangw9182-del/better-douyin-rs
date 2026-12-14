@@ -1,10 +1,10 @@
 {
  "friends-status-view-zKCU_Lgs.js": {
   "upstream_sha256": "ea60921209ea419d761bbb6d2ed73c47dbe0533ca9c2e0a58a494ba54862d45a",
-  "patched_sha256": "41d552883544cd65ee58152e9c9b81f22257e980df54aa2f282b705cd65e04fc",
+  "patched_sha256": "dab7e027d2d2ce0a2ded85257a47cff668d76e1f3a4b10219c9bb3007362f817",
   "segments": 1179,
-  "hunks": 12,
-  "added_bytes": 1254
+  "hunks": 19,
+  "added_bytes": 5370
  },
  "fullscreen-player-BplDyva9.js": {
   "upstream_sha256": "9315513ea16f31c9d56cb48289f6923e1d4ecb39939f64b594ca9534988cd120",
