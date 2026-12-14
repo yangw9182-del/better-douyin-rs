@@ -620,7 +620,13 @@ async fn send_friend_message(
     }
 }
 
-/// 分享视频卡片私信（暂未接入，明确提示）。
+/// 分享视频卡片私信。
+///
+/// 前端（全屏播放器「分享给好友」）把**整条 video 详情**塞在 `video` 字段里发来，
+/// 后端取 `aweme_id` / 封面 / 作者头像拼成卡片 JSON，然后走与文本私信完全相同的
+/// `cmd=100` 发送闸门（见 `im::send_video_share`）。卡片在接收端是点得开的：
+/// 前端 `Vn()` 认出 `itemId` 后会调 `/api/video_detail`，所以 `aweme_id` 缺失时
+/// 直接报错，不发打不开的卡片。
 async fn send_friend_video_share(
     State(state): State<SharedState>,
     Json(payload): Json<Value>,
@@ -629,18 +635,37 @@ async fn send_friend_video_share(
     if to_uid.is_empty() {
         return fail("缺少好友数字 uid，无法分享视频");
     }
+    // 前端把详情放在 `video` 里；也兼容直接把详情铺在顶层的调用方。
+    let video = match payload.get("video") {
+        Some(v) if v.is_object() => v.clone(),
+        _ => payload.clone(),
+    };
+    let aweme_id = str_of(&video, &["aweme_id", "awemeId", "itemId", "item_id"]);
+    if aweme_id.is_empty() {
+        return fail("缺少作品信息，无法分享视频");
+    }
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
     let signer = {
         let config = state.config.read().await;
         im::resolve_signer(&config)
     };
-    if signer.is_none() {
+    let Some(signer) = signer else {
         return ok(json!({
             "success": false,
             "message": im::missing_signer_message(),
             "need_relation_signer": true,
         }));
+    };
+    match im::send_video_share(&client, &signer, &to_uid, &video).await {
+        Ok(value) => {
+            // 与文本/图片一致：刚发过 = 正在聊天，续 180s 代理窗租约。
+            crate::page_proxy::extend_im_lease();
+            ok(value)
+        }
+        Err(err) => im_failure_response("分享视频失败", &err.to_string()),
     }
-    fail("Rust 版暂未支持分享视频卡片私信，可先发送文字或链接")
 }
 
 /// 发送图片私信。

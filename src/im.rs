@@ -949,6 +949,52 @@ pub fn normalize_content(raw: &str) -> String {
             }
         }
     }
+    // 卡片类消息（分享作品 / 图片 / 表情 / 文件）正文里没有 `text`，直接回原始
+    // JSON 会让会话列表和系统通知里出现一坨 `{"aweType":800,...}`。这里按
+    // 参考实现 `im.go` 的分支给一句人话；真正渲染卡片的是前端 `Vn()`，它读
+    // `raw_content`，不受这里影响。
+    if let Some(item_id) = value
+        .get("itemId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let title = value
+            .get("content_title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let comment = value
+            .get("comment")
+            .or_else(|| value.get("comment_content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let is_album = value.get("album").and_then(|v| v.as_bool()).unwrap_or(false);
+        return match (comment.is_empty(), is_album, title.is_empty()) {
+            (false, _, _) => format!("[评论] {comment}"),
+            (_, true, false) => format!("[图文] {title}"),
+            (_, _, false) => format!("[视频] {title}"),
+            _ => format!("[视频] {item_id}"),
+        };
+    }
+    let awe_type = value.get("aweType").and_then(|v| v.as_i64()).unwrap_or(0);
+    if value.get("resource_url").is_some() || matches!(awe_type, 2702 | 2703) {
+        return "[图片]".to_string();
+    }
+    // 表情：`aweType` 501~508 与 510（参考实现对 500~508 连区间一起认）。
+    if matches!(awe_type, 5 | 51 | 510) || (500..=508).contains(&awe_type) {
+        let name = value
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        return format!("[表情] {name}").trim_end().to_string();
+    }
+    if let Some(name) = value.get("name").and_then(|v| v.as_str()) {
+        if !name.trim().is_empty() {
+            return format!("[文件] {}", name.trim());
+        }
+    }
     raw.to_string()
 }
 
@@ -1148,7 +1194,140 @@ pub async fn send_image(
     send_content(client, signer, &conversation, &msg_content, 27, "[图片]").await
 }
 
-/// 发送一条任意 `kind` 的私信内容（文本 7 / 图片 27 / 视频 30 / 文件 150 / 表情 5）。
+/// 从 CDN URL 反推 IM 卡片要的 media uri。
+///
+/// 抖音图片 CDN 的路径本身就是对象 key（`aweme/<key>~tplv-xxx.jpeg`），卡片里的
+/// `cover_url.uri` / `content_thumb.uri` 要的正是去掉 `aweme/`、`img/` 前缀和
+/// `~` 之后模板参数的那一段。对齐 Python 参考 `im_messages.py::media_uri_from_url`。
+fn media_uri_from_url(raw: &str) -> String {
+    let text = raw.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    // 没有 scheme 时 `url::Url::parse` 会失败，直接按 path 处理即可。
+    let path = match url::Url::parse(text) {
+        Ok(parsed) => urlencoding::decode(parsed.path())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| parsed.path().to_string()),
+        Err(_) => text.split('?').next().unwrap_or("").to_string(),
+    };
+    let mut path = path.trim_start_matches('/').to_string();
+    for prefix in ["aweme/", "img/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            path = rest.to_string();
+        }
+    }
+    let path = path.split('~').next().unwrap_or("").to_string();
+    for suffix in [".webp", ".jpeg", ".jpg", ".png"] {
+        if let Some(rest) = path.strip_suffix(suffix) {
+            return rest.to_string();
+        }
+    }
+    path
+}
+
+/// 发送一条「分享作品」卡片私信（`kind = 8`, `aweType = 800`）。
+///
+/// ★ 2026-12-14：这里长期是「Rust 版暂未支持」的桩，但前端（全屏播放器里点
+/// 「分享给好友」）早就把这个入口画好了，`/api/send_friend_video_share` 一调
+/// 就是一句失败。参考实现
+/// `better-douyin-py/src/api/im_messages.py::send_video_share_message` 走的是
+/// **同一条 `cmd=100` 发送闸门**，只是 `message_type=8`、正文换成卡片 JSON：
+///
+/// ```text
+/// {aweType:800, itemId, content_title, cover_width, cover_height,
+///  cover_url:{url_list, uri}, content_thumb:{url_list, uri}, uid}
+/// ```
+///
+/// 所以与文本/图片一样交给 [`send_content`]：身份令牌、TicketGuard、ECDSA 签名、
+/// KICK 识别一条都不能少 —— 少一个就是「发出去→掉登录」。
+///
+/// 卡片在接收端是**点得开**的（前端 `Vn()` 解析 `itemId` 后调
+/// `/api/video_detail`），所以 `itemId` 与封面必须给全；缺 `itemId` 时直接报错，
+/// 不要发一张打不开的卡片。
+pub async fn send_video_share(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+    video: &Value,
+) -> anyhow::Result<Value> {
+    let aweme_id = str_at(video, &["aweme_id", "awemeId", "itemId", "item_id"]);
+    if aweme_id.is_empty() {
+        anyhow::bail!("缺少作品 ID，无法分享");
+    }
+    let author = video.get("author").cloned().unwrap_or_else(|| json!({}));
+    let media = video.get("video").cloned().unwrap_or_else(|| json!({}));
+    // 封面来源按可能性排列：详情归一化后的 `cover_url` → 原始 aweme 的 `cover`
+    // → `video.origin_cover` → `video.cover` → `video.dynamic_cover`。
+    // `first_url` 会自己拆 `url_list`，所以每一层都直接丢给它。
+    let cover = [
+        video.get("cover_url"),
+        video.get("cover"),
+        media.get("origin_cover"),
+        media.get("cover"),
+        media.get("dynamic_cover"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|v| crate::format::first_url(v))
+    .find(|url| !url.is_empty())
+    .unwrap_or_default();
+    let avatar = [
+        author.get("avatar_thumb"),
+        author.get("avatar_medium"),
+        author.get("avatar_larger"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|v| crate::format::first_url(v))
+    .find(|url| !url.is_empty())
+    .unwrap_or_default();
+    let title = {
+        let desc = str_at(video, &["desc", "content_title", "title"]);
+        if desc.is_empty() {
+            aweme_id.clone()
+        } else {
+            desc
+        }
+    };
+    let width = int_at(&media, &["width"]);
+    let height = int_at(&media, &["height"]);
+    let width = if width > 0 { width } else { int_at(video, &["width"]) };
+    let height = if height > 0 {
+        height
+    } else {
+        int_at(video, &["height"])
+    };
+    let content = json!({
+        "aweType": 800,
+        "content_title": title,
+        "cover_height": height,
+        "cover_width": width,
+        "itemId": aweme_id,
+        "cover_url": {
+            "url_list": if cover.is_empty() { json!([]) } else { json!([cover]) },
+            "uri": media_uri_from_url(&cover),
+        },
+        "content_thumb": {
+            "url_list": if avatar.is_empty() { json!([]) } else { json!([avatar]) },
+            "uri": media_uri_from_url(&avatar),
+        },
+        "uid": {
+            let from_author = str_at(&author, &["uid"]);
+            if from_author.is_empty() {
+                str_at(video, &["uid"])
+            } else {
+                from_author
+            }
+        },
+    });
+    let conversation = ensure_conversation(client, signer, to_uid).await?;
+    let msg_content = serde_json::to_string(&content)?;
+    let sent_text = format!("[视频] {title}");
+    send_content(client, signer, &conversation, &msg_content, 8, &sent_text).await
+}
+
+/// 发送一条任意 `kind` 的私信内容（文本 7 / 分享卡片 8 / 图片 27 / 视频 30 / 文件 150 / 表情 5）。
 ///
 /// 这是 `cmd=100` 的**唯一**发送路径：把消息内容交给它，它负责签名、组帧、
 /// 走页面上下文发送、并把服务端判罚翻译成人话。
@@ -2089,6 +2268,36 @@ mod tests {
     #[test]
     fn normalize_content_keeps_plain_text() {
         assert_eq!(normalize_content("hello"), "hello");
+    }
+
+    #[test]
+    fn normalize_content_labels_share_card() {
+        let raw = r#"{"aweType":800,"itemId":"7412","content_title":"一只猫"}"#;
+        assert_eq!(normalize_content(raw), "[视频] 一只猫");
+    }
+
+    #[test]
+    fn normalize_content_labels_comment_card() {
+        let raw = r#"{"itemId":"7412","content_title":"一只猫","comment":"好可爱"}"#;
+        assert_eq!(normalize_content(raw), "[评论] 好可爱");
+    }
+
+    #[test]
+    fn normalize_content_labels_image_and_sticker() {
+        let image = r#"{"aweType":2702,"resource_url":{"oid":"a","skey":"b"}}"#;
+        assert_eq!(normalize_content(image), "[图片]");
+        let sticker = r#"{"aweType":507,"display_name":"小猫点头"}"#;
+        assert_eq!(normalize_content(sticker), "[表情] 小猫点头");
+    }
+
+    #[test]
+    fn media_uri_strips_cdn_prefix_and_template() {
+        assert_eq!(
+            media_uri_from_url("https://p3-sign.douyinpic.com/aweme/obj/abc~tplv-dy-aweme-images.jpeg?x=1"),
+            "obj/abc"
+        );
+        assert_eq!(media_uri_from_url(""), "");
+        assert_eq!(media_uri_from_url("https://p3/img/def.webp"), "def");
     }
 
     /// 签名材料可以缓存，但「我是谁」必须以已登录账号为准：
