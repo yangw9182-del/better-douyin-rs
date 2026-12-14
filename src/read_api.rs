@@ -1550,9 +1550,84 @@ async fn search_mention(State(state): State<SharedState>, Json(payload): Json<Va
     }))
 }
 
+/// 往上补齐作品（`/api/posts_newer`）。
+///
+/// 普通分页只能一页 18 条地往下走：用户从「我上次看到这条」往上补到最新，遇到
+/// 密集发布要翻几十页，遇到几个月空窗又白打几十次。这里换成参考项目
+/// `client.go::postsNewer` 的时间窗二分（见 `crate::posts_newer` 的模块注释）：
+/// 两个游标夹一个窗口，一页装得下就说明这段没空洞，装不下就收窄上界。
+///
+/// 入参：
+/// - `sec_uid`（必需）
+/// - `after_ms` / `after_cursor`：锚点作品的发布时间（毫秒），**不含**它本身
+/// - `ceil_ms`：补到哪一秒，0 或不给 = 补到最新（会额外拉第一页取置顶）
+/// - `hint_span_ms`：一页大约覆盖多久，0 = 默认两周
+///
+/// 出参：`videos`（新的在前，整形同 `/api/user_videos`）、`more`（上游可能还有
+/// 更新的）、`probes`（实际打了几个请求，方便前端/日志判断成本）。
+async fn posts_newer_handler(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let sec_uid = str_any(&payload, &["sec_uid", "secUid"]);
+    if sec_uid.is_empty() {
+        return fail("缺少 sec_uid");
+    }
+    let after_ms = int_of(&payload, "after_ms", 0).max(int_of(&payload, "after_cursor", 0));
+    if after_ms <= 0 {
+        return fail("缺少 after_ms（锚点作品的发布时间，毫秒）");
+    }
+    let ceil_ms = int_of(&payload, "ceil_ms", 0).max(0);
+    let hint_span_ms = int_of(&payload, "hint_span_ms", 0).max(0);
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+
+    // 看自己的作品不能带 publish_video_strategy_type（带了上游回 status_code=8）。
+    let current_sec_uid = state.config.read().await.current_sec_uid.clone();
+    let strategy = crate::api::publish_strategy_for(&sec_uid, &current_sec_uid);
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let spec = crate::posts_newer::UpwardSpec {
+        after_ms,
+        ceil_ms,
+        hint_span_ms,
+        now_sec,
+    };
+    let mut fetcher = crate::posts_newer::UserPostsFetcher {
+        client: &client,
+        sec_uid: sec_uid.clone(),
+        strategy,
+        calls: 0,
+        raw: std::collections::HashMap::new(),
+    };
+    let (items, more) = match crate::posts_newer::page_upwards(spec, &mut fetcher).await {
+        Ok(v) => v,
+        Err(err) => return fail(err),
+    };
+    let probes = fetcher.calls;
+    // 算法只给 id / 时间；整形回前端要原始 aweme（封面、播放地址、作者……）。
+    let videos: Vec<Value> = items
+        .iter()
+        .filter_map(|item| fetcher.raw.get(&item.id))
+        .filter_map(|aweme| format::recommended_video(aweme))
+        .collect();
+    ok(json!({
+        "success": true,
+        "videos": videos,
+        "count": videos.len(),
+        "more": more,
+        "probes": probes,
+    }))
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/hot_search", get(hot_search))
+        .route("/api/posts_newer", post(posts_newer_handler))
         .route("/api/suggest", get(suggest_get).post(suggest_post))
         .route("/api/emoji_list", get(emoji_catalog))
         .route("/api/related", post(related))

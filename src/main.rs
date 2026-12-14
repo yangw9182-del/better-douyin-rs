@@ -30,6 +30,7 @@ mod notice_seen;
 mod notices;
 mod page_proxy;
 mod perf;
+mod posts_newer;
 mod read_api;
 mod report_api;
 mod login;
