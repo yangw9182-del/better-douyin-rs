@@ -1,9 +1,9 @@
 {
  "fullscreen-player-BplDyva9.js": {
-  "upstream_sha256": "d068bcf47e95f888023e1070921b510e5b1bb48139803a1c9e7c994338ae361f",
-  "patched_sha256": "057e0d14b30761b066ecee61a4c82e0150bc77afd6ce42da973568b90cee5636",
+  "upstream_sha256": "057e0d14b30761b066ecee61a4c82e0150bc77afd6ce42da973568b90cee5636",
+  "patched_sha256": "67e16ba0fbdc5c396a051156c471a3c3a44845a455feb835d5a6c19b8d2afc05",
   "segments": 4091,
-  "hunks": 2,
-  "added_bytes": 32
+  "hunks": 9,
+  "added_bytes": 10197
  }
 }
