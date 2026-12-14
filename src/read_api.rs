@@ -1272,6 +1272,84 @@ async fn history(State(state): State<SharedState>, Json(payload): Json<Value>) -
     }))
 }
 
+/// 登录态判定：只看「有结论」的三种情形，其余一律 `inconclusive`。
+///
+/// 参考项目 `CheckLogin` 的判据（`client.go:1032`）：
+///
+/// | 回包 | 结论 |
+/// | --- | --- |
+/// | `status_code == 0` 且 `user.sec_uid` 非空 | 已登录 |
+/// | `status_code == 8` | 未登录 |
+/// | `status_code == 0` 但没有 `user` / `sec_uid` | 未登录 |
+/// | 没有 `status_code`、非 JSON、其它状态码 | **没有结论**（不是「未登录」） |
+///
+/// 最后一行是重点：把网络抖动、残包、5xx 说成「未登录」，会把一个还活着的会话
+/// 直接踢去扫码。参考项目的注释也是这么写的（"A non-nil error means the check
+/// was inconclusive"）。
+pub fn check_login_state(body: &Value) -> Result<bool, String> {
+    if body.get("raw").is_some() {
+        return Err("上游回包不是 JSON".into());
+    }
+    let Some(code) = body.get("status_code").and_then(|v| v.as_i64()) else {
+        return Err("上游未返回 status_code".into());
+    };
+    let sec_uid = body
+        .get("user")
+        .and_then(|u| u.get("sec_uid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    match (code, sec_uid.is_empty()) {
+        (0, false) => Ok(true),
+        (0, true) => Ok(false),
+        (8, _) => Ok(false),
+        _ => Err(format!("登录态检查没有结论（status_code={code}）")),
+    }
+}
+
+/// `POST /api/login/check` —— 只回答「活着 / 没登录 / 说不准」。
+///
+/// 与 `/api/verify_cookie` 的区别：那个会把 user 资料写回 config、修 signer 的 uid，
+/// 还会返回完整资料；这个刻意什么都不改，只用来在启动阶段决定「要不要打扰用户」。
+async fn login_check(State(state): State<SharedState>) -> Response {
+    let Some(client) = state.client().await else {
+        // 连 Cookie 都没有：这是确定的「未登录」，不是「说不准」。
+        return ok(json!({ "success": true, "signed_in": false, "inconclusive": false }));
+    };
+    let mut params = BTreeMap::new();
+    params.insert("publish_video_strategy_type".into(), "2".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/user/profile/self/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match check_login_state(&body) {
+        Ok(signed_in) => ok(json!({
+            "success": true,
+            "signed_in": signed_in,
+            "inconclusive": false,
+            "sec_uid": body
+                .get("user")
+                .and_then(|u| u.get("sec_uid"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        })),
+        Err(message) => ok(json!({
+            "success": false,
+            "inconclusive": true,
+            "message": message,
+        })),
+    }
+}
+
 /// 评论框的「大家都在搜」提示词（`business_id=30068` 是评论区的业务号）。
 async fn comment_prompt(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let aweme_id = str_any(&payload, &["aweme_id", "awemeId"]);
@@ -1492,6 +1570,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/comment_prompt", post(comment_prompt))
         .route("/api/unread", get(unread))
         .route("/api/notices/seen", post(notices_seen))
+        .route("/api/login/check", post(login_check))
         .route("/api/follow_live", post(follow_live))
 }
 
@@ -1833,5 +1912,26 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0]["sec_uid"], "s2");
         assert_eq!(search_accounts(&json!({ "data": [] })).1, false);
+    }
+
+    #[test]
+    fn check_login_state_matches_reference_table() {
+        // 已登录
+        assert_eq!(
+            check_login_state(&json!({"status_code":0,"user":{"sec_uid":"MS4w"}})),
+            Ok(true)
+        );
+        // status_code 8 = 未登录
+        assert_eq!(check_login_state(&json!({"status_code":8})), Ok(false));
+        // 0 但没有 user.sec_uid 也算未登录
+        assert_eq!(check_login_state(&json!({"status_code":0})), Ok(false));
+        assert_eq!(
+            check_login_state(&json!({"status_code":0,"user":{"sec_uid":""}})),
+            Ok(false)
+        );
+        // 没有 status_code / 非 JSON / 其它码 → 说不准，绝不能当成未登录
+        assert!(check_login_state(&json!({"user":{"sec_uid":"x"}})).is_err());
+        assert!(check_login_state(&json!({"raw":"<html>"})).is_err());
+        assert!(check_login_state(&json!({"status_code":5})).is_err());
     }
 }
