@@ -28,6 +28,7 @@
  *   `/api/bili/status`  `/api/bili/qr_generate`  `/api/bili/qr_poll`
  *   `/api/bili/recommend`  `/api/bili/popular`  `/api/bili/space_videos`
  *   `/api/bili/search`  `/api/bili/suggest`  `/api/bili/hot_search`  `/api/bili/ranking`
+ *   `/api/bili/preview`  `/api/bili/tags`（播放页的进度条预览帧与标签）
  *
  * 三处刻意的取舍：
  *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
@@ -917,6 +918,331 @@ function BiliRank({ onOpen, onLog }) {
   );
 }
 
+/* ───────────────────── B 站互动栏（点赞/投币/收藏/关注）───────────────────── */
+
+/**
+ * 互动按钮栏。四个动作都是**写接口**，所以：
+ * 1. 未登录时整栏只显示一句提示，按钮禁用 —— 不让用户点了才发现要登录；
+ * 2. 每个动作都要用户**明确点击**，没有任何自动触发；
+ * 3. 收藏要先拉 `/api/bili/fav_folders` 选一个收藏夹（B 站接口要 media_id）；
+ * 4. 失败一律走 `onLog`，不吞掉。
+ *
+ * 状态初值来自 `/api/bili/interact_state`（只读）。接口对未登录回 null，
+ * 这时按钮画成未选中 —— 不是错误。
+ */
+function BiliInteractBar({ loggedIn, aid, bvid, mid, onLog }) {
+  const [state, setState] = useState({ liked: null, coins: null, favoured: null, following: null });
+  const [folders, setFolders] = useState(null); // null = 没拉过；[] = 一个收藏夹都没有
+  const [pickFolder, setPickFolder] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [note, setNote] = useState("");
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn || (!aid && !mid)) {
+      setState({ liked: null, coins: null, favoured: null, following: null });
+      return;
+    }
+    setState({ liked: null, coins: null, favoured: null, following: null });
+    postJson("/api/bili/interact_state", { aid, mid })
+      .then((data) => {
+        if (!alive.current) return;
+        setState({
+          liked: typeof data.liked === "boolean" ? data.liked : null,
+          coins: Number.isFinite(Number(data.coins)) ? Number(data.coins) : null,
+          favoured: typeof data.favoured === "boolean" ? data.favoured : null,
+          following: typeof data.following === "boolean" ? data.following : null,
+        });
+      })
+      .catch(() => {
+        /* 状态读不到就当未知，按钮显示为未选中 */
+      });
+  }, [loggedIn, aid, mid]);
+
+  const run = useCallback(
+    async (name, path, body, after) => {
+      setBusy(name);
+      setNote("");
+      try {
+        const data = await postJson(path, body);
+        if (!alive.current) return;
+        if (data.success === false) throw new Error(String(data.message || "操作失败"));
+        after(data);
+        if (onLog) onLog(`B 站 ${name}：成功`, "info");
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        if (alive.current) setNote(message);
+        if (onLog) onLog(`B 站 ${name}：${message.slice(0, 80)}`, "error");
+      } finally {
+        if (alive.current) setBusy("");
+      }
+    },
+    [onLog],
+  );
+
+  if (!loggedIn) {
+    return h("div", { style: { ...S.hint, padding: "6px 0" } }, "登录 B 站后可点赞 / 投币 / 收藏 / 关注");
+  }
+
+  const toggleLike = () => {
+    if (!aid && !bvid) return;
+    const want = !state.liked;
+    run("点赞", "/api/bili/like", { aid, bvid, like: want }, () => setState((prev) => ({ ...prev, liked: want })));
+  };
+
+  const giveCoin = () => {
+    if (!aid && !bvid) return;
+    // B 站投币不可撤销，所以默认只投 1 枚，并顺手点赞（用户点一次就完成常见组合）。
+    run("投币", "/api/bili/coin", { aid, bvid, count: 1, also_like: true }, (data) => {
+      setState((prev) => ({ ...prev, coins: (Number(prev.coins) || 0) + (Number(data.count) || 1), liked: true }));
+    });
+  };
+
+  const toggleFollow = () => {
+    if (!mid) return;
+    const want = !state.following;
+    run("关注", "/api/bili/follow", { mid, follow: want }, () => setState((prev) => ({ ...prev, following: want })));
+  };
+
+  // 收藏：已收藏时直接取消（B 站要 del_media_ids，但我们不知道当初存在哪个夹里，
+  // 所以只处理「加入」；取消请去 B 站网页）。
+  const openFav = async () => {
+    if (!aid) {
+      setNote("收藏需要 aid（详情里没拿到）");
+      return;
+    }
+    if (state.favoured) {
+      setNote("已收藏。取消收藏请到 B 站网页操作（需要知道原收藏夹 id）");
+      return;
+    }
+    if (folders && folders.length) {
+      setPickFolder((prev) => !prev);
+      return;
+    }
+    setBusy("收藏");
+    try {
+      const data = await postJson("/api/bili/fav_folders", {});
+      if (!alive.current) return;
+      if (data.success === false) throw new Error(String(data.message || "取收藏夹失败"));
+      const list = Array.isArray(data.folders) ? data.folders : [];
+      setFolders(list);
+      if (!list.length) {
+        setNote("你没有自建收藏夹，先去 B 站网页建一个");
+      } else {
+        setPickFolder(true);
+      }
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (alive.current) setNote(message);
+    } finally {
+      if (alive.current) setBusy("");
+    }
+  };
+
+  const addTo = (folderId) => {
+    setPickFolder(false);
+    run("收藏", "/api/bili/fav", { aid, add_media_ids: String(folderId) }, () => setState((prev) => ({ ...prev, favoured: true })));
+  };
+
+  const chip = (active, label, onClick, disabled) =>
+    h(
+      "button",
+      {
+        type: "button",
+        style: {
+          ...S.buttonSmall,
+          ...(active ? { borderColor: "var(--color-accent)", color: "var(--color-accent)" } : null),
+        },
+        disabled: Boolean(disabled),
+        onClick,
+      },
+      label,
+    );
+
+  return h(
+    "div",
+    { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+    h(
+      "div",
+      { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+      chip(Boolean(state.liked), busy === "点赞" ? "点赞中…" : state.liked ? "已赞" : "点赞", toggleLike, Boolean(busy)),
+      chip(
+        Number(state.coins) > 0,
+        busy === "投币" ? "投币中…" : Number(state.coins) > 0 ? `已投 ${state.coins} 币` : "投币",
+        giveCoin,
+        Boolean(busy) || Number(state.coins) >= 2,
+      ),
+      chip(
+        Boolean(state.favoured),
+        busy === "收藏" ? "处理中…" : state.favoured ? "已收藏" : "收藏",
+        openFav,
+        Boolean(busy),
+      ),
+      mid
+        ? chip(
+            Boolean(state.following),
+            busy === "关注" ? "处理中…" : state.following ? "已关注" : "关注 UP",
+            toggleFollow,
+            Boolean(busy),
+          )
+        : null,
+    ),
+    pickFolder && folders
+      ? h(
+          "div",
+          { style: S.epRow },
+          folders.map((folder) =>
+            h(
+              "button",
+              { key: String(folder.id), type: "button", style: S.suggestChip, onClick: () => addTo(folder.id) },
+              `${folder.title}（${folder.media_count}）`,
+            ),
+          ),
+        )
+      : null,
+    note ? h("div", { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } }, note) : null,
+  );
+}
+
+/* ───────────────────────── 进度条预览帧（雪碧图）───────────────────────── */
+
+/**
+ * 进度预览条：鼠标在条上移动时，用后端给的雪碧图裁一格显示。
+ *
+ * 后端 `/api/bili/preview` 已经把 `//i0.hdslb.com/…` 补成 https，并给出
+ * `cols/rows/cell_w/cell_h/times[]`。这里只做三件事：
+ * 1. 按 `ratio * duration` 在 `times` 里二分找最近的缩略图；
+ * 2. 按下标算 `sheet = floor(i / (cols*rows))`、`col = i % cols`、`row = floor((i%area)/cols)`；
+ * 3. 用 `<div>` 裁切 + `background-position` 显示那一格（不用 canvas，避免跨域污染）。
+ *
+ * `usable` 为假（没雪碧图/没秒数）时整块不渲染 —— 长视频 `index` 为空、受版权
+ * 限制的片子也会空，这时静默隐藏比显示一条空条更好。
+ */
+function BiliPreviewStrip({ preview, duration, videoRef }) {
+  const [hover, setHover] = useState(null); // {ratio, index}
+  const sheets = (preview && Array.isArray(preview.sheets) && preview.sheets) || [];
+  const times = (preview && Array.isArray(preview.times) && preview.times) || [];
+  const cols = Number((preview && preview.cols) || 0) || 1;
+  const rows = Number((preview && preview.rows) || 0) || 1;
+  const cellW = Number((preview && preview.cell_w) || 0);
+  const cellH = Number((preview && preview.cell_h) || 0);
+  if (!preview || !preview.usable || !sheets.length || !times.length || !duration) return null;
+
+  const area = cols * rows;
+  // times 单调递增（实测就是），用二分找最近的一格。
+  const nearest = (seconds) => {
+    let lo = 0;
+    let hi = times.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] < seconds) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(times[lo - 1] - seconds) <= Math.abs(times[lo] - seconds)) return lo - 1;
+    return lo;
+  };
+
+  const cell = hover ? { index: hover.index, at: times[hover.index] } : null;
+  const sheetIndex = cell ? Math.floor(cell.index / area) : 0;
+  const inSheet = cell ? cell.index % area : 0;
+  const col = inSheet % cols;
+  const row = Math.floor(inSheet / cols);
+  const sheet = sheets[Math.min(sheetIndex, sheets.length - 1)];
+
+  return h(
+    "div",
+    { style: { position: "relative" } },
+    cell && sheet
+      ? h(
+          "div",
+          {
+            style: {
+              position: "absolute",
+              bottom: "calc(100% + 6px)",
+              left: `calc(${(hover.ratio * 100).toFixed(2)}% - 80px)`,
+              width: `${cellW}px`,
+              height: `${cellH}px`,
+              maxWidth: "180px",
+              borderRadius: "8px",
+              border: "1px solid var(--color-border)",
+              backgroundImage: `url(${sheet})`,
+              backgroundPosition: `-${col * cellW}px -${row * cellH}px`,
+              backgroundSize: `${cols * cellW}px ${rows * cellH}px`,
+              backgroundRepeat: "no-repeat",
+              backgroundColor: "var(--color-surface-solid)",
+              boxShadow: "0 6px 20px rgba(0,0,0,0.35)",
+              pointerEvents: "none",
+              zIndex: 5,
+            },
+          },
+          h(
+            "span",
+            {
+              style: {
+                position: "absolute",
+                right: "4px",
+                bottom: "2px",
+                padding: "0 4px",
+                borderRadius: "4px",
+                background: "rgba(0,0,0,0.65)",
+                color: "#fff",
+                fontSize: "0.66rem",
+              },
+            },
+            clockText(cell.at),
+          ),
+        )
+      : null,
+    h("div", {
+      style: { height: "28px", display: "flex", alignItems: "center", gap: "8px", cursor: "crosshair" },
+      onMouseMove: (event) => {
+        const box = event.currentTarget.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / Math.max(1, box.width)));
+        setHover({ ratio, index: nearest(ratio * Number(duration)) });
+      },
+      onMouseLeave: () => setHover(null),
+      // 点一下直接跳到该位置（预览条不只是看图）。
+      onClick: (event) => {
+        const el = videoRef.current;
+        if (!el) return;
+        const box = event.currentTarget.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / Math.max(1, box.width)));
+        try {
+          el.currentTime = ratio * Number(duration);
+        } catch {
+          /* 未加载完时浏览器可能拒绝 seek，忽略 */
+        }
+        setHover(null);
+      },
+    },
+    h(
+      "div",
+      { style: { flex: "1 1 auto", height: "4px", borderRadius: "999px", background: "var(--color-border)", position: "relative" } },
+      hover
+        ? h("div", {
+            style: {
+              position: "absolute",
+              left: "0",
+              top: "0",
+              bottom: "0",
+              width: `${hover.ratio * 100}%`,
+              borderRadius: "999px",
+              background: "var(--color-accent)",
+            },
+          })
+        : null,
+    ),
+    h("span", { style: { fontSize: "0.68rem", color: "var(--color-text-muted)", fontVariantNumeric: "tabular-nums" } }, `${times.length} 帧预览`)),
+  );
+}
+
 /* ───────────────────── B 站播放页（内置播放 + 弹幕 + 评论）───────────────────── */
 
 /** 一条弹幕从右边缘滑到左边缘用的秒数（B 站网页版约 8 秒）。 */
@@ -1033,6 +1359,10 @@ function clockText(seconds) {
  *   `/api/bili/danmaku`      （6 分钟一段的 protobuf 分片，后端已合并排序）
  *   `/api/bili/comments`     （未签名 `/x/v2/reply/main`，`pagination_str` 翻页）
  *   `/api/bili/related`
+ *   `/api/bili/preview`      （进度条雪碧图 + 逐张秒数，见 `BiliPreviewStrip`）
+ *   `/api/bili/tags`         （`view/detail/tag`，点标签去 B 站搜索页）
+ *
+ * 后四个（预览帧、标签）都是装饰信息：接口失败就静默不显示，不影响播放。
  *
  * ★ 为什么是 MP4 而不是 DASH：DASH 是「init 分片 + media 分片」的 fMP4，要靠
  * MSE 自己拼（`SourceBuffer` + `SegmentBase` 的字节区间），WebView2 里没有
@@ -1040,7 +1370,7 @@ function clockText(seconds) {
  * 登录后 qn=80 直接回 1080P 单文件 —— 一个 `<video src>` + Range 就够，
  * 所以 `mode:"mp4"` 是内置播放器的默认路径。
  */
-function BiliPlayer({ bvid, onBack, onLog }) {
+function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
   const [curBvid, setCurBvid] = useState(bvid);
   const [detail, setDetail] = useState(null);
   const [play, setPlay] = useState(null);
@@ -1050,6 +1380,8 @@ function BiliPlayer({ bvid, onBack, onLog }) {
   const [danmakuOn, setDanmakuOn] = useState(true);
   const [comments, setComments] = useState({ items: [], offset: "", hasMore: false, total: 0 });
   const [related, setRelated] = useState([]);
+  const [tags, setTags] = useState([]);
+  const [preview, setPreview] = useState(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -1180,6 +1512,39 @@ function BiliPlayer({ bvid, onBack, onLog }) {
     };
   }, [curBvid]);
 
+  // 6) 进度条预览帧 + 标签：都是「有就显示、没有就算了」的装饰信息，失败静默。
+  useEffect(() => {
+    if (!cid) return undefined;
+    let alive = true;
+    setPreview(null);
+    postJson("/api/bili/preview", { bvid: curBvid, cid })
+      .then((data) => {
+        if (alive) setPreview(data.preview || null);
+      })
+      .catch(() => {
+        if (alive) setPreview(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid, cid]);
+
+  useEffect(() => {
+    if (!curBvid) return undefined;
+    let alive = true;
+    setTags([]);
+    postJson("/api/bili/tags", { bvid: curBvid })
+      .then((data) => {
+        if (alive) setTags(Array.isArray(data.tags) ? data.tags : []);
+      })
+      .catch(() => {
+        if (alive) setTags([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid]);
+
   const info = detail || {};
   const video = info.video || {};
   const pages = Array.isArray(info.pages) ? info.pages : [];
@@ -1273,6 +1638,26 @@ function BiliPlayer({ bvid, onBack, onLog }) {
               busy ? "正在取播放地址…" : play ? "这个视频没有可内置播放的 MP4 流（可能只有 DASH 或受版权限制），可以点右上角在浏览器打开。" : "没有拿到播放地址。",
             )
           : null,
+        canPlay ? h(BiliPreviewStrip, { preview, duration: Number(video.duration) || 0, videoRef }) : null,
+        tags.length
+          ? h(
+              "div",
+              { style: { ...S.epRow, gap: "6px" } },
+              tags.map((tag) =>
+                h(
+                  "button",
+                  {
+                    key: String(tag.id || tag.name),
+                    type: "button",
+                    style: S.suggestChip,
+                    title: "在 B 站搜这个标签",
+                    onClick: () => openExternal(`https://search.bilibili.com/all?keyword=${encodeURIComponent(tag.name)}`),
+                  },
+                  `#${tag.name}`,
+                ),
+              ),
+            )
+          : null,
         h(
           "div",
           { style: S.cardMeta },
@@ -1280,6 +1665,13 @@ function BiliPlayer({ bvid, onBack, onLog }) {
           video.duration ? h("span", null, `· ${clockText(video.duration)}`) : null,
           play && play.quality_label ? h("span", null, `· 当前 ${play.quality_label}`) : null,
         ),
+        h(BiliInteractBar, {
+          loggedIn: Boolean(pageLoggedIn),
+          aid: Number(video.aid) || 0,
+          bvid: curBvid,
+          mid: Number((video.author || {}).mid) || 0,
+          onLog,
+        }),
         pages.length > 1
           ? h(
               "div",
@@ -1538,6 +1930,7 @@ function BiliPanel({ onLog }) {
           key: playing,
           bvid: playing,
           onLog,
+          loggedIn,
           onBack: () => setPlaying(""),
         })
       : h(

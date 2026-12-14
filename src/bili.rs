@@ -659,6 +659,16 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/danmaku", post(video_danmaku))
         .route("/api/bili/comments", post(comments))
         .route("/api/bili/related", post(related))
+        .route("/api/bili/preview", post(preview))
+        .route("/api/bili/tags", post(tag_list))
+        // 互动写接口：都必须登录 + bili_jct。前端只在播放页/卡片上点点，别自动调。
+        .route("/api/bili/like", post(like))
+        .route("/api/bili/coin", post(coin))
+        .route("/api/bili/fav", post(fav))
+        .route("/api/bili/follow", post(follow))
+        // 只读：拿「已赞/已投币/已收藏/已关注」四个状态（未登录一律 null）。
+        .route("/api/bili/interact_state", post(interact_state))
+        .route("/api/bili/fav_folders", post(fav_folders))
         .route("/api/bili/search", post(search))
         .route("/api/bili/suggest", post(suggest))
         .route("/api/bili/hot_search", post(hot_search))
@@ -2201,6 +2211,646 @@ async fn related(State(state): State<SharedState>, Json(payload): Json<Value>) -
     ok(json!({ "success": true, "videos": videos_of(&items) }))
 }
 
+/* ─────────────────────── 进度条预览帧 / 标签 ─────────────────────── */
+
+/// 把 `//i0.hdslb.com/x.jpg` 这种协议相对地址补成 `https://`。
+fn sheet_url(raw: &str) -> String {
+    let text = raw.trim();
+    if text.is_empty() {
+        String::new()
+    } else if text.starts_with("http") {
+        text.to_string()
+    } else {
+        format!("https://{}", text.trim_start_matches("//"))
+    }
+}
+
+/// `/x/player/videoshot` 的 `data` → 前端能直接铺的雪碧图信息。
+///
+/// ★ 实测语义（2026-12-14，两个样本：3:32 的 `index` 有 33 项、末项 211；
+/// 长视频 503 项、末项 2905）：**`index` 的每一项就是该缩略图的秒数**，
+/// 张数 = `index.len()`，第 `i` 张落在 `image[i / (cols*rows)]` 的第
+/// `i % (cols*rows)` 格（`col = i % cols`，`row = i / cols`）。
+///
+/// 所以这里不解码成 `{x,y}` 列表 —— 只把「几列几行、格子多大、每张的秒数」
+/// 交出去，前端按下标自己算，回包小一半。
+fn preview_of(data: &Value) -> Value {
+    let sheets: Vec<String> = data
+        .get("image")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .map(sheet_url)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cols = field_i64(data, "img_x_len").clamp(1, 20);
+    let rows = field_i64(data, "img_y_len").clamp(1, 20);
+    let cell_w = field_i64(data, "img_x_size").clamp(0, 4000);
+    let cell_h = field_i64(data, "img_y_size").clamp(0, 4000);
+    let times: Vec<i64> = data
+        .get("index")
+        .and_then(|v| v.as_array())
+        .map(|list| list.iter().filter_map(|v| v.as_i64()).filter(|t| *t >= 0).collect())
+        .unwrap_or_default();
+    // 雪碧图都没有时 `times` 再多也没用，直接按空处理，让前端不画这条预览条。
+    let usable = !sheets.is_empty() && cell_w > 0 && cell_h > 0 && !times.is_empty();
+    json!({
+        "sheets": sheets,
+        "cols": cols,
+        "rows": rows,
+        "cell_w": cell_w,
+        "cell_h": cell_h,
+        "times": times,
+        "count": times.len(),
+        "usable": usable,
+    })
+}
+
+/// `POST /api/bili/preview` body: `{"bvid": "BV…", "cid": 123}`
+///
+/// 进度条悬停预览帧。`data.image` 是雪碧图列表（长视频会有好几张），
+/// `data.index` 是逐张的秒数（见 `preview_of` 的实测说明）。
+async fn preview(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    let cid = int_of(&payload, "cid", 0);
+    if cid <= 0 {
+        return fail("缺少 cid");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let mut query = vec![("cid", cid.to_string()), ("index", "1".to_string())];
+    if !bvid.is_empty() {
+        query.push(("bvid", bvid.clone()));
+    }
+    let url = query_url("/x/player/videoshot", &query);
+    let referer = if bvid.is_empty() {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/video/{bvid}/")
+    };
+    let body = match get_json_ref(&http, &url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let data = body.get("data").unwrap_or(&Value::Null);
+    let info = preview_of(data);
+    ok(json!({ "success": true, "bvid": bvid, "cid": cid, "preview": info }))
+}
+
+/// 标签归一：只留 `{id, name, jump_url}`（`jump_url` 多为空，前端自己拼搜索页）。
+fn tags_of(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if name.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "id": field_i64(item, "tag_id"),
+                "name": name,
+                "jump_url": item.get("jump_url").and_then(|v| v.as_str()).unwrap_or(""),
+            }))
+        })
+        .collect()
+}
+
+/// `POST /api/bili/tags` body: `{"bvid": "BV…"}`
+///
+/// `/x/web-interface/view/detail/tag` —— 访客未签名 `code:0`（实测 2026-12-14，
+/// 一次回 6~10 个标签）。这个接口的 `data` 直接就是数组，不是 `{list: []}`。
+async fn tag_list(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    if bvid.is_empty() {
+        return fail("缺少 bvid");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url("/x/web-interface/view/detail/tag", &[("bvid", bvid.clone())]);
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/video/{bvid}/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let items = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    ok(json!({ "success": true, "bvid": bvid, "tags": tags_of(&items) }))
+}
+
+/* ─────────────────────── 互动写接口（点赞 / 投币 / 收藏 / 关注）─────────────────────── */
+
+/// 一次表单 POST。
+///
+/// ★ 这几个写接口**必须登录**，而且 CSRF 就在表单里的 `csrf`（值 = Cookie 里的
+/// `bili_jct`）。这里不让调用方传 `csrf`：直接从已落盘的 session 取，避免前端
+/// 拿到这个等价于「无密码操作凭据」的东西。
+///
+/// ★ 单元测试只覆盖 `check_login` / `interact_params` 这类纯函数，**绝不**真的
+/// 发请求 —— 这些是写接口，误调一次就改了用户的账号数据。
+async fn post_form(
+    http: &reqwest::Client,
+    url: &str,
+    cookie: &str,
+    referer: &str,
+    form: &[(&str, String)],
+) -> Result<Value, FetchErr> {
+    let mut req = http
+        .post(url)
+        .header(reqwest::header::USER_AGENT, UA)
+        .header(reqwest::header::REFERER, referer)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/plain, */*",
+        )
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        );
+    if !cookie.is_empty() {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req
+        .form(form)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| FetchErr::plain(format!("请求 B 站失败：{e}")))?;
+    let status = resp.status();
+    if status.as_u16() == 412 {
+        return Err(FetchErr::coded(
+            RISK_RATE_LIMIT,
+            code_text(RISK_RATE_LIMIT, ""),
+        ));
+    }
+    if status.as_u16() == 403 {
+        return Err(FetchErr::coded(RISK_FORBIDDEN, code_text(RISK_FORBIDDEN, "")));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| FetchErr::plain(format!("读取 B 站回包失败：{e}")))?;
+    if !status.is_success() {
+        return Err(FetchErr::plain(format!("B 站返回 HTTP {}", status.as_u16())));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| {
+        FetchErr::plain(format!(
+            "B 站回包不是 JSON（{} 字节）：{e}",
+            text.chars().count()
+        ))
+    })
+}
+
+/// 写接口的前置条件：登录 + 有 `bili_jct`（CSRF）。返回 `csrf` 值或一条给用户的
+/// 说明（为什么不能做）。
+fn csrf_of(session: &Session) -> Result<String, &'static str> {
+    if !session.logged_in() {
+        return Err("这个操作需要登录 B 站，先扫码登录");
+    }
+    if session.bili_jct.is_empty() {
+        return Err("登录态里没有 bili_jct（CSRF），请退出后重新扫码登录");
+    }
+    Ok(session.bili_jct.clone())
+}
+
+/// 互动接口的公共参数：`aid`/`bvid` + `csrf`。
+///
+/// ★ 时间戳 `e`/`ts` 之类的字段是 B 站网页端防重放用的，实测并不校验，
+/// 所以这里只带接口真正要的那几个，保持可读。
+fn interact_params(
+    csrf: &str,
+    aid: i64,
+    bvid: &str,
+    extra: &[(&str, String)],
+) -> Vec<(&str, String)> {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if aid > 0 {
+        params.push(("aid", aid.to_string()));
+    }
+    if !bvid.is_empty() {
+        params.push(("bvid", bvid.to_string()));
+    }
+    for (key, value) in extra {
+        params.push((key, value.clone()));
+    }
+    params.push(("csrf", csrf.to_string()));
+    params
+}
+
+/// `POST /api/bili/like` body: `{"aid": 1, "bvid": "BV…", "like": true}`
+///
+/// `/x/v2/view/like`：`like=1` 点赞，`like=0` 取消。返回 `data.0`（总有）与
+/// `data.1`？—— 实测成功时 `data` 是 `{"0":0}` 这类以状态码为 key 的对象，
+/// 所以这里把它原样交给前端（前端只看 `success`）。
+async fn like(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    let bvid = str_of(&payload, "bvid");
+    if aid <= 0 && bvid.is_empty() {
+        return fail("缺少 aid 或 bvid");
+    }
+    let want = payload
+        .get("like")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let csrf = match csrf_of(&session) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = format!("{BASE_API}/x/v2/view/like");
+    let form = interact_params(&csrf, aid, &bvid, &[("like", if want { "1" } else { "0" }.to_string())]);
+    let referer = if bvid.is_empty() {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/video/{bvid}/")
+    };
+    let body = match post_form(&http, &url, &cookie, &referer, &form).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    ok(json!({ "success": true, "liked": want, "aid": aid, "bvid": bvid }))
+}
+
+/// `POST /api/bili/coin` body: `{"aid": 1, "bvid": "BV…", "count": 2, "also_like": true}`
+///
+/// `/x/web-interface/coin/add`：`multiply` 是投币枚数（1~2），`select_like=1`
+/// 表示「同时点赞」。B 站**不可取消投币**，所以这里是纯写操作。
+async fn coin(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    let bvid = str_of(&payload, "bvid");
+    if aid <= 0 && bvid.is_empty() {
+        return fail("缺少 aid 或 bvid");
+    }
+    let count = int_of(&payload, "count", 1).clamp(1, 2);
+    let also_like = payload
+        .get("also_like")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let csrf = match csrf_of(&session) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = format!("{BASE_API}/x/web-interface/coin/add");
+    let form = interact_params(
+        &csrf,
+        aid,
+        &bvid,
+        &[
+            ("multiply", count.to_string()),
+            ("select_like", if also_like { "1" } else { "0" }.to_string()),
+        ],
+    );
+    let referer = if bvid.is_empty() {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/video/{bvid}/")
+    };
+    let body = match post_form(&http, &url, &cookie, &referer, &form).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    ok(json!({ "success": true, "count": count, "also_like": also_like, "aid": aid, "bvid": bvid }))
+}
+
+/// 收藏夹 id 列表校验：只允许数字与逗号，不能有前导/尾随/连续逗号。
+///
+/// ★ 这个值会**直接拼进表单**（`add_media_ids`/`del_media_ids`），所以必须白名单
+/// 校验 —— 放行任意文本就等于把表单注入的入口交出去。
+fn sane_media_ids(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|ch| ch.is_ascii_digit() || ch == ',')
+        && !text.starts_with(',')
+        && !text.ends_with(',')
+        && !text.contains(",,")
+}
+
+/// `POST /api/bili/fav` body:
+/// `{"aid": 1, "add_media_ids": "123,456", "del_media_ids": "789"}`
+///
+/// `/x/v3/fav/resource/deal`：`add_media_ids` / `del_media_ids` 是**收藏夹 id 的
+/// 逗号列表**（不是稿件 id）。`rid` 在 type=2（视频）时就是 `aid`。
+async fn fav(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    if aid <= 0 {
+        return fail("缺少 aid（收藏接口以 aid 为 rid）");
+    }
+    let add = str_of(&payload, "add_media_ids").trim().to_string();
+    let del = str_of(&payload, "del_media_ids").trim().to_string();
+    if add.is_empty() && del.is_empty() {
+        return fail("add_media_ids 与 del_media_ids 至少要给一个");
+    }
+    // 只放行数字与逗号，避免把任意文本拼进表单。
+    if (!add.is_empty() && !sane_media_ids(&add)) || (!del.is_empty() && !sane_media_ids(&del)) {
+        return fail("收藏夹 id 必须是数字（多个用逗号分隔）");
+    }
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let csrf = match csrf_of(&session) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = format!("{BASE_API}/x/v3/fav/resource/deal");
+    let form = interact_params(
+        &csrf,
+        aid,
+        &str_of(&payload, "bvid"),
+        &[
+            ("rid", aid.to_string()),
+            ("type", "2".to_string()),
+            ("add_media_ids", add.clone()),
+            ("del_media_ids", del.clone()),
+        ],
+    );
+    let body = match post_form(&http, &url, &cookie, &format!("{BASE_WEB}/"), &form).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    ok(json!({ "success": true, "aid": aid, "add_media_ids": add, "del_media_ids": del }))
+}
+
+/// `POST /api/bili/follow` body: `{"mid": 546195, "follow": true}`
+///
+/// `/x/relation/modify`：`act=1` 关注，`act=2` 取关，`re_src=11`（网页端来源）。
+async fn follow(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let mid = int_of(&payload, "mid", 0);
+    if mid <= 0 {
+        return fail("缺少 mid");
+    }
+    let want = payload
+        .get("follow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let csrf = match csrf_of(&session) {
+        Ok(value) => value,
+        Err(message) => return fail(message),
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = format!("{BASE_API}/x/relation/modify");
+    let form = vec![
+        ("fid", mid.to_string()),
+        ("act", if want { "1" } else { "2" }.to_string()),
+        ("re_src", "11".to_string()),
+        ("csrf", csrf),
+    ];
+    let body = match post_form(
+        &http,
+        &url,
+        &cookie,
+        &format!("{BASE_WEB}/space/{mid}"),
+        &form,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    ok(json!({ "success": true, "mid": mid, "following": want }))
+}
+
+/// `POST /api/bili/fav_folders` body: `{}`
+///
+/// 自己建的收藏夹列表（**只读**）：`/x/v3/fav/folder/created/list-all?up_mid={自己的 mid}`。
+/// 收藏必须指定收藏夹 id，所以前端要先拿这份列表再让用户点一个。
+async fn fav_folders(State(state): State<SharedState>, Json(_payload): Json<Value>) -> Response {
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    if !session.logged_in() {
+        return fail("查看收藏夹需要登录 B 站");
+    }
+    let mid = session.dede_user_id.trim().to_string();
+    if mid.is_empty() {
+        return fail("登录态里没有 DedeUserID，请重新扫码登录");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/v3/fav/folder/created/list-all",
+        &[("up_mid", mid.clone()), ("web_location", "333.1387".to_string())],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let mut folders = Vec::new();
+    for item in body
+        .pointer("/data/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        let id = field_i64(item, "id");
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if id <= 0 || title.is_empty() {
+            continue;
+        }
+        folders.push(json!({
+            "id": id,
+            "title": title,
+            "media_count": field_i64(item, "media_count"),
+            "fav_state": field_i64(item, "fav_state"),
+        }));
+    }
+    ok(json!({ "success": true, "mid": mid, "folders": folders }))
+}
+
+/// `POST /api/bili/interact_state` body: `{"aid": 1, "mid": 546195}`
+///
+/// **只读**的三个状态查询（实测未登录一律 `code:-101 账号未登录`）：
+/// - `/x/web-interface/archive/has/like?aid=` → `data` 是 0/1（已赞为 1）
+/// - `/x/web-interface/archive/coins?aid=`  → `data.multiply` 是已投币枚数
+/// - `/x/v2/fav/video/favoured?aid=`        → `data.favoured` 是否已收藏
+/// - `/x/relation?fid=`                     → `data.attribute`（0 未关注，2/6 已关注）
+///
+/// ★ 分成四个独立请求是因为它们各自都会失败（受版权/风控影响），
+/// 一个失败不应该让其它状态也变成「不知道」，所以每个都用 `Option` 表达。
+async fn interact_state(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    let mid = int_of(&payload, "mid", 0);
+    if aid <= 0 && mid <= 0 {
+        return fail("缺少 aid 或 mid");
+    }
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    if !session.logged_in() {
+        // 未登录不是错误，只是「全都不知道」—— 前端据此把按钮画成未选中。
+        return ok(json!({
+            "success": true,
+            "logged_in": false,
+            "liked": null,
+            "coins": null,
+            "favoured": null,
+            "following": null,
+        }));
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let cookie = full_cookie(&device, &session);
+    let referer = if aid > 0 {
+        format!("{BASE_WEB}/")
+    } else {
+        format!("{BASE_WEB}/space/{mid}")
+    };
+
+    let mut liked = None;
+    let mut coins = None;
+    let mut favoured = None;
+    let mut following = None;
+
+    if aid > 0 {
+        if let Ok(body) = get_json_ref(
+            &http,
+            &query_url("/x/web-interface/archive/has/like", &[("aid", aid.to_string())]),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            if envelope_code(&body) == 0 {
+                liked = body.get("data").and_then(|v| v.as_i64()).map(|v| v == 1);
+            }
+        }
+        if let Ok(body) = get_json_ref(
+            &http,
+            &query_url("/x/web-interface/archive/coins", &[("aid", aid.to_string())]),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            if envelope_code(&body) == 0 {
+                coins = Some(field_i64_at(&body, "/data", "multiply"));
+            }
+        }
+        if let Ok(body) = get_json_ref(
+            &http,
+            &query_url("/x/v2/fav/video/favoured", &[("aid", aid.to_string())]),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            if envelope_code(&body) == 0 {
+                favoured = body
+                    .pointer("/data/favoured")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| {
+                        body.pointer("/data/favoured")
+                            .and_then(|v| v.as_i64())
+                            .map(|v| v == 1)
+                    });
+            }
+        }
+    }
+    if mid > 0 {
+        if let Ok(body) = get_json_ref(
+            &http,
+            &query_url("/x/relation", &[("fid", mid.to_string())]),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            if envelope_code(&body) == 0 {
+                // attribute: 0 未关注 / 2 已关注 / 6 互关 / 128 黑名单
+                let attr = field_i64_at(&body, "/data", "attribute");
+                following = Some(attr == 2 || attr == 6);
+            }
+        }
+    }
+
+    ok(json!({
+        "success": true,
+        "logged_in": true,
+        "liked": liked,
+        "coins": coins,
+        "favoured": favoured,
+        "following": following,
+    }))
+}
+
 /* ─────────────────────── 搜索 / 热搜 / 建议词 / 排行 ─────────────────────── */
 
 /// 搜索页专用的 Referer（`api.bilibili.com` 的搜索接口它认这个）。
@@ -3282,5 +3932,126 @@ mod tests {
 
         assert!(search_user_of(&json!({ "mid": 0, "uname": "x" })).is_none());
         assert!(search_user_of(&json!({ "mid": 7, "uname": "  " })).is_none());
+    }
+
+    #[test]
+    fn preview_of_reads_spritesheet_and_second_marks() {
+        // 实测样本（BV1GJ411x7h7）：单张雪碧图、10x10、160x90、33 个秒数。
+        let data = json!({
+            "image": ["//i0.hdslb.com/bfs/videoshot/137649199.jpg"],
+            "img_x_len": 10,
+            "img_y_len": 10,
+            "img_x_size": 160,
+            "img_y_size": 90,
+            "index": [0, 0, 5, 11, 17, 23]
+        });
+        let p = preview_of(&data);
+        assert_eq!(p["sheets"][0], "https://i0.hdslb.com/bfs/videoshot/137649199.jpg");
+        assert_eq!(p["cols"], 10);
+        assert_eq!(p["rows"], 10);
+        assert_eq!(p["cell_w"], 160);
+        assert_eq!(p["cell_h"], 90);
+        assert_eq!(p["count"], 6);
+        assert_eq!(p["times"][2], 5);
+        assert_eq!(p["usable"], true);
+
+        // 多张雪碧图（长视频）也要照收。
+        let long = json!({
+            "image": ["//bimp.hdslb.com/a-0001.jpg", "http://bimp.hdslb.com/a-0002.jpg"],
+            "img_x_len": 10, "img_y_len": 10,
+            "img_x_size": 160, "img_y_size": 90,
+            "index": [0, 5, 11]
+        });
+        let lp = preview_of(&long);
+        assert_eq!(lp["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(lp["sheets"][1], "http://bimp.hdslb.com/a-0002.jpg");
+
+        // 缺任一必要条件都不算可用 —— 前端靠这个决定画不画预览条。
+        assert_eq!(
+            preview_of(&json!({ "image": [], "index": [0, 5], "img_x_size": 160, "img_y_size": 90 }))["usable"],
+            false
+        );
+        assert_eq!(
+            preview_of(&json!({ "image": ["//i0.hdslb.com/a.jpg"], "index": [], "img_x_size": 160 }))["usable"],
+            false
+        );
+        assert_eq!(
+            preview_of(&json!({ "image": ["//i0.hdslb.com/a.jpg"], "index": [0], "img_x_size": 0 }))["usable"],
+            false
+        );
+    }
+
+    #[test]
+    fn tags_of_keeps_named_tags_and_orders_as_given() {
+        let items = vec![
+            json!({ "tag_id": 15223081, "tag_name": " Never Gonna Give You Up ", "jump_url": "" }),
+            json!({ "tag_id": 2, "tag_name": "" }),
+            json!({ "tag_id": 0, "tag_name": "音乐" }),
+        ];
+        let tags = tags_of(&items);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0]["name"], "Never Gonna Give You Up");
+        assert_eq!(tags[0]["id"], 15223081);
+        assert_eq!(tags[1]["name"], "音乐");
+        assert!(tags_of(&[]).is_empty());
+    }
+
+    /// CSRF 门禁：未登录 / 没有 bili_jct 都必须拒绝，而且拒绝原因要说人话。
+    #[test]
+    fn csrf_of_requires_login_and_bili_jct() {
+        let anonymous = Session::default();
+        assert_eq!(csrf_of(&anonymous).unwrap_err(), "这个操作需要登录 B 站，先扫码登录");
+
+        // 有 SESSDATA 但没 bili_jct：老登录态 / 手工塞的 Cookie。
+        let no_token = Session {
+            sessdata: "abc".into(),
+            ..Session::default()
+        };
+        assert_eq!(
+            csrf_of(&no_token).unwrap_err(),
+            "登录态里没有 bili_jct（CSRF），请退出后重新扫码登录"
+        );
+
+        let good = Session {
+            sessdata: "abc".into(),
+            bili_jct: "tok123".into(),
+            ..Session::default()
+        };
+        assert_eq!(csrf_of(&good).unwrap(), "tok123");
+    }
+
+    /// 互动表单：aid/bvid 只带有的那个，CSRF 永远在最后；`extra` 顺序保持。
+    #[test]
+    fn interact_params_puts_csrf_last() {
+        let params = interact_params("tok", 0, "BV1xx", &[("like", "1".into())]);
+        let pairs: Vec<(&str, String)> = params;
+        assert_eq!(
+            pairs,
+            vec![
+                ("bvid", "BV1xx".to_string()),
+                ("like", "1".to_string()),
+                ("csrf", "tok".to_string()),
+            ]
+        );
+
+        let with_aid = interact_params("t", 42, "", &[]);
+        assert_eq!(
+            with_aid,
+            vec![("aid", "42".to_string()), ("csrf", "t".to_string())]
+        );
+    }
+
+    /// 收藏夹 id 的白名单校验（不允许把任意文本拼进表单）。
+    #[test]
+    fn fav_media_ids_validation_accepts_only_numeric_lists() {
+        assert!(sane_media_ids("123"));
+        assert!(sane_media_ids("123,456"));
+        assert!(!sane_media_ids(""));
+        assert!(!sane_media_ids(",123"));
+        assert!(!sane_media_ids("123,"));
+        assert!(!sane_media_ids("12,,34"));
+        assert!(!sane_media_ids("12 34"));
+        assert!(!sane_media_ids("12&csrf=evil"));
+        assert!(!sane_media_ids("１２３"));
     }
 }
