@@ -1,16 +1,44 @@
 {
- "fullscreen-player-BplDyva9.js": {
-  "upstream_sha256": "67e16ba0fbdc5c396a051156c471a3c3a44845a455feb835d5a6c19b8d2afc05",
-  "patched_sha256": "8fdf7ac2640a79f193e55eefc23c26c65a3c8c0e27d35fa24f85869be1302788",
-  "segments": 4473,
+ "friends-status-view-zKCU_Lgs.js": {
+  "upstream_sha256": "ea60921209ea419d761bbb6d2ed73c47dbe0533ca9c2e0a58a494ba54862d45a",
+  "patched_sha256": "41d552883544cd65ee58152e9c9b81f22257e980df54aa2f282b705cd65e04fc",
+  "segments": 1179,
   "hunks": 12,
-  "added_bytes": 4595
+  "added_bytes": 1254
+ },
+ "fullscreen-player-BplDyva9.js": {
+  "upstream_sha256": "9315513ea16f31c9d56cb48289f6923e1d4ecb39939f64b594ca9534988cd120",
+  "patched_sha256": "7472c42c827ffe62853362bd492eccfd0ef314eb701091a20a44a7d8fcd94376",
+  "segments": 3425,
+  "hunks": 67,
+  "added_bytes": 42805
  },
  "index-B4PgFG0T.js": {
-  "upstream_sha256": "7cc793cef4d57db661377069bfdad64f774b77a59c732711d569794ee1b7c45c",
-  "patched_sha256": "8cce8df0a1411c0778778fc88d66470c1920158fbb1f40084fe3adb7c5b89da2",
-  "segments": 12019,
-  "hunks": 3,
-  "added_bytes": 35
+  "upstream_sha256": "74bf3199417ae1524ba32b461ed39895a7ac59985513cbc21907e91a1b57802a",
+  "patched_sha256": "503a0bc3114e18095ddd72e6c9301d6ee3d16ae73691a3fed88a956790151d84",
+  "segments": 11741,
+  "hunks": 60,
+  "added_bytes": 7039
+ },
+ "notices-view-B0fIW2r9.js": {
+  "upstream_sha256": "5b65d36d72af65c5dd0a023218ab81a342093585c890816b4e164f5e1e7394c8",
+  "patched_sha256": "38de2485afeba386a31775d10e9df7e0134ec5c05f6e64ace9b24dd8ef073653",
+  "segments": 341,
+  "hunks": 2,
+  "added_bytes": 1212
+ },
+ "settings-view-CUJcVxKM.js": {
+  "upstream_sha256": "777b3c2b9ced60d672e12ae0ca925d04a0034c7f28069874c24afb8ae37e9ee4",
+  "patched_sha256": "3aa6ddbff202c3b166ffb32df9075be2ef1890f21713fc3a833e1f770adf4064",
+  "segments": 1444,
+  "hunks": 6,
+  "added_bytes": 4582
+ },
+ "style-1Xp1QAWt.css": {
+  "upstream_sha256": "8db343716122970a8cdbdcf911f8e8db81f8fa20b550ef7f818983f0cee4affb",
+  "patched_sha256": "39105d6aca9cffe9db65a8a12f9b027626f9027b6b7ca0c3fe3dcde070c70b2a",
+  "segments": 5277,
+  "hunks": 2,
+  "added_bytes": 5099
  }
 }
