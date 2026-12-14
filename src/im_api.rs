@@ -759,6 +759,103 @@ async fn send_friend_image_message(
     }
 }
 
+/// 表情目录：互动表情 / 收藏表情 / 热门 GIF。
+///
+/// 请求：`{ "tab": "interactive"|"favorites"|"gifs", "cursor": 0 }`
+/// 三者的端点、`aid`、返回结构都不同，统一由 [`crate::im_sticker`] 归一。
+///
+/// 收藏表情是分页的：`next_cursor` 为 0 表示到底了；新账号首页空列表是正常的，
+/// 其余 tab 空目录一律报「暂时加载不到表情」。
+async fn im_stickers(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let tab_raw = str_of(&payload, &["tab", "type"]);
+    let Some(tab) = crate::im_sticker::StickerTab::parse(&tab_raw) else {
+        return fail("表情 tab 必须是 interactive / favorites / gifs");
+    };
+    let cursor = int_of(&payload, "cursor", 0).max(0);
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    match crate::im_sticker::catalog(&client, tab, cursor).await {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("success".into(), json!(true));
+            }
+            ok(value)
+        }
+        Err(err) => {
+            let text = err.to_string();
+            // 「暂时加载不到表情」是上游空目录，不是登录问题 —— 别把用户赶去重扫。
+            if im_error_is_login(&text) {
+                return ok(json!({
+                    "success": false,
+                    "need_login": true,
+                    "message": "表情加载需要登录（登录态已失效），请重新登录后再试",
+                }));
+            }
+            ok(json!({ "success": false, "message": text }))
+        }
+    }
+}
+
+/// 发送一条表情私信。
+///
+/// 请求：`{ to_user_id, sticker: <目录里原样回传的对象> }`
+///
+/// 正文由后端重建（不是把前端对象直接发出去）：互动表情的骰子点数/猜拳结果必须
+/// **在发送时摇一次**，前端只负责展示预览。重建白名单字段见
+/// [`crate::im_sticker::Sticker::from_json`]。
+async fn send_friend_sticker(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let to_uid = str_of(&payload, &["to_user_id", "toUserId", "uid"]);
+    if to_uid.is_empty() {
+        return fail("缺少好友数字 uid，无法发送表情");
+    }
+    let Some(raw) = payload.get("sticker").filter(|v| v.is_object()) else {
+        return fail("缺少表情信息（sticker）");
+    };
+    // tab 决定 aweType 与取哪个 ID 字段，所以必须由前端显式给出；
+    // 对象里自带的 `tab` 也认，避免调用方漏传。
+    let tab_raw = {
+        let from_top = str_of(&payload, &["tab"]);
+        if from_top.is_empty() {
+            str_of(raw, &["tab"])
+        } else {
+            from_top
+        }
+    };
+    let Some(tab) = crate::im_sticker::StickerTab::parse(&tab_raw) else {
+        return fail("表情 tab 必须是 interactive / favorites / gifs");
+    };
+    let Some(sticker) = crate::im_sticker::Sticker::from_json(raw, tab) else {
+        return fail("这个表情没有可用的图片地址，换一个再发");
+    };
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    let signer = {
+        let config = state.config.read().await;
+        im::resolve_signer(&config)
+    };
+    let Some(signer) = signer else {
+        return ok(json!({
+            "success": false,
+            "message": im::missing_signer_message(),
+            "need_relation_signer": true,
+        }));
+    };
+    let body = sticker.message();
+    let text = sticker.sent_text();
+    match im::send_sticker(&client, &signer, &to_uid, &body, &text).await {
+        Ok(value) => {
+            crate::page_proxy::extend_im_lease();
+            ok(value)
+        }
+        Err(err) => im_failure_response("发送表情失败", &err.to_string()),
+    }
+}
+
 /// 私信通道状态（前端轮询兜底）。
 async fn im_status(State(state): State<SharedState>) -> Response {
     ok(json!({
@@ -1039,6 +1136,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/pin_friend", post(pin_friend))
         .route("/api/send_friend_message", post(send_friend_message))
         .route("/api/send_friend_video_share", post(send_friend_video_share))
+        .route("/api/send_friend_sticker", post(send_friend_sticker))
+        .route("/api/im_stickers", post(im_stickers))
         // 图片走 base64 data URL：10MB 原图编码后约 13.4MB，而 axum 的 JSON
         // 默认体上限是 2MB —— 不放宽的话请求会在进 handler **之前** 被 413 拦掉，
         // 用户只看到「发送失败」而不知道是体积问题。上限从 `MAX_IMAGE_BYTES`

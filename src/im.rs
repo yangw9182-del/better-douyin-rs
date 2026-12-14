@@ -1327,6 +1327,31 @@ pub async fn send_video_share(
     send_content(client, signer, &conversation, &msg_content, 8, &sent_text).await
 }
 
+/// 发送一条表情私信。
+///
+/// 正文由 [`crate::im_sticker::Sticker::message`] 组好（互动表情的骰子点数/猜拳结果
+/// 就是在那里摇的），这里只负责把它推过 `cmd=100` 的同一道闸门。
+///
+/// `kind = 5` 是表情，与参考实现 `DMAttachment{kind: 5}` 一致。
+/// ★ 注意：表情**不需要**走 VOD 上传 —— `SendAttachment` 里 `kind != 5` 才上传，
+/// 收集表情的字节本来就在抖音的 CDN 上。
+pub async fn send_sticker(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+    sticker: &Value,
+    sent_text: &str,
+) -> anyhow::Result<Value> {
+    let conversation = ensure_conversation(client, signer, to_uid).await?;
+    let msg_content = serde_json::to_string(sticker)?;
+    let text = if sent_text.trim().is_empty() {
+        "[表情]"
+    } else {
+        sent_text
+    };
+    send_content(client, signer, &conversation, &msg_content, 5, text).await
+}
+
 /// 发送一条任意 `kind` 的私信内容（文本 7 / 分享卡片 8 / 图片 27 / 视频 30 / 文件 150 / 表情 5）。
 ///
 /// 这是 `cmd=100` 的**唯一**发送路径：把消息内容交给它，它负责签名、组帧、
@@ -1756,6 +1781,18 @@ async fn im_request(
 /// 凭据，换一套头就换了一个设备身份。参考项目 `callWithLogin` 走的也是通用路径。
 pub async fn get_json(client: &DouyinClient, uri: &str) -> anyhow::Result<Value> {
     im_request(client, uri, BTreeMap::new(), None, Method::GET).await
+}
+
+/// 带额外 query 的 IM 读接口（表情目录那三个端点要靠它覆盖 `aid`）。
+///
+/// `params_extra` 在 `common_params` **之后**插入，所以能盖掉默认的 `aid=6383` ——
+/// 收藏表情/互动表情只认 App 的 `aid=1128`，用 web 的会回空。
+pub(crate) async fn get_json_with_params(
+    client: &DouyinClient,
+    uri: &str,
+    params: BTreeMap<String, String>,
+) -> anyhow::Result<Value> {
+    im_request(client, uri, params, None, Method::GET).await
 }
 
 /// 分享面板好友（spotlight relation 原始响应）。

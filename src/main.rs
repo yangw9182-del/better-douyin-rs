@@ -27,6 +27,7 @@ mod im;
 mod job_object;
 mod im_api;
 mod im_proto;
+mod im_sticker;
 mod im_upload;
 mod im_ws;
 mod live;
