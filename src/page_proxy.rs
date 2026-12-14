@@ -2980,6 +2980,56 @@ pub async fn collect(aweme_id: &str, collected: bool) -> Result<Value, String> {
         .map(|parsed| json!({ "success": true, "collected": collected, "aweme_id": aweme_id, "detail": parsed }))
 }
 
+/// 新建收藏夹（`collects/maintain/` action=1）。
+///
+/// ★ 这个接口**不重试**：上游可能先建成功再丢响应，重发会多建一个同名收藏夹。
+/// 参考实现把重试关掉（`tries=1`）就是为这个。所以这里用单发 `page_fetch`，
+/// 只在「HTTP 200 + 可解析 JSON」这一层把错误挡掉，`status_code != 0` 原样交给
+/// 上层解析（`collect_folders::created_folder` 负责给出可读原因）。
+pub async fn collect_folder_create(name: &str, public: bool) -> Result<Value, String> {
+    let url = query_url("/aweme/v1/web/collects/maintain/").await;
+    let secret = if public { "0" } else { "1" };
+    let body = form_body(&[("action", "1"), ("collects_name", name), ("secret", secret)]);
+    let raw = page_fetch(&url, &body).await?;
+    if let Some(err) = raw.get("error") {
+        return Err(err.as_str().unwrap_or("页面脚本异常").to_string());
+    }
+    let status = http_status(&raw).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("页面请求返回 HTTP {status}"));
+    }
+    let text = body_str(&raw);
+    if text.is_empty() {
+        return Err("页面请求返回空 body".into());
+    }
+    serde_json::from_str(&text).map_err(|_| text)
+}
+
+/// 把作品放进收藏夹（`collects/video/move/`）。
+///
+/// ★ `move_collects_list` 是**重复 query 键**，每个勾选项一条，装不进 `BTreeMap`，
+/// 所以 query 手拼。语义照抄参考实现 `PutInCollectFolder`：每勾一个收藏夹发一次请求，
+/// 但 `move_collects_list` 始终是整份勾选 —— 只发单个目标会把作品从其它收藏夹里挪走。
+pub async fn collect_folder_move(
+    aweme_id: &str,
+    folder_id: &str,
+    folder_name: &str,
+    selection: &[String],
+) -> Result<Value, String> {
+    let base = query_url("/aweme/v1/web/collects/video/move/").await;
+    let mut url = format!(
+        "{base}&item_ids={}&item_type=2&to_collects_id={}&collects_name={}&update_collects_sort=true",
+        urlencoding::encode(aweme_id),
+        urlencoding::encode(folder_id),
+        urlencoding::encode(folder_name),
+    );
+    for id in selection {
+        url.push_str("&move_collects_list=");
+        url.push_str(&urlencoding::encode(id));
+    }
+    page_fetch_parsed(&url, "").await
+}
+
 /// 关注 / 取消关注。
 pub async fn follow(user_id: &str, follow: bool) -> Result<Value, String> {
     let typ = if follow { "1" } else { "0" };

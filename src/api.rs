@@ -334,6 +334,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::live_api::routes())
         .merge(crate::read_api::routes())
         .merge(crate::group_api::routes())
+        .merge(crate::collect_folders::routes())
         // ★ 2026-12-11：未知 `/api/*` 必须回 404 JSON，不能落到静态目录。
         //
         // 主路由在 `main.rs` 上挂了 `ServeDir::fallback(index.html)` —— 那是给
