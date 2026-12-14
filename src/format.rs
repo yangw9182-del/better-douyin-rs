@@ -623,8 +623,9 @@ pub fn desc_links_of(desc: &str, mentions: &[Value]) -> Vec<Value> {
     }
     u16_at[desc.len()] = u16;
 
-    // 上游给的 mention 区间（按起点排好，重叠的丢掉）。
-    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    // 上游给的 mention 区间。`text_extra` 的顺序**不保证**按位置，参考项目也是先
+    // `SortStableFunc(by Start)` 再扫（`desc_links.go`），这里照做；排完再丢重叠的。
+    let mut raw_spans: Vec<(usize, usize, String)> = Vec::new();
     for m in mentions {
         let (Some(s), Some(e)) = (
             m.get("byte_start").and_then(|v| v.as_u64()),
@@ -634,8 +635,7 @@ pub fn desc_links_of(desc: &str, mentions: &[Value]) -> Vec<Value> {
         };
         let (s, e) = (s as usize, e as usize);
         let sec_uid = m.get("sec_uid").and_then(|v| v.as_str()).unwrap_or("");
-        if sec_uid.is_empty() || e <= s || e > desc.len() || s < spans.last().map(|x| x.1).unwrap_or(0)
-        {
+        if sec_uid.is_empty() || e <= s || e > desc.len() {
             continue;
         }
         if !desc.is_char_boundary(s) || !desc.is_char_boundary(e) {
@@ -644,7 +644,16 @@ pub fn desc_links_of(desc: &str, mentions: &[Value]) -> Vec<Value> {
         if !desc[s..].starts_with('@') {
             continue;
         }
-        spans.push((s, e, sec_uid.to_string()));
+        raw_spans.push((s, e, sec_uid.to_string()));
+    }
+    raw_spans.sort_by_key(|x| x.0);
+    let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(raw_spans.len());
+    for span in raw_spans {
+        // 与上一段重叠就丢：两段 @ 交叠时切出来的人是谁都说不准。
+        if span.0 < spans.last().map(|x| x.1).unwrap_or(0) {
+            continue;
+        }
+        spans.push(span);
     }
 
     let mut out: Vec<Value> = Vec::new();
@@ -1575,6 +1584,22 @@ mod tests {
         assert_eq!(links[0]["byte_start"], 4);
         assert_eq!(links[0]["start"], 2, "emoji 占两个 UTF-16 码元");
         assert_eq!(links[0]["end"], 5);
+    }
+
+    /// 上游 `text_extra` 顺序不保证：乱序的 mention 也要按位置切对，重叠的丢掉。
+    #[test]
+    fn desc_links_sorts_unsorted_mentions() {
+        let desc = "@乙 和 @甲";
+        // 故意把后出现的 @甲 放前面。
+        let mentions = vec![
+            json!({"byte_start": "@乙 和 ".len(), "byte_end": "@乙 和 @甲".len(), "text": "@甲", "sec_uid": "s2"}),
+            json!({"byte_start": 0, "byte_end": "@乙".len(), "text": "@乙", "sec_uid": "s1"}),
+        ];
+        let links = desc_links_of(desc, &mentions);
+        let texts: Vec<&str> = links.iter().map(|l| l["text"].as_str().unwrap()).collect();
+        let uids: Vec<&str> = links.iter().map(|l| l["sec_uid"].as_str().unwrap()).collect();
+        assert_eq!(texts, vec!["@乙", "@甲"]);
+        assert_eq!(uids, vec!["s1", "s2"]);
     }
 
     /// 只有裸 `#`/`@`、正文里没有可点片段时给空数组（前端据此走纯文本）。
