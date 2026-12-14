@@ -86,6 +86,13 @@
   ]
  },
  {
+  "at": 913,
+  "drop": 1,
+  "ins": [
+   "aweme_id:i,author_id:d,pre_item_id:Ua===i?\"\":Ua,pre_item_seen:0,media_type:o.mediaType||\"\"}"
+  ]
+ },
+ {
   "at": 978,
   "drop": 1,
   "ins": [
@@ -1030,6 +1037,13 @@
   "drop": 1,
   "ins": [
    "),[na,Un]=n.useState(()=>new Set),[ur,ws]=n.useState(()=>new Set),[dr,ra]=n.useState(\"\"),[aa,Ai]=n.useState(!1),[bdImgData,bdSetImgData]=n.useState(null),[bdImgBusy,bdSetImgBusy]=n.useState(!1),bdImgInputRef=n.useRef(null),[fr,xs]=n.useState(!1),[tn,mr]=n.useState(null),[ps,sa]=n.useState(\"\"),[gs,nn]=n.useState(\"\"),hr=n.useRef(new Map),wr=n.useRef(new Map),kt=n.useRef(!1),oa=n.useRef(0),[Li,bs]=n.useState({"
+  ]
+ },
+ {
+  "at": 1154,
+  "drop": 1,
+  "ins": [
+   "awemeId:de,authorId:((a=s.author)==null?void 0:a.uid)||\"\",mediaType:s.media_type||\"\"}"
   ]
  },
  {

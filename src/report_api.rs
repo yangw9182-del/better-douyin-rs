@@ -150,6 +150,7 @@ pub fn start_pending_flush(handle: tokio::runtime::Handle) {
 
 /// `POST /api/history/write`
 /// body: `{"aweme_id": "...", "author_id": "...", "pre_item_id": "...", "pre_item_seen": 0}`
+/// 可选的 `media_type`/`aweme_type` 只用于随后的播放计数（图文 68）。
 async fn write_handler(Json(payload): Json<Value>) -> Response {
     let aweme_id = payload
         .get("aweme_id")
@@ -176,6 +177,9 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
         .get("pre_item_seen")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    // 播放计数要用到的 `aweme_type`（视频 0 / 图文 68）。老调用方不发就按 `media_type`
+    // 推：前端播放器手里的条目带 `media_type: "image"|"video"`，图文是 68。
+    let aweme_type = aweme_type_of(&payload);
 
     let body = format!(
         "author_id={}&aweme_id={}&pre_item_id={}&pre_item_seen={}",
@@ -188,12 +192,24 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
     // ★ 2026-12-09：不再为历史上报主动冷启代理窗。上报是周期性的，为它冷启会让
     // 「用完即关」失效（每次播放都吃一次 20s 冷启）。代理窗在跑就复用，没跑就跳过。
     match page_proxy::history_write(HISTORY_WRITE, &body).await {
-        Ok(detail) => Json(json!({
-            "success": true,
-            "aweme_id": aweme_id,
-            "detail": detail,
-        }))
-        .into_response(),
+        Ok(detail) => {
+            // 参考实现 `Watched` 的第二步：官方页面播放时同时给
+            // `/aweme/v2/web/aweme/stats/` 记一次播放（`play_delta=1`）。
+            // 顺序也一致 —— 先历史、后计数，且后一步是 best-effort：
+            // 抖音对多数视频什么都不回（参考注释：4 条里 3 条空），所以结果
+            // 只带出去看，不影响 `success`。
+            let play = match page_proxy::play_stats(&aweme_id, aweme_type).await {
+                Ok(detail) => json!({ "ok": true, "detail": detail }),
+                Err(message) => json!({ "ok": false, "message": message }),
+            };
+            Json(json!({
+                "success": true,
+                "aweme_id": aweme_id,
+                "detail": detail,
+                "play_delta": play,
+            }))
+            .into_response()
+        }
         Err(message) => {
             // ★ 2026-12-12：代理窗没跑时不再「静默丢弃」，而是攒进补报队列。
             // 这样用户播过的每一条最终都会进官方历史，同时不违反「窗口按需起」。
@@ -216,6 +232,24 @@ async fn write_handler(Json(payload): Json<Value>) -> Response {
             .into_response()
         }
     }
+}
+
+/// 从上报 body 里取 `aweme_type`（参考实现 `Video.AwemeType`：视频 0、图文 68）。
+///
+/// 优先级：显式 `aweme_type`/`awemeType` → `media_type == "image"` 时 68 → 0。
+/// 老调用方（只发 aweme_id/author_id/…）走的正是最后那档，行为与接入计数前一致。
+fn aweme_type_of(payload: &Value) -> i64 {
+    payload
+        .get("aweme_type")
+        .or_else(|| payload.get("awemeType"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            payload
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .map(|t| if t == "image" { 68 } else { 0 })
+        })
+        .unwrap_or(0)
 }
 
 /// `GET /api/history/read?limit=` —— 读官方历史前几条，用于自查上报是否生效。
@@ -375,6 +409,19 @@ mod tests {
 
     fn envelope(http_status: u64, body: &str) -> Value {
         json!({ "http_status": http_status, "body": body })
+    }
+
+    #[test]
+    fn aweme_type_derives_from_media_type() {
+        // 显式优先
+        assert_eq!(aweme_type_of(&json!({ "aweme_type": 68 })), 68);
+        assert_eq!(aweme_type_of(&json!({ "awemeType": 0 })), 0);
+        // 前端播放器只发 media_type
+        assert_eq!(aweme_type_of(&json!({ "media_type": "image" })), 68);
+        assert_eq!(aweme_type_of(&json!({ "media_type": "video" })), 0);
+        // 老调用方什么都不发 → 视频口径，与接入计数前一致
+        assert_eq!(aweme_type_of(&json!({ "aweme_id": "1" })), 0);
+        assert_eq!(aweme_type_of(&json!({ "media_type": null })), 0);
     }
 
     #[test]

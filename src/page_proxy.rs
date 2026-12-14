@@ -2214,19 +2214,76 @@ async fn page_fetch_typed(url: &str, body: &str, content_type: &str) -> Result<V
 /// （删光 query 仍是 `status_code:0`），所以这里不复用 `page_fetch`，而是只发一次
 /// 页面上下文 POST。唯一的硬条件是**域名必须是 `www-hj.douyin.com`**（调用方传入）。
 pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
-    // ★ 2026-12-09：播放历史上报是**周期性**的（每段播放一次）。如果它每次都把
+    let parsed = periodic_write_envelope(url, body).await?;
+    let body_text = require_non_empty_body(&parsed)?;
+    // 成功判定只看能否解析出 status_code==0；解析不出也当成功（接口返回体可能精简）。
+    match serde_json::from_str::<Value>(&body_text) {
+        Ok(v) => {
+            let sc = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+            if sc != 0 {
+                let msg = v.get("status_msg").and_then(|x| x.as_str()).unwrap_or("");
+                return Err(format!("status_code={sc} {msg}").trim().to_string());
+            }
+            Ok(v)
+        }
+        Err(_) => Ok(json!({ "raw": body_text })),
+    }
+}
+
+/// 播放计数上报（`/aweme/v2/web/aweme/stats/`）—— 参考实现 `Watched` 的第二段。
+///
+/// 参数全在 **query**、body 空、表单 content-type、**只发一次**：
+/// `aweme_type=<0|68>&item_id=<aweme_id>&play_delta=1&source=0`
+/// （`internal/dy/write.go:590`，`tries=1`、`interactive=false`、`syncCookie=false`）。
+///
+/// 参考实现自己把返回值**整个丢掉**，注释写明「抖音对多数视频的播放什么都不回，
+/// 它自己的页面也一样（2026-11-19 实测：www.douyin.com 的 fetch/XHR 4 条里 3 条空）」。
+/// 所以这里也**不看回包**：HTTP 200 就算过，空 body 不是失败。
+///
+/// 它的作用不是「涨播放量」，而是**别让推荐流把刚看过的再推回来** —— 真正影响这个
+/// 的是同一时刻那条 `history/write`（`Watched` 的第一步，我们早已接入）；这里只是把
+/// 官方页面播放时会顺手做的第二件事补齐，代价一次请求。
+pub async fn play_stats(aweme_id: &str, aweme_type: i64) -> Result<Value, String> {
+    let url = format!(
+        "{}&{}",
+        query_url("/aweme/v2/web/aweme/stats/").await,
+        play_stats_query(aweme_id, aweme_type),
+    );
+    // ★ 先探代理窗，没跑就跳过（与 history_write 同一条纪律：周期性的上报不为它冷启）。
+    let parsed = periodic_write_envelope(&url, "").await?;
+    Ok(json!({
+        "http_status": http_status(&parsed).unwrap_or(0),
+        // 空体/非 JSON 都是常态，原样带出去便于排查，不参与成败判定。
+        "body_len": parsed.get("body").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0),
+    }))
+}
+
+/// 播放计数的 query 段（顺序照抄参考实现：`aweme_type` → `item_id` → `play_delta` → `source`）。
+///
+/// 单测锁它 —— 这条是写接口（记一次播放），不值得为验证它去真发请求。
+fn play_stats_query(aweme_id: &str, aweme_type: i64) -> String {
+    format!(
+        "aweme_type={aweme_type}&item_id={}&play_delta=1&source=0",
+        urlencoding::encode(aweme_id)
+    )
+}
+
+/// 「周期性上报」这一族共用的页面上下文 POST：代理窗没跑就跳过（不为它冷启），
+/// 只发一次，返回 `{http_status, body}` 信封（不做 `status_code` 判定）。
+async fn periodic_write_envelope(url: &str, body: &str) -> Result<Value, String> {
+    // ★ 2026-12-09：播放历史/播放计数是**周期性**的（每段播放一次）。如果每次都把
     // 代理窗「拉起来」，那「用完即关」就退化成「一直关不掉」——每次播放都要吃
     // 一次 20s 冷启，比常驻还糟。所以：代理窗没跑就直接跳过这次上报，
     // 冷启只由用户主动的写操作（点赞/收藏/关注/评论）触发。
     let Some(ws) = page_target_ws().await else {
-        return Err("代理窗未运行（历史上报跳过，避免为它冷启）".to_string());
+        return Err("代理窗未运行（周期性上报跳过，避免为它冷启）".to_string());
     };
     let _inflight = InflightGuard::new();
     ensure_session(&ws).await;
     // ★ 2026-12-12：页面停在 `about:blank` 时这次上报必然失败。上报是周期性的，
     // 直接跳过比再导航一次更省（导航会打断页面里正在跑的东西）。
     if let Err(msg) = ensure_page_on_douyin(&ws).await {
-        return Err(format!("历史上报跳过：{msg}"));
+        return Err(format!("周期上报跳过：{msg}"));
     }
     let url_lit = serde_json::to_string(url).map_err(|e| e.to_string())?;
     let body_lit = serde_json::to_string(body).map_err(|e| e.to_string())?;
@@ -2260,19 +2317,7 @@ pub async fn history_write(url: &str, body: &str) -> Result<Value, String> {
     if status != 200 {
         return Err(format!("页面请求返回 HTTP {status}"));
     }
-    let body_text = require_non_empty_body(&parsed)?;
-    // 成功判定只看能否解析出 status_code==0；解析不出也当成功（接口返回体可能精简）。
-    match serde_json::from_str::<Value>(&body_text) {
-        Ok(v) => {
-            let sc = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-            if sc != 0 {
-                let msg = v.get("status_msg").and_then(|x| x.as_str()).unwrap_or("");
-                return Err(format!("status_code={sc} {msg}").trim().to_string());
-            }
-            Ok(v)
-        }
-        Err(_) => Ok(json!({ "raw": body_text })),
-    }
+    Ok(parsed)
 }
 
 /// 页面上下文 JSON POST（私信已读上报 `im_communication/msg_read_switch/` 等）。
@@ -3708,6 +3753,23 @@ mod tests {
         // 特殊字符不能把参数截断。
         let odd = danmaku_delete_query_string("a&b=c");
         assert!(odd.contains("danmaku_id=a%26b%3Dc"), "{odd}");
+    }
+
+    /// 回归锁：播放计数的 query 必须与参考实现 `Watched` 第二步逐项一致。
+    ///
+    /// `aweme_type`（图文 68）/`item_id`/`play_delta=1`/`source=0`，全在 query、body 空。
+    /// 少 `play_delta` 就不算一次播放；`aweme_type` 错会把图文当视频记。
+    #[test]
+    fn play_stats_query_matches_reference_shape() {
+        let qs = play_stats_query("7718773850490743409", 68);
+        assert!(qs.contains("aweme_type=68"), "{qs}");
+        assert!(qs.contains("item_id=7718773850490743409"), "{qs}");
+        assert!(qs.contains("play_delta=1"), "{qs}");
+        assert!(qs.contains("source=0"), "{qs}");
+        // 视频默认 0 也要显式带出来（省略会被服务端当缺参）。
+        assert!(play_stats_query("1", 0).contains("aweme_type=0"));
+        // 特殊字符不能把参数截断成另一条 id。
+        assert!(play_stats_query("a&b=c", 0).contains("item_id=a%26b%3Dc"));
     }
 
     /// 回归锁：代理页必须同时具备 `securitySDK.cryptoSDK` 与 Argus 才算可写。
