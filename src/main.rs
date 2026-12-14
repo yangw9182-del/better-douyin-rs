@@ -26,6 +26,7 @@ mod im_ws;
 mod live;
 mod live_api;
 mod live_ws;
+mod notice_seen;
 mod notices;
 mod page_proxy;
 mod perf;

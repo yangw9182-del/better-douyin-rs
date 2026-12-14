@@ -1276,7 +1276,41 @@ async fn unread(State(state): State<SharedState>) -> Response {
     if let Err(err) = ensure_ok(&body) {
         return fail(err);
     }
-    ok(json!({ "success": true, "count": unread_count(&body) }))
+    // ★ 本地水位：`/notice/count/` 会把「从没被拉过的分组」也算进来，也不吃已读回执，
+    // 所以直接回它会让红点在用户看完通知之后又亮起来。折算成「基线之后新增的量」
+    // （`notice_seen::apply`，逻辑照抄参考项目 `applyLoadedUnread`）。
+    let raw = unread_count(&body);
+    let account = state.config.read().await.current_sec_uid.clone();
+    let count = if account.trim().is_empty() {
+        raw
+    } else {
+        crate::notice_seen::apply(&account, raw, &[])
+    };
+    ok(json!({ "success": true, "count": count, "raw_count": raw }))
+}
+
+/// 用户真看过通知面板了（`/api/notices/seen`）。
+///
+/// 只是抬本地水位，**不**去上游传 `is_mark_read=1`：那个参数在列表接口上会
+/// 让服务端就地标记整组已读，而 `notice/count/` 又不认回执，结果一边清不干净、
+/// 一边把没看的内容标成已读。本地水位两个问题都绕开了。
+async fn notices_seen(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let account = state.config.read().await.current_sec_uid.clone();
+    if account.trim().is_empty() {
+        return fail("请先登录");
+    }
+    let raw = int_of(&payload, "raw_unread", -1);
+    // 前端把自己手上最新的几条通知带上（新的在前），用于「同基线内又来了新的」判断。
+    let notices = payload
+        .get("notices")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    crate::notice_seen::mark_seen(&account, raw, &notices);
+    ok(json!({
+        "success": true,
+        "seen": crate::notice_seen::entry(&account),
+    }))
 }
 
 /// 关注的主播（正在直播）。
@@ -1402,6 +1436,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/watch_later", post(watch_later))
         .route("/api/comment_prompt", post(comment_prompt))
         .route("/api/unread", get(unread))
+        .route("/api/notices/seen", post(notices_seen))
         .route("/api/follow_live", post(follow_live))
 }
 
