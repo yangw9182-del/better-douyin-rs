@@ -380,13 +380,10 @@ impl UserPostsFetcher<'_> {
                 resp.message()
             ));
         }
-        if let Some(code) = resp.body.get("status_code").and_then(|v| v.as_i64())
-            && code != 0
-        {
-            return Err(format!(
-                "上游 status_code={code}：{}",
-                resp.message()
-            ));
+        if let Some(code) = resp.body.get("status_code").and_then(|v| v.as_i64()) {
+            if code != 0 {
+                return Err(format!("上游 status_code={code}：{}", resp.message()));
+            }
         }
         let items = items_from_aweme_list(&resp.body);
         // 顺手把原始 aweme 存起来：调用方 syndicate 之前只拿到 id，
@@ -628,32 +625,28 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_partial_batch_when_a_later_probe_fails() {
+        /// 第一次给两条（窗口装下了，但没有攒够 MIN_BATCH，算法会继续往上探），
+        /// 之后全部失败。
         struct Flaky {
-            pinned: Vec<PostItem>,
             chrono: Vec<PostItem>,
             n: usize,
         }
         impl PostFetcher for Flaky {
             fn fetch<'a>(
                 &'a mut self,
-                min_ms: i64,
-                max_ms: i64,
+                _min_ms: i64,
+                _max_ms: i64,
             ) -> Pin<Box<dyn Future<Output = Result<FetchResult, String>> + Send + 'a>> {
                 self.n += 1;
                 if self.n > 1 {
                     return Box::pin(async { Err("上游抽风".to_string()) });
                 }
-                let mut out: Vec<PostItem> = self.pinned.clone();
-                out.extend(self.chrono[..18].iter().cloned());
-                Box::pin(async move { Ok((out, true, 0)) })
+                let out: Vec<PostItem> = self.chrono[..2].to_vec();
+                Box::pin(async move { Ok((out, false, 0)) })
             }
         }
-        let (pinned, chrono) = timeline();
-        let mut flaky = Flaky {
-            pinned,
-            chrono,
-            n: 0,
-        };
+        let (_pinned, chrono) = timeline();
+        let mut flaky = Flaky { chrono, n: 0 };
         let spec = UpwardSpec {
             after_ms: (BASE - 60 * 86400) * 1000,
             ceil_ms: 0,
@@ -661,7 +654,7 @@ mod tests {
             now_sec: BASE + 3600,
         };
         let (batch, more) = page_upwards(spec, &mut flaky).await.expect("partial");
-        assert!(!batch.is_empty(), "已经拿到的一批不该因为后续失败被丢掉");
+        assert_eq!(batch.len(), 2, "已经拿到的一批不该因为后续失败被丢掉");
         assert!(more, "失败之后必须告诉调用方「没走完」");
     }
 }
