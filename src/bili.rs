@@ -621,6 +621,15 @@ fn field_i64(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
+/// `value.pointer(path).get(key)` 取整数（路径或字段缺失都算 0）。
+fn field_i64_at(value: &Value, path: &str, key: &str) -> i64 {
+    value
+        .pointer(path)
+        .and_then(|v| v.get(key))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
 /// 从数组字段里取条目（自动跳过 `goto != av` 的非视频卡）。
 fn videos_of(items: &[Value]) -> Vec<Value> {
     items
@@ -645,6 +654,14 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/recommend", post(recommend))
         .route("/api/bili/popular", post(popular))
         .route("/api/bili/space_videos", post(space_videos))
+        .route("/api/bili/video_detail", post(video_detail))
+        .route("/api/bili/playurl", post(playurl))
+        .route("/api/bili/danmaku", post(video_danmaku))
+        .route("/api/bili/comments", post(comments))
+        .route("/api/bili/related", post(related))
+        // 视频流不走 `/api/media/proxy`：那条路会把每段 Range 夹到 4 MB、还会
+        // 对图片做缩放，播放/拖动进度会被拖死。这里只做「补 Referer + 透传 Range」。
+        .route("/api/bili/stream", get(stream))
 }
 
 
@@ -1095,6 +1112,1156 @@ fn normalize_guest_videos(raw: &[Value], mid: &str) -> Vec<Value> {
     videos
 }
 
+/* ─────────────────── 视频详情 / 播放地址 / 弹幕 / 评论 ─────────────────── */
+
+/// 播放/弹幕 CDN 的主机白名单。
+///
+/// ★ 2026-12-14 实测，同一个视频的播放地址会落在三种主机上：
+/// - `upos-sz-mirror*.bilivideo.com`（普通 CDN，443）；
+/// - `*.mcdn.bilivideo.cn`（**8082 端口**）；
+/// - `*.edge.mountaintoys.cn`（B 站 PCDN 边缘节点，**4483 端口**）。
+///
+/// 所以这里按「域名后缀 + 拒绝 IP 字面量」校验，**不限制端口**：端口是 CDN
+/// 自己的，锁 80/443 会把能播的地址全拒掉。后缀本身只属于 B 站，仍然挡得住
+/// 本地服务和任意第三方主机。
+const STREAM_ALLOW_SUFFIXES: &[&str] = &[
+    "bilivideo.com",
+    "bilivideo.cn",
+    "bilivideo.net",
+    "hdslb.com",
+    "mountaintoys.cn",
+    "szbdyd.com",
+];
+
+/// 校验视频流目标地址（与 `api::media_proxy_host` 同一套思路，但放宽端口）。
+fn stream_target(url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("url 不是合法绝对地址：{e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("只支持 http/https，收到 {scheme}"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("url 里不允许带用户名/密码".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("url 缺少主机名".to_string());
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return Err("视频流不接受 IP 地址".to_string());
+    }
+    let host_norm = host.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = STREAM_ALLOW_SUFFIXES
+        .iter()
+        .any(|suffix| host_norm == *suffix || host_norm.ends_with(&format!(".{suffix}")));
+    if !allowed {
+        return Err(format!("{host_norm} 不是 B 站视频 CDN"));
+    }
+    Ok(host_norm)
+}
+
+/// 带自定义 `Referer` 的 GET（播放/详情接口要 `…/video/BV…/` 而不是站根）。
+async fn get_json_ref(
+    http: &reqwest::Client,
+    url: &str,
+    cookie: &str,
+    referer: &str,
+) -> Result<Value, FetchErr> {
+    let mut req = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, UA)
+        .header(reqwest::header::REFERER, referer)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/plain, */*",
+        )
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            "zh-CN,zh;q=0.9,en;q=0.8",
+        );
+    if !cookie.is_empty() {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| FetchErr::plain(format!("请求 B 站失败：{e}")))?;
+    let status = resp.status();
+    if status.as_u16() == 412 {
+        return Err(FetchErr::coded(
+            RISK_RATE_LIMIT,
+            code_text(RISK_RATE_LIMIT, ""),
+        ));
+    }
+    if status.as_u16() == 403 {
+        return Err(FetchErr::coded(RISK_FORBIDDEN, code_text(RISK_FORBIDDEN, "")));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| FetchErr::plain(format!("读取 B 站回包失败：{e}")))?;
+    if !status.is_success() {
+        return Err(FetchErr::plain(format!("B 站返回 HTTP {}", status.as_u16())));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| {
+        FetchErr::plain(format!(
+            "B 站回包不是 JSON（{} 字节）：{e}",
+            text.chars().count()
+        ))
+    })
+}
+
+/// 一次二进制 GET（弹幕分片是 protobuf，不是 JSON）。
+async fn get_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    cookie: &str,
+    referer: &str,
+) -> Result<Vec<u8>, FetchErr> {
+    let mut req = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, UA)
+        .header(reqwest::header::REFERER, referer)
+        .header(reqwest::header::ACCEPT, "*/*");
+    if !cookie.is_empty() {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| FetchErr::plain(format!("请求 B 站弹幕失败：{e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(FetchErr::plain(format!(
+            "B 站弹幕接口返回 HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| FetchErr::plain(format!("读取弹幕分片失败：{e}")))?;
+    Ok(bytes.to_vec())
+}
+
+/// 把有序参数表摊平成 `query_url` 要的切片（键借用自 map，值复制一份）。
+fn params_slice<'a>(map: &'a BTreeMap<String, String>) -> Vec<(&'a str, String)> {
+    map.iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect()
+}
+
+/// 把 `params` 拼成 `path?a=1&b=2`（值走 `encodeURIComponent` 口径）。
+fn query_url(path: &str, params: &[(&str, String)]) -> String {
+    let query = params
+        .iter()
+        .map(|(key, value)| format!("{key}={}", urlencoding::encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{BASE_API}{path}?{query}")
+}
+
+/// 详情接口归一：视频本体 + 分 P + 合集（UGC season）。
+///
+/// ★ 实测 `/x/web-interface/view` **不需要签名**、访客也能打（`code:0`），
+/// 所以详情直接走这条未签名路由，比 WBI 那版少一次 key 刷新。
+fn detail_of(data: &Value) -> Value {
+    let mut video = video_of(data).unwrap_or_else(|| json!({}));
+    if let Some(obj) = video.as_object_mut() {
+        obj.insert("aid".into(), json!(field_i64(data, "aid")));
+        obj.insert("cid".into(), json!(field_i64(data, "cid")));
+        obj.insert(
+            "videos".into(),
+            data.get("videos").cloned().unwrap_or(json!(1)),
+        );
+    }
+    let mut pages = Vec::new();
+    for (idx, page) in data
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let number = field_i64(page, "page");
+        pages.push(json!({
+            "cid": field_i64(page, "cid"),
+            "index": if number > 0 { number } else { idx as i64 + 1 },
+            "part": page.get("part").and_then(|v| v.as_str()).unwrap_or("").trim(),
+            "duration": field_i64(page, "duration"),
+            "width": field_i64_at(page, "/dimension", "width"),
+            "height": field_i64_at(page, "/dimension", "height"),
+        }));
+    }
+    let mut episodes = Vec::new();
+    let mut season = Value::Null;
+    if let Some(ugc) = data.get("ugc_season").filter(|v| v.is_object()) {
+        for section in ugc
+            .get("sections")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            for ep in section
+                .get("episodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+            {
+                let bvid = ep.get("bvid").and_then(|v| v.as_str()).unwrap_or("");
+                if bvid.is_empty() {
+                    continue;
+                }
+                let pic = ep
+                    .pointer("/arc/pic")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches("//")
+                    .to_string();
+                episodes.push(json!({
+                    "bvid": bvid,
+                    "aid": field_i64(ep, "aid"),
+                    "cid": field_i64(ep, "cid"),
+                    "title": ep.get("title").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                    "cover_url": if pic.is_empty() { String::new() } else if pic.starts_with("http") { pic } else { format!("https://{pic}") },
+                    "duration": field_i64_at(ep, "/arc", "duration"),
+                }));
+            }
+        }
+        if !episodes.is_empty() {
+            season = json!({
+                "id": field_i64(ugc, "id"),
+                "title": ugc.get("title").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                "episodes": episodes,
+            });
+        }
+    }
+    json!({ "video": video, "pages": pages, "season": season })
+}
+
+/// `POST /api/bili/video_detail` body: `{"bvid": "BV…"}`
+async fn video_detail(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    if bvid.is_empty() {
+        return fail("缺少 bvid");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let referer = format!("{BASE_WEB}/video/{bvid}/");
+    let url = query_url("/x/web-interface/view", &[("bvid", bvid.clone())]);
+    let body = match get_json_ref(&http, &url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
+    let detail = detail_of(&data);
+    ok(json!({
+        "success": true,
+        "bvid": bvid,
+        "aid": detail.pointer("/video/aid").cloned().unwrap_or(json!(0)),
+        "cid": detail.pointer("/video/cid").cloned().unwrap_or(json!(0)),
+        "detail": detail,
+    }))
+}
+
+/// DASH 单条轨道归一（`SegmentBase` 与 `segment_base` 两种拼写都要认）。
+fn dash_track(item: &Value) -> Option<Value> {
+    let base = item
+        .get("baseUrl")
+        .or_else(|| item.get("base_url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if base.is_empty() {
+        return None;
+    }
+    let mut urls = vec![base];
+    for backup in item
+        .get("backupUrl")
+        .or_else(|| item.get("backup_url"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        if let Some(u) = backup.as_str().filter(|u| !u.trim().is_empty()) {
+            urls.push(u.trim().to_string());
+        }
+    }
+    let seg = item
+        .get("SegmentBase")
+        .or_else(|| item.get("segment_base"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let init_range = seg
+        .get("Initialization")
+        .or_else(|| seg.get("initialization"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let index_range = ["indexRange", "index_range"]
+        .iter()
+        .find_map(|key| seg.get(*key).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let id = field_i64(item, "id");
+    Some(json!({
+        "id": id,
+        "codecid": field_i64(item, "codecid"),
+        "codecs": item.get("codecs").and_then(|v| v.as_str()).unwrap_or("").trim(),
+        "width": field_i64(item, "width"),
+        "height": field_i64(item, "height"),
+        "frame_rate": item.get("frameRate").or_else(|| item.get("frame_rate")).and_then(|v| v.as_str()).unwrap_or(""),
+        "bandwidth": field_i64(item, "bandwidth"),
+        "urls": urls,
+        "init_range": init_range,
+        "index_range": index_range,
+        "hdr": id == 125 || id == 126,
+    }))
+}
+
+/// 轨道排序键：清晰度优先，同清晰度里 H.264 优先。
+///
+/// WebView2 对 HEVC/AV1 的支持取决於系统装没装解码器，H.264 是唯一保底的。
+fn track_rank(track: &Value) -> (i64, i64) {
+    let id = track.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let codecid = track.get("codecid").and_then(|v| v.as_i64()).unwrap_or(0);
+    let codec_rank = match codecid {
+        7 => 3,  // avc1
+        12 => 2, // hevc
+        13 => 1, // av01
+        _ => 0,
+    };
+    (id, codec_rank)
+}
+
+/// 解析一次 playurl 回包。
+///
+/// `logged_in` 只用来给档位打「需登录 / 需大会员」的标记，不影响取流。
+fn parse_playurl(data: &Value, want_qn: i64, logged_in: bool) -> Value {
+    let quality = field_i64(data, "quality");
+    let mut videos: Vec<Value> = Vec::new();
+    let mut audios: Vec<Value> = Vec::new();
+    if let Some(dash) = data.get("dash") {
+        for item in dash
+            .get("video")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            if let Some(track) = dash_track(item) {
+                videos.push(track);
+            }
+        }
+        for item in dash
+            .get("audio")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            if let Some(track) = dash_track(item) {
+                audios.push(track);
+            }
+        }
+        // 杜比与 Hi-Res 是可选的嵌套结构（`dolby.audio[]` / `flac.audio{}`）。
+        for item in dash
+            .pointer("/dolby/audio")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            if let Some(track) = dash_track(item) {
+                audios.push(track);
+            }
+        }
+        if let Some(item) = dash.pointer("/flac/audio").filter(|v| v.is_object()) {
+            if let Some(track) = dash_track(item) {
+                audios.push(track);
+            }
+        }
+    }
+    // 主轨道在前：清晰度降序，同清晰度 H.264 优先；HDR 只在没有别的时出现。
+    videos.sort_by(|a, b| track_rank(b).cmp(&track_rank(a)));
+    let sdr: Vec<Value> = videos
+        .iter()
+        .filter(|t| t.get("hdr").and_then(|v| v.as_bool()) != Some(true))
+        .cloned()
+        .collect();
+    if !sdr.is_empty() {
+        videos = sdr;
+    }
+    audios.sort_by(|a, b| {
+        let key = |t: &Value| t.get("bandwidth").and_then(|v| v.as_i64()).unwrap_or(0);
+        key(b).cmp(&key(a))
+    });
+
+    let mut accept: Vec<Value> = Vec::new();
+    let descriptions = data
+        .get("accept_description")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for (idx, qn) in data
+        .get("accept_quality")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let Some(qn) = qn.as_i64() else { continue };
+        if accept.iter().any(|v| v.get("qn") == Some(&json!(qn))) {
+            continue;
+        }
+        let label = descriptions
+            .get(idx)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| quality_label(qn).to_string());
+        let available = videos.iter().any(|t| t.get("id") == Some(&json!(qn)));
+        accept.push(json!({
+            "qn": qn,
+            "label": label,
+            "need_login": !logged_in && qn >= 80 && !available,
+            "need_vip": qn >= 112 && !available,
+        }));
+    }
+
+    let durl = data
+        .get("durl")
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.first())
+        .filter(|entry| entry.get("url").and_then(|v| v.as_str()).is_some_and(|u| !u.trim().is_empty()));
+    let mp4 = match durl {
+        Some(entry) => {
+            let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let backups: Vec<String> = entry
+                .get("backup_url")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            json!({
+                "url": url,
+                "backup_urls": backups,
+                "size": field_i64(entry, "size"),
+                "length_ms": field_i64(entry, "length"),
+            })
+        }
+        None => Value::Null,
+    };
+
+    json!({
+        "quality": quality,
+        "quality_label": quality_label(quality),
+        "want_qn": want_qn,
+        "timelength_ms": field_i64(data, "timelength"),
+        "is_drm": data.get("is_drm").cloned().unwrap_or(json!(false)),
+        "accept": accept,
+        "dash": {
+            "duration_ms": data.pointer("/dash/duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000,
+            "videos": videos,
+            "audios": audios,
+        },
+        "mp4": mp4,
+    })
+}
+
+/// 清晰度码的中文名（接口没给 `accept_description` 时的兜底）。
+fn quality_label(qn: i64) -> &'static str {
+    match qn {
+        127 => "超高清 8K",
+        126 => "杜比视界",
+        125 => "真彩 HDR",
+        120 => "超清 4K",
+        116 => "高清 1080P60",
+        112 => "高清 1080P+",
+        80 => "高清 1080P",
+        74 => "高清 720P60",
+        64 => "高清 720P",
+        32 => "清晰 480P",
+        16 => "流畅 360P",
+        6 => "极速 240P",
+        _ => "未知清晰度",
+    }
+}
+
+/// `POST /api/bili/playurl` body: `{"bvid": "BV…", "cid": 123, "qn": 80, "mode": "auto"}`
+///
+/// 取流顺序（照参考实现，实测都成立）：
+/// 1. **未签名 + `try_look=1`**：访客也能拿到 DASH，qn=80 时回 1080P 的 12 条轨道；
+/// 2. 上一步没给 DASH 且**已登录**：走 `/x/player/wbi/playurl` 签名接口；
+/// 3. 还没有：退回**渐进式 MP4**（`fnval=1`），一个文件 + Range 就能播。
+///
+/// `mode: "mp4"` 直接跳到第 3 步：内置播放器只认 `<video src>`，渐进式 MP4 是
+/// 唯一零依赖能播的形态（DASH 要 MSE + 自己拼 init/media 分片，WebView2 里
+/// 没有一个能省的前提）。访客的 MP4 档位上限 720P（qn 被夹到 16..=64），
+/// 登录后 QN 80 会直接回 1080P 的单个 MP4。
+async fn playurl(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    let cid = int_of(&payload, "cid", 0);
+    if bvid.is_empty() || cid <= 0 {
+        return fail("缺少 bvid / cid（先用 /api/bili/video_detail 取 cid）");
+    }
+    let qn = match int_of(&payload, "qn", 80) {
+        q if q <= 0 => 80,
+        q => q,
+    };
+    let mp4_only = str_of(&payload, "mode") == "mp4";
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let logged_in = session.logged_in();
+    let referer = format!("{BASE_WEB}/video/{bvid}/");
+
+    let params = |fnval: &str, qn_value: i64, try_look: bool| -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        map.insert("bvid".into(), bvid.clone());
+        map.insert("cid".into(), cid.to_string());
+        map.insert("qn".into(), qn_value.to_string());
+        map.insert("fnval".into(), fnval.into());
+        map.insert("fnver".into(), "0".into());
+        map.insert("fourk".into(), "1".into());
+        // 带上它才会回 `volume.measured_i`（响度归一用），不带是 null。
+        map.insert("voice_balance".into(), "1".into());
+        if try_look {
+            map.insert("try_look".into(), "1".into());
+        }
+        map
+    };
+    let to_slice = params_slice;
+    let has_dash = |data: &Value| {
+        data.pointer("/dash/video")
+            .and_then(|v| v.as_array())
+            .is_some_and(|list| !list.is_empty())
+    };
+    let has_durl = |data: &Value| {
+        data.pointer("/durl/0/url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| !u.trim().is_empty())
+    };
+
+    let mut data: Option<Value> = None;
+    let mut last_error: Option<String> = None;
+
+    // 1) 未签名 try_look（访客高清 DASH）—— `mode:"mp4"` 时跳过。
+    if !mp4_only {
+        let unsigned = params("4048", qn.max(80), true);
+        match get_json_ref(
+            &http,
+            &query_url("/x/player/playurl", &to_slice(&unsigned)),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            Ok(body) => {
+                let code = envelope_code(&body);
+                if code == 0 {
+                    data = body.get("data").cloned();
+                } else {
+                    last_error = Some(code_text(code, &envelope_message(&body)));
+                }
+            }
+            Err(e) => last_error = Some(e.message),
+        }
+
+        // 2) 登录态签名接口
+        if logged_in && !data.as_ref().is_some_and(|d| has_dash(d)) {
+            match get_wbi(&http, "/x/player/wbi/playurl", params("4048", qn, false)).await {
+                Ok(body) => {
+                    if body.get("data").is_some_and(|d| has_dash(d)) {
+                        data = body.get("data").cloned();
+                    }
+                }
+                Err(e) => last_error = Some(e.message),
+            }
+        }
+    }
+
+    // 3) 渐进式 MP4 兜底（`mode:"mp4"` 时这是唯一一路）
+    if mp4_only
+        || !data
+            .as_ref()
+            .is_some_and(|d| has_dash(d) || has_durl(d))
+    {
+        let mp4_qn = if logged_in { qn } else { qn.clamp(16, 64) };
+        let mp4 = params("1", mp4_qn, !logged_in);
+        match get_json_ref(
+            &http,
+            &query_url("/x/player/playurl", &to_slice(&mp4)),
+            &cookie,
+            &referer,
+        )
+        .await
+        {
+            Ok(body) => {
+                let code = envelope_code(&body);
+                if code == 0 {
+                    data = body.get("data").cloned();
+                } else {
+                    last_error = Some(code_text(code, &envelope_message(&body)));
+                }
+            }
+            Err(e) => last_error = Some(e.message),
+        }
+    }
+
+    let Some(data) = data else {
+        return fail(last_error.unwrap_or_else(|| "B 站没有下发播放地址".to_string()));
+    };
+    let parsed = parse_playurl(&data, qn, logged_in);
+    if parsed.pointer("/mp4").is_none_or(|v| v.is_null())
+        && !parsed
+            .pointer("/dash/videos")
+            .and_then(|v| v.as_array())
+            .is_some_and(|list| !list.is_empty())
+    {
+        return fail("B 站没有下发可播放的流（可能是版权受限或大会员专享）");
+    }
+    ok(json!({
+        "success": true,
+        "bvid": bvid,
+        "cid": cid,
+        "logged_in": logged_in,
+        "stream_base": "/api/bili/stream?url=",
+        "play": parsed,
+    }))
+}
+
+/* ──────────────────────────── 弹幕（protobuf）──────────────────────────── */
+
+/// 弹幕分片是 6 分钟一段（参考实现 `dmSegmentSeconds = 360`）。
+const DM_SEGMENT_SECS: i64 = 360;
+/// 最多 60 段 = 6 小时，够任何正片。
+const DM_MAX_SEGMENTS: i64 = 60;
+/// 单段最多取 3000 条，避免开头弹幕爆掉的视频把后面挤没。
+const DM_MAX_PER_SEGMENT: usize = 3000;
+
+/// 该取几段弹幕（按视频时长向上取整，夹到 1..=60）。
+fn danmaku_segment_count(duration_secs: i64) -> i64 {
+    if duration_secs <= 0 {
+        return 1;
+    }
+    let count = (duration_secs + DM_SEGMENT_SECS - 1) / DM_SEGMENT_SECS;
+    count.clamp(1, DM_MAX_SEGMENTS)
+}
+
+/// 极简 protobuf 读取器（只够读弹幕，不引 `prost`）。
+struct ProtoReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProtoReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        ProtoReader { buf, pos: 0 }
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn read_varint(&mut self) -> Option<u64> {
+        let mut value: u64 = 0;
+        let mut shift = 0;
+        while self.pos < self.buf.len() {
+            let byte = self.buf[self.pos];
+            self.pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// 返回 `(field, wire)`；流结束回 `None`。
+    fn read_tag(&mut self) -> Option<(u64, u64)> {
+        let tag = self.read_varint()?;
+        Some((tag >> 3, tag & 0x7))
+    }
+
+    fn read_bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.read_varint()? as usize;
+        if len > self.buf.len().saturating_sub(self.pos) {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += len;
+        Some(&self.buf[start..self.pos])
+    }
+
+    fn skip(&mut self, wire: u64) -> Option<()> {
+        match wire {
+            0 => self.read_varint().map(|_| ()),
+            1 => {
+                if self.buf.len().saturating_sub(self.pos) < 8 {
+                    return None;
+                }
+                self.pos += 8;
+                Some(())
+            }
+            2 => self.read_bytes().map(|_| ()),
+            5 => {
+                if self.buf.len().saturating_sub(self.pos) < 4 {
+                    return None;
+                }
+                self.pos += 4;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 解析一段 `DmSegMobileReply`：
+///
+/// ```text
+/// message DmSegMobileReply { repeated DanmakuElem elems = 1; }
+/// message DanmakuElem {
+///   int64  id = 1; int32 progress = 2 (ms); int32 mode = 3;
+///   int32  fontsize = 4; uint32 color = 5 (0xRRGGBB);
+///   string midHash = 6; string content = 7; ...
+/// }
+/// ```
+///
+/// 容错原则：任何一条字段不合法就跳过那一条，不整段失败 —— 弹幕是锦上添花，
+/// 不能因为一条坏数据让整集没弹幕。
+fn parse_danmaku_segment(bytes: &[u8], limit: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut reader = ProtoReader::new(bytes);
+    while !reader.eof() {
+        let Some((field, wire)) = reader.read_tag() else {
+            break;
+        };
+        if field != 1 || wire != 2 {
+            if reader.skip(wire).is_none() {
+                break;
+            }
+            continue;
+        }
+        let Some(elem) = reader.read_bytes() else {
+            break;
+        };
+        if let Some(item) = parse_danmaku_elem(elem) {
+            out.push(item);
+            if limit > 0 && out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_danmaku_elem(bytes: &[u8]) -> Option<Value> {
+    let mut id: i64 = 0;
+    let mut at_ms: i64 = 0;
+    let mut mode: i64 = 1;
+    let mut color: i64 = 0xFF_FFFF;
+    let mut text = String::new();
+    let mut reader = ProtoReader::new(bytes);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        match field {
+            1 | 2 | 3 | 5 if wire == 0 => {
+                let value = reader.read_varint()? as i64;
+                match field {
+                    1 => id = value,
+                    2 => at_ms = value.max(0),
+                    3 => mode = value,
+                    _ => color = value,
+                }
+            }
+            7 if wire == 2 => {
+                let raw = reader.read_bytes()?;
+                text = String::from_utf8_lossy(raw).into_owned();
+            }
+            _ => reader.skip(wire)?,
+        }
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    // 反向滚动（6）在网页播放器里就是普通滚动；越界颜色（例如 255255255）回白。
+    if mode == 6 {
+        mode = 1;
+    }
+    if !(0..=0xFF_FFFF).contains(&color) {
+        color = 0xFF_FFFF;
+    }
+    Some(json!({
+        "id": id,
+        "at": at_ms as f64 / 1000.0,
+        "mode": mode,
+        "color": color,
+        "text": text,
+    }))
+}
+
+/// 同步取一段弹幕（1 基下标）。
+async fn fetch_danmaku_segment(
+    http: &reqwest::Client,
+    cid: i64,
+    index: i64,
+    cookie: &str,
+    referer: &str,
+) -> Result<Vec<Value>, FetchErr> {
+    let url = format!("{BASE_API}/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index={index}");
+    let bytes = get_bytes(http, &url, cookie, referer).await?;
+    Ok(parse_danmaku_segment(&bytes, DM_MAX_PER_SEGMENT))
+}
+
+/// `POST /api/bili/danmaku` body: `{"cid": 123, "duration": 197}`
+///
+/// 按 6 分钟分片并发取（最多 4 路并发），合并后按时间排序。
+async fn video_danmaku(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let cid = int_of(&payload, "cid", 0);
+    if cid <= 0 {
+        return fail("缺少 cid");
+    }
+    let duration = int_of(&payload, "duration", 0);
+    let segments = danmaku_segment_count(duration);
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    // 弹幕接口只认站根 Referer（参考实现 `defaultReferer`）。
+    let referer = format!("{BASE_WEB}/");
+
+    let tasks = futures_util::stream::iter((1..=segments).map(|index| {
+        let http = http.clone();
+        let cookie = cookie.clone();
+        let referer = referer.clone();
+        async move { fetch_danmaku_segment(&http, cid, index, &cookie, &referer).await }
+    }));
+    let results: Vec<Result<Vec<Value>, FetchErr>> = {
+        use futures_util::StreamExt as _;
+        tasks.buffer_unordered(4).collect().await
+    };
+
+    let mut items = Vec::new();
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+    for result in results {
+        match result {
+            Ok(mut list) => items.append(&mut list),
+            Err(e) => {
+                failed += 1;
+                first_error.get_or_insert(e.message);
+            }
+        }
+    }
+    if items.is_empty() {
+        if let Some(message) = first_error {
+            return fail(format!("弹幕取不到：{message}"));
+        }
+        return ok(json!({
+            "success": true,
+            "cid": cid,
+            "segments": segments,
+            "failed_segments": failed,
+            "count": 0,
+            "items": [],
+        }));
+    }
+    items.sort_by(|a, b| {
+        let key = |v: &Value| v.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ok(json!({
+        "success": true,
+        "cid": cid,
+        "segments": segments,
+        "failed_segments": failed,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
+/* ──────────────────────────────── 评论区 ──────────────────────────────── */
+
+/// 一条评论归一：只留前端要用的字段（含楼中楼预览）。
+fn comment_of(reply: &Value) -> Option<Value> {
+    let rpid = field_i64(reply, "rpid");
+    let message = reply
+        .pointer("/content/message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if rpid <= 0 || message.is_empty() {
+        return None;
+    }
+    let location = reply
+        .pointer("/reply_control/location")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // `location` 的真实形状是 `IP属地：上海`，去掉前缀只留地名；没有前缀就原样留着。
+    let location = location
+        .strip_prefix("IP属地：")
+        .unwrap_or(location.as_str())
+        .trim()
+        .to_string();
+    let mut pictures = Vec::new();
+    for pic in reply
+        .pointer("/content/pictures")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        if let Some(src) = pic.get("img_src").and_then(|v| v.as_str()) {
+            pictures.push(json!({
+                "url": src.trim_start_matches("//"),
+                "width": field_i64(pic, "img_width"),
+                "height": field_i64(pic, "img_height"),
+            }));
+        }
+    }
+    let mut previews = Vec::new();
+    for sub in reply
+        .get("replies")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        if let Some(item) = comment_of(sub) {
+            previews.push(item);
+        }
+    }
+    Some(json!({
+        "rpid": rpid,
+        "mid": field_i64(reply, "mid"),
+        "author": reply.pointer("/member/uname").and_then(|v| v.as_str()).unwrap_or("").trim(),
+        "avatar": reply.pointer("/member/avatar").and_then(|v| v.as_str()).unwrap_or(""),
+        "level": field_i64(reply.pointer("/member/level_info").unwrap_or(&Value::Null), "current_level"),
+        "vip": reply.pointer("/member/vip/vipStatus").and_then(|v| v.as_i64()).unwrap_or(0) == 1,
+        "likes": field_i64(reply, "like"),
+        "liked": field_i64(reply, "action") == 1,
+        "reply_count": field_i64(reply, "rcount"),
+        "created": field_i64(reply, "ctime"),
+        "location": location,
+        "message": message,
+        "pictures": pictures,
+        "preview_replies": previews,
+    }))
+}
+
+/// `POST /api/bili/comments` body: `{"aid": 123, "mode": 3, "offset": ""}`
+///
+/// ★ 实测未签名的 `/x/v2/reply/main` 访客能打（`code:0`，带 `pagination_str`），
+/// 而签名的 `/x/v2/reply/wbi/main` 对访客回 `-403`。所以这里走未签名版，
+/// `pagination_str` 必须是 **紧凑 JSON**（`{"offset":""}`），带空格会被回 `-404`。
+async fn comments(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    if aid <= 0 {
+        return fail("缺少 aid（先用 /api/bili/video_detail 取）");
+    }
+    let mode = match int_of(&payload, "mode", 3) {
+        2 => 2,
+        _ => 3,
+    };
+    let offset = str_of(&payload, "offset");
+    let pagination = json!({ "offset": offset }).to_string();
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = format!(
+        "{BASE_API}/x/v2/reply/main?type=1&oid={aid}&mode={mode}&plat=1&web_location=1315875&pagination_str={}",
+        urlencoding::encode(&pagination)
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let cursor = body.pointer("/data/cursor").cloned().unwrap_or_else(|| json!({}));
+    let mut items = Vec::new();
+    if offset.is_empty() {
+        for reply in body
+            .pointer("/data/top_replies")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            if let Some(mut item) = comment_of(reply) {
+                item["pinned"] = json!(true);
+                items.push(item);
+            }
+        }
+    }
+    for reply in body
+        .pointer("/data/replies")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        if let Some(item) = comment_of(reply) {
+            items.push(item);
+        }
+    }
+    let next_offset = cursor
+        .pointer("/pagination_reply/next_offset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_end = cursor.get("is_end").and_then(|v| v.as_bool()).unwrap_or(true);
+    let total = field_i64(&cursor, "all_count");
+    ok(json!({
+        "success": true,
+        "items": items,
+        "next_offset": if is_end { "" } else { next_offset.as_str() },
+        "has_more": !is_end && !next_offset.is_empty(),
+        "total": total,
+        "mode": mode,
+    }))
+}
+
+/// `POST /api/bili/related` body: `{"bvid": "BV…"}`
+async fn related(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let bvid = str_of(&payload, "bvid");
+    if bvid.is_empty() {
+        return fail("缺少 bvid");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url("/x/web-interface/archive/related", &[("bvid", bvid.clone())]);
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/video/{bvid}/"))
+        .await
+    {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let items = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    ok(json!({ "success": true, "videos": videos_of(&items) }))
+}
+
+/* ───────────────────────────── 视频流代理 ───────────────────────────── */
+
+/// `GET /api/bili/stream?url=<播放地址>` —— 透传字节流，只补 `Referer`。
+///
+/// ★ 为什么不用 `/api/media/proxy`：那条路会把每段 Range **夹到 4 MB**、
+/// 对图片做缩放、还会在失败时按抖音 ratio 降档重签 —— 对 B 站 fMP4/MP4 来说，
+/// 夹 Range 会让播放器每 4 MB 断开重连，拖动进度直接卡死。这里只做三件事：
+/// 补 `Referer`（不带会被回 403）、透传 `Range`、把字节流原样吐出去。
+async fn stream(
+    State(state): State<SharedState>,
+    axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(url) = query
+        .get("url")
+        .map(|s| s.trim().to_string())
+        .filter(|u| !u.is_empty())
+    else {
+        return fail("缺少 url 参数");
+    };
+    if let Err(message) = stream_target(&url) {
+        return Json(json!({ "success": false, "message": message })).into_response();
+    }
+    let http = state.http_client().await;
+    let mut req = http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, UA)
+        .header(reqwest::header::REFERER, format!("{BASE_WEB}/"))
+        .header(reqwest::header::ACCEPT, "*/*");
+    if let Some(range) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        req = req.header(reqwest::header::RANGE, range);
+    }
+    let upstream = match req.timeout(Duration::from_secs(30)).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return fail(format!("视频流上游请求失败：{e}"));
+        }
+    };
+    let status = axum::http::StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    // 只透传与字节范围/类型相关的头，其余（Cookie、CORS 私有头）一律不要。
+    let passthrough = [
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::header::CONTENT_RANGE,
+        axum::http::header::ACCEPT_RANGES,
+        axum::http::header::LAST_MODIFIED,
+        axum::http::header::ETAG,
+    ];
+    let mut builder = Response::builder().status(status);
+    for name in passthrough {
+        if let Some(value) = upstream.headers().get(name.clone()) {
+            builder = builder.header(name, value.clone());
+        }
+    }
+    let body = axum::body::Body::from_stream(upstream.bytes_stream());
+    match builder.body(body) {
+        Ok(resp) => resp,
+        Err(_) => fail("构造视频流回包失败"),
+    }
+}
+
 /* ────────────────────────────── 单测 ────────────────────────────── */
 
 #[cfg(test)]
@@ -1273,8 +2440,7 @@ mod tests {
 
     /// 降级结果要去重、补齐合集条目缺失的作者 mid、最多 20 条。
     #[test]
-    fn normalize_guest_videos_dedupes_and_fills_author() {
-        // 合集条目真实形状（2026-12-14 实测）：没有 owner，只有 stat.view/danmaku。
+    fn normalize_guest_videos_dedupes_and_fills_author() {        // 合集条目真实形状（2026-12-14 实测）：没有 owner，只有 stat.view/danmaku。
         let archive = json!({
             "aid": 117320588531711u64,
             "bvid": "BV18fhb65EGs",
@@ -1306,5 +2472,325 @@ mod tests {
         assert_eq!(videos[1]["author"]["mid"], 546195);
         assert_eq!(videos[1]["author"]["name"], "");
         assert_eq!(videos[1]["statistics"]["play"], 5088180u64);
+    }
+
+    /* ── 播放 / 弹幕 / 评论 ── */
+
+    /// 播放地址会落在 `bilivideo.cn:8082` / `mountaintoys.cn:4483` 上：
+    /// 所以端口必须放开，但域名后缀与 IP 字面量仍然要挡。
+    #[test]
+    fn stream_target_allows_cdn_ports_but_not_foreign_hosts() {
+        for ok in [
+            "https://upos-sz-mirrorcoso1.bilivideo.com/upgcxcode/1.mp4?e=1",
+            "https://xy221x236x17x202xy.mcdn.bilivideo.cn:8082/v1/resource/a.m4s",
+            "https://b-baaad67mq03az5cwy5fxglsy0c.edge.mountaintoys.cn:4483/upgcxcode/1.m4s",
+            "https://i0.hdslb.com/bfs/archive/a.jpg",
+        ] {
+            assert!(stream_target(ok).is_ok(), "应当放行：{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:39143/api/config",
+            "http://localhost:8080/a.mp4",
+            "https://evil-bilivideo.com/a.mp4",
+            "https://bilivideo.com.evil.tld/a.mp4",
+            "https://example.com/a.mp4",
+            "file:///etc/passwd",
+            "https://user:pw@bilivideo.com/a.mp4",
+        ] {
+            assert!(stream_target(bad).is_err(), "必须拒绝：{bad}");
+        }
+    }
+
+    /// 弹幕段数按 6 分钟向上取整，夹在 1..=60。
+    #[test]
+    fn danmaku_segment_count_rounds_up_and_clamps() {
+        assert_eq!(danmaku_segment_count(0), 1, "时长未知也要取 1 段");
+        assert_eq!(danmaku_segment_count(1), 1);
+        assert_eq!(danmaku_segment_count(360), 1, "正好 6 分钟只要 1 段");
+        assert_eq!(danmaku_segment_count(361), 2);
+        assert_eq!(danmaku_segment_count(197), 1);
+        assert_eq!(danmaku_segment_count(10 * 3600), DM_MAX_SEGMENTS, "6 小时封顶");
+    }
+
+    /// 手搓一条 `DanmakuElem`（字段号见 `parse_danmaku_segment` 的注释）。
+    fn dm_elem(id: u64, at_ms: u64, mode: u64, color: u64, text: &str) -> Vec<u8> {
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(byte);
+                    return out;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        let mut body = Vec::new();
+        for (field, value) in [(1u64, id), (2, at_ms), (3, mode), (5, color)] {
+            body.extend(varint(field << 3)); // wire type 0
+            body.extend(varint(value));
+        }
+        body.extend(varint((7 << 3) | 2)); // content, wire type 2
+        body.extend(varint(text.len() as u64));
+        body.extend(text.as_bytes());
+        let mut out = varint((1 << 3) | 2); // elems, wire type 2
+        out.extend(varint(body.len() as u64));
+        out.extend(body);
+        out
+    }
+
+    /// 弹幕分片解析：毫秒转秒、反向滚动并成滚动、越界颜色回白、空文本丢掉。
+    #[test]
+    fn parse_danmaku_segment_decodes_elems_and_fixes_modes() {
+        let mut bytes = dm_elem(11, 1500, 1, 0xFFFFFF, "普通弹幕");
+        bytes.extend(dm_elem(12, 72_000, 6, 255_255_255, "反向滚动"));
+        bytes.extend(dm_elem(13, 3000, 5, 0x00_00_00, "  ")); // 空文本：整条丢弃
+        let items = parse_danmaku_segment(&bytes, DM_MAX_PER_SEGMENT);
+        assert_eq!(items.len(), 2, "空文本那条要被丢掉");
+        assert_eq!(items[0]["id"], 11);
+        assert_eq!(items[0]["at"], 1.5);
+        assert_eq!(items[0]["text"], "普通弹幕");
+        assert_eq!(items[0]["color"], 16_777_215);
+        assert_eq!(items[1]["mode"], 1, "反向滚动(6)归一成滚动(1)");
+        assert_eq!(items[1]["color"], 16_777_215, "越界颜色回白");
+
+        // limit 生效；截断的字节串不能 panic，只返回能读出来的那部分。
+        assert_eq!(parse_danmaku_segment(&bytes, 1).len(), 1);
+        assert!(parse_danmaku_segment(&[], 10).is_empty());
+        assert!(parse_danmaku_segment(&[0x0a, 0xff], 10).is_empty());
+        // 砍掉最后一条（空文本那条）的全部 3 个字节：前两条照样读得出来。
+        assert_eq!(parse_danmaku_segment(&bytes[..bytes.len() - 3], 10).len(), 2);
+
+        // 未知字段（wire type 0/5 都要能跳过）不能把整段搞崩。
+        let mut with_extra = Vec::new();
+        with_extra.extend([(9u8 << 3) | 0, 42]); // 字段 9，varint
+        with_extra.extend(dm_elem(21, 0, 1, 0x123456, "带未知字段"));
+        with_extra.extend([(10u8 << 3) | 5, 1, 2, 3, 4]); // 字段 10，定长 4 字节
+        let items = parse_danmaku_segment(&with_extra, 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["text"], "带未知字段");
+        assert_eq!(items[0]["color"], 0x123456);
+    }
+
+    /// DASH 轨道：`SegmentBase` 与 `segment_base` 两种拼写都要认，备份地址保留。
+    #[test]
+    fn dash_track_reads_both_segment_spellings() {
+        let camel = json!({
+            "id": 80, "codecid": 7, "codecs": "avc1.640033",
+            "width": 1920, "height": 1080, "frameRate": "30.000", "bandwidth": 900000,
+            "baseUrl": "https://a.bilivideo.com/v.m4s",
+            "backupUrl": ["https://b.bilivideo.com/v.m4s"],
+            "SegmentBase": { "Initialization": "0-934", "indexRange": "935-1454" }
+        });
+        let t = dash_track(&camel).expect("完整轨道必须能解析");
+        assert_eq!(t["id"], 80);
+        assert_eq!(t["init_range"], "0-934");
+        assert_eq!(t["index_range"], "935-1454");
+        assert_eq!(t["urls"].as_array().unwrap().len(), 2);
+        assert_eq!(t["urls"][1], "https://b.bilivideo.com/v.m4s");
+        assert_eq!(t["hdr"], false);
+
+        let snake = json!({
+            "id": 125, "base_url": "https://a.bilivideo.com/h.m4s",
+            "segment_base": { "initialization": "0-10", "index_range": "11-20" }
+        });
+        let t = dash_track(&snake).expect("下划线拼写也要认");
+        assert_eq!(t["init_range"], "0-10");
+        assert_eq!(t["index_range"], "11-20");
+        assert_eq!(t["hdr"], true, "125 是真彩 HDR");
+
+        assert!(dash_track(&json!({ "id": 80 })).is_none(), "没有 baseUrl 的轨道要丢");
+    }
+
+    /// playurl 解析：清晰度降序、同清晰度 H.264 优先、有 SDR 就不留 HDR、
+    /// MP4 兜底地址保留 backups。
+    #[test]
+    fn parse_playurl_ranks_tracks_and_reports_accept() {
+        let data = json!({
+            "quality": 64,
+            "timelength": 196010,
+            "accept_quality": [112, 80, 64, 16],
+            "accept_description": ["高清 1080P+", "高清 1080P", "高清 720P", "流畅 360P"],
+            "dash": {
+                "duration": 197,
+                "video": [
+                    { "id": 80, "codecid": 12, "baseUrl": "https://a/v80h.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } },
+                    { "id": 80, "codecid": 7, "baseUrl": "https://a/v80a.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } },
+                    { "id": 125, "codecid": 12, "baseUrl": "https://a/vhdr.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } },
+                    { "id": 16, "codecid": 13, "baseUrl": "https://a/v16av1.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } }
+                ],
+                "audio": [
+                    { "id": 30216, "bandwidth": 65746, "baseUrl": "https://a/a64.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } },
+                    { "id": 30280, "bandwidth": 203281, "baseUrl": "https://a/a128.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } }
+                ],
+                "dolby": { "audio": [
+                    { "id": 30250, "bandwidth": 448000, "baseUrl": "https://a/dolby.m4s",
+                      "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" } }
+                ] },
+                "flac": { "audio": {
+                    "id": 30251, "bandwidth": 900000, "baseUrl": "https://a/flac.m4s",
+                    "SegmentBase": { "Initialization": "0-1", "indexRange": "2-3" }
+                } }
+            }
+        });
+        let play = parse_playurl(&data, 80, false);
+        let videos = play.pointer("/dash/videos").unwrap().as_array().unwrap();
+        assert_eq!(videos.len(), 3, "HDR 那条在有 SDR 时要去掉");
+        assert_eq!(videos[0]["codecid"], 7, "1080P 里 H.264 排第一");
+        assert_eq!(videos[0]["urls"][0], "https://a/v80a.m4s");
+        assert_eq!(videos[1]["codecid"], 12, "同清晰度的 HEVC 排第二");
+        assert_eq!(videos[2]["id"], 16);
+        let audios = play.pointer("/dash/audios").unwrap().as_array().unwrap();
+        assert_eq!(audios[0]["bandwidth"], 900000, "音频按码率降序");
+        assert_eq!(play.pointer("/dash/duration_ms").unwrap(), 197000);
+
+        // 访客：没下发 112 的轨道 → need_login（112 同时 need_vip）。
+        let accept = play.get("accept").unwrap().as_array().unwrap();
+        assert_eq!(accept.len(), 4);
+        assert_eq!(accept[0]["qn"], 112);
+        assert_eq!(accept[0]["label"], "高清 1080P+");
+        assert_eq!(accept[1]["need_login"], false, "80 有流就不标需登录");
+        assert_eq!(accept[0]["need_login"], true);
+        assert_eq!(accept[0]["need_vip"], true);
+        assert_eq!(play["quality_label"], "高清 720P");
+        assert!(play.get("mp4").unwrap().is_null(), "DASH 时没有 MP4");
+
+        // 渐进式 MP4 回包：没有 dash，只有 durl。
+        let mp4 = json!({
+            "quality": 64,
+            "durl": [{
+                "url": "https://a/v.mp4",
+                "backup_url": ["https://b/v.mp4"],
+                "size": 30309178,
+                "length": 196010
+            }]
+        });
+        let play = parse_playurl(&mp4, 64, true);
+        assert_eq!(play.pointer("/mp4/url").unwrap(), "https://a/v.mp4");
+        assert_eq!(play.pointer("/mp4/backup_urls/0").unwrap(), "https://b/v.mp4");
+        assert_eq!(play.pointer("/mp4/size").unwrap(), 30309178);
+        assert!(
+            play.pointer("/dash/videos").unwrap().as_array().unwrap().is_empty(),
+            "MP4 回包没有 DASH 轨道"
+        );
+    }
+
+    /// 详情归一：分 P 序号兜底、合集条目过滤掉没 bvid 的、封面补协议。
+    #[test]
+    fn detail_of_collects_pages_and_season_episodes() {
+        let data = json!({
+            "bvid": "BV1xx411c7mD",
+            "aid": 117778673638862i64,
+            "cid": 44418270847i64,
+            "title": "主标题",
+            "pic": "//i0.hdslb.com/a.jpg",
+            "duration": 197,
+            "videos": 2,
+            "owner": { "mid": 546195, "name": "UP", "face": "" },
+            "stat": { "view": 100, "like": 5, "danmaku": 7 },
+            "pages": [
+                { "cid": 111, "page": 1, "part": " P1 ", "duration": 100,
+                  "dimension": { "width": 1920, "height": 1080 } },
+                { "cid": 222, "page": 0, "part": "P2", "duration": 97 }
+            ],
+            "ugc_season": {
+                "id": 999,
+                "title": " 合集 ",
+                "sections": [ { "episodes": [
+                    { "aid": 1, "bvid": "BV1aa", "cid": 333, "title": " E1 ",
+                      "arc": { "pic": "//i1.hdslb.com/e1.jpg", "duration": 60 } },
+                    { "aid": 2, "bvid": "", "cid": 444, "title": "没 bvid" }
+                ] } ]
+            }
+        });
+        let detail = detail_of(&data);
+        assert_eq!(detail["video"]["aid"], 117778673638862i64);
+        assert_eq!(detail["video"]["cid"], 44418270847i64);
+        assert_eq!(detail["video"]["cover_url"], "https://i0.hdslb.com/a.jpg");
+        let pages = detail["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0]["part"], "P1");
+        assert_eq!(pages[0]["width"], 1920);
+        assert_eq!(pages[1]["index"], 2, "page 缺省时用下标 + 1");
+        assert_eq!(pages[1]["width"], 0, "没有 dimension 就是 0，不是 null");
+        let season = &detail["season"];
+        assert_eq!(season["id"], 999);
+        assert_eq!(season["title"], "合集");
+        let eps = season["episodes"].as_array().unwrap();
+        assert_eq!(eps.len(), 1, "没 bvid 的剧集要滤掉");
+        assert_eq!(eps[0]["cover_url"], "https://i1.hdslb.com/e1.jpg");
+        assert_eq!(eps[0]["title"], "E1");
+
+        // 没有合集时 season 是 null（前端据此不画合集区）。
+        let plain = json!({ "bvid": "BV1bb", "title": "无合集" });
+        assert!(detail_of(&plain)["season"].is_null());
+    }
+
+    /// 评论归一：`IP属地：` 前缀去掉、楼中楼只留合法条目、图片补协议。
+    #[test]
+    fn comment_of_strips_location_prefix_and_keeps_previews() {
+        let reply = json!({
+            "rpid": 323137534129i64,
+            "mid": 229811290,
+            "ctime": 1797222886,
+            "like": 732,
+            "action": 1,
+            "rcount": 2,
+            "member": {
+                "uname": " 鹈鹕不吃鱼u ",
+                "avatar": "https://i1.hdslb.com/bfs/face/a.jpg",
+                "level_info": { "current_level": 6 },
+                "vip": { "vipStatus": 1 }
+            },
+            "content": {
+                "message": "  说得好  ",
+                "pictures": [ { "img_src": "//i0.hdslb.com/p.jpg", "img_width": 100, "img_height": 200 } ]
+            },
+            "reply_control": { "location": "IP属地：上海" },
+            "replies": [
+                { "rpid": 1, "mid": 2, "content": { "message": "楼中楼" },
+                  "member": { "uname": "B" } },
+                { "rpid": 0, "content": { "message": "没有 rpid 的脏数据" } },
+                { "rpid": 3, "content": { "message": "   " } }
+            ]
+        });
+        let c = comment_of(&reply).expect("合法评论必须留下");
+        assert_eq!(c["author"], "鹈鹕不吃鱼u");
+        assert_eq!(c["level"], 6);
+        assert_eq!(c["vip"], true);
+        assert_eq!(c["liked"], true);
+        assert_eq!(c["location"], "上海");
+        assert_eq!(c["message"], "说得好");
+        assert_eq!(c["pictures"][0]["url"], "i0.hdslb.com/p.jpg");
+        let previews = c["preview_replies"].as_array().unwrap();
+        assert_eq!(previews.len(), 1, "只有一条楼中楼合法");
+        assert_eq!(previews[0]["message"], "楼中楼");
+
+        // 没有 `IP属地：` 前缀的地点原样保留。
+        let plain = json!({
+            "rpid": 9, "content": { "message": "x" },
+            "reply_control": { "location": "北京" }
+        });
+        assert_eq!(comment_of(&plain).unwrap()["location"], "北京");
+        assert!(comment_of(&json!({ "rpid": 1, "content": { "message": "  " } })).is_none());
+        assert!(comment_of(&json!({ "rpid": 0, "content": { "message": "有正文" } })).is_none());
+    }
+
+    /// 未知清晰度要有兜底文案，常见档位逐一对上官方叫法。
+    #[test]
+    fn quality_label_covers_known_tiers() {
+        assert_eq!(quality_label(80), "高清 1080P");
+        assert_eq!(quality_label(64), "高清 720P");
+        assert_eq!(quality_label(32), "清晰 480P");
+        assert_eq!(quality_label(16), "流畅 360P");
+        assert_eq!(quality_label(125), "真彩 HDR");
+        assert_eq!(quality_label(0), "未知清晰度");
     }
 }

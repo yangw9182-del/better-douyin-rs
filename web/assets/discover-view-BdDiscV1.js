@@ -33,8 +33,10 @@
  *     WebView 采 Cookie —— B 站不需要页面上下文；
  *   · 未登录也能用（访客 buvid），空间完整投稿被风控时后端降级到「置顶 + 合集」，
  *     回包带 `degraded`，这里必须把提示显示出来，不能假装那就是全部；
- *   · 播放交给系统浏览器（见 `openExternal`）—— 抖音播放器只认 `aweme_id` 那套
- *     结构，B 站是 DASH + 另一套签名，硬塞进去只会得到黑屏。
+ *   · 播放走**内置播放页**（`BiliPlayer`）：后端 `playurl` 取**渐进式 MP4**
+ *     （访客 720P / 登录 1080P），一个 `<video src>` 就能播；DASH 要靠 MSE 自己
+ *     拼 init + media 分片，WebView2 里没有能省的前提，所以不走。内置播不了时
+ *     播放页里有「在浏览器打开」兜底（`openExternal`）。
  *
  * ## 复用了什么（全部来自 `./index-B4PgFG0T.js` 的导出）
  *
@@ -348,6 +350,44 @@ const S = {
   error: { marginBottom: "12px", fontSize: "0.78rem", color: "var(--color-danger, #e5484d)" },
   hint: { fontSize: "0.78rem", color: "var(--color-text-muted)", padding: "16px 0" },
   footer: { display: "flex", justifyContent: "center", marginTop: "16px" },
+  /* ── B 站播放页 ── */
+  stage: { display: "flex", gap: "16px", alignItems: "flex-start", flexWrap: "wrap" },
+  playerCol: { flex: "1 1 560px", minWidth: "320px", display: "flex", flexDirection: "column", gap: "10px" },
+  playerBox: {
+    position: "relative",
+    borderRadius: "var(--radius-md)",
+    overflow: "hidden",
+    background: "#000",
+  },
+  video: { width: "100%", display: "block", aspectRatio: "16 / 9", background: "#000" },
+  dmLayer: { position: "absolute", inset: 0, pointerEvents: "none", overflow: "hidden" },
+  sideCol: { flex: "0 0 360px", minWidth: "280px", display: "flex", flexDirection: "column", gap: "12px" },
+  panel: {
+    borderRadius: "var(--radius-md)",
+    border: "1px solid var(--color-border)",
+    background: "var(--color-surface-solid)",
+    padding: "10px 12px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  },
+  panelTitle: { fontSize: "0.8rem", fontWeight: 700, color: "var(--color-text)" },
+  commentRow: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "3px",
+    padding: "7px 0",
+    borderTop: "1px solid var(--color-border)",
+  },
+  commentHead: {
+    display: "flex",
+    alignItems: "center",
+    gap: "6px",
+    fontSize: "0.72rem",
+    color: "var(--color-text-muted)",
+  },
+  commentBody: { fontSize: "0.78rem", color: "var(--color-text)", lineHeight: 1.5, whiteSpace: "pre-wrap" },
+  epRow: { display: "flex", flexWrap: "wrap", gap: "6px" },
 };
 
 function TabButton({ active, onClick, children }) {
@@ -468,9 +508,9 @@ function LiveCard({ room, onOpen }) {
 /**
  * 用系统浏览器打开外部地址。
  *
- * 抖音的播放器浮层只认抖音的作品结构（`aweme_id` + 媒体地址），B 站的分片要
- * DASH + 另一套签名，硬塞进去只会得到一块黑屏。所以 B 站这边先把「看视频」
- * 老实交给浏览器；等 `playurl` 那套下沉到后端再换成本地播放。
+ * 现在只在两个地方用：扫码失败时把 `qr.url` 交给浏览器、内置播放页右上角的
+ * 「在浏览器打开」。抖音那个播放器浮层只认抖音的作品结构（`aweme_id` + 媒体
+ * 地址），B 站的 MP4/DASH 塞不进去，所以 B 站的播放是自带的 `BiliPlayer`。
  *
  * 三级回落与 index chunk 里的 `Zg()` 一致：Rust 外壳注入的 pywebview 兼容
  * API → `window.open`（`--headless` 下浏览器里就是这么用）。
@@ -582,6 +622,479 @@ function BiliGrid({ videos, onOpen, onMore, hasMore, busy }) {
   );
 }
 
+/* ───────────────────── B 站播放页（内置播放 + 弹幕 + 评论）───────────────────── */
+
+/** 一条弹幕从右边缘滑到左边缘用的秒数（B 站网页版约 8 秒）。 */
+const DM_DURATION = 8;
+/** 弹幕轨道数：每轨 24px，12 轨正好铺满 16:9 画面的上半部分。 */
+const DM_LANES = 12;
+
+/**
+ * 弹幕引擎：**命令式**驱动，不进 React 的渲染循环。
+ *
+ * 为什么不 use state：`currentTime` 每秒变 60 次，用 `onTimeUpdate` + setState
+ * 会让整个播放页每秒重渲数十次（评论区、相关推荐一起重渲）。这里只渲染一个
+ * 空的容器 div，弹幕节点由 `requestAnimationFrame` 直接改 `transform`，
+ * 一条弹幕的生命周期内 React 完全不参与。
+ *
+ * 处理了三种真实场景：
+ * - **拖进度条**（前跳超过 5 秒 / 后跳 1 秒以上）：清屏并把游标重新定到 `t`，
+ *   否则会把中间所有弹幕一次性倒出来；
+ * - **开场涌出**：只补最近 1 秒内的弹幕，早于此的不补，避免一开播糊屏；
+ * - **弹幕失败**：`items` 为空时容器就是空的，不影响视频播放。
+ */
+function useDanmaku(videoRef, boxRef, items, enabled) {
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box || !enabled) return undefined;
+    const live = new Map();
+    let cursor = 0;
+    let lane = 0;
+    let last = -1;
+    let seqNo = 0;
+    let raf = 0;
+
+    const clear = () => {
+      for (const node of live.values()) node.el.remove();
+      live.clear();
+    };
+    // 把游标定到「第一条 at >= t 的弹幕」。
+    const seekTo = (t) => {
+      clear();
+      cursor = 0;
+      while (cursor < items.length && items[cursor].at < t) cursor += 1;
+    };
+    const spawn = (item) => {
+      const el = document.createElement("div");
+      el.textContent = String(item.text || "");
+      const color = Number(item.color);
+      el.style.cssText = [
+        "position:absolute",
+        "left:0",
+        "top:" + (6 + (lane % DM_LANES) * 24) + "px",
+        "white-space:pre",
+        "font-size:15px",
+        "font-weight:700",
+        "line-height:1.2",
+        "pointer-events:none",
+        "will-change:transform",
+        "text-shadow:0 0 2px #000,0 0 2px #000",
+        "color:#" + (Number.isFinite(color) && color >= 0 && color <= 0xffffff ? color : 0xffffff).toString(16).padStart(6, "0"),
+      ].join(";");
+      box.appendChild(el);
+      lane += 1;
+      seqNo += 1;
+      live.set(seqNo, { el, at: Number(item.at) || 0, width: el.offsetWidth || 220 });
+    };
+
+    const tick = () => {
+      const video = videoRef.current;
+      const t = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      if (t < last - 1 || t > last + 5) seekTo(t);
+      if (t !== last) {
+        while (cursor < items.length && items[cursor].at <= t) {
+          if (t - items[cursor].at <= 1) spawn(items[cursor]);
+          cursor += 1;
+        }
+        last = t;
+      }
+      const width = box.clientWidth || 0;
+      for (const [key, node] of live) {
+        const progress = (t - node.at) / DM_DURATION;
+        if (progress < 0 || progress > 1.05) {
+          node.el.remove();
+          live.delete(key);
+          continue;
+        }
+        // 从右边缘（x = width）走到完全移出左侧（x = -width）。
+        node.el.style.transform = `translateX(${Math.round(width - progress * (width + node.width))}px)`;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      clear();
+    };
+  }, [videoRef, boxRef, items, enabled]);
+}
+
+/** 秒数 → `mm:ss`（超过 1 小时用 `h:mm:ss`）。 */
+function clockText(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = String(total % 60).padStart(2, "0");
+  if (hours > 0) return `${hours}:${String(minutes).padStart(2, "0")}:${rest}`;
+  return `${minutes}:${rest}`;
+}
+
+/**
+ * B 站播放页：视频 + 弹幕 + 评论 + 分 P/合集 + 相关推荐。
+ *
+ * 消费的接口：
+ *   `/api/bili/video_detail`（未签名，访客可用）
+ *   `/api/bili/playurl`      （`mode:"mp4"`：渐进式 MP4，`<video src>` 直接播）
+ *   `/api/bili/danmaku`      （6 分钟一段的 protobuf 分片，后端已合并排序）
+ *   `/api/bili/comments`     （未签名 `/x/v2/reply/main`，`pagination_str` 翻页）
+ *   `/api/bili/related`
+ *
+ * ★ 为什么是 MP4 而不是 DASH：DASH 是「init 分片 + media 分片」的 fMP4，要靠
+ * MSE 自己拼（`SourceBuffer` + `SegmentBase` 的字节区间），WebView2 里没有
+ * 一个能省的前提。而 B 站对访客也下发 `fnval=1` 的渐进式 MP4（720P 上限），
+ * 登录后 qn=80 直接回 1080P 单文件 —— 一个 `<video src>` + Range 就够，
+ * 所以 `mode:"mp4"` 是内置播放器的默认路径。
+ */
+function BiliPlayer({ bvid, onBack, onLog }) {
+  const [curBvid, setCurBvid] = useState(bvid);
+  const [detail, setDetail] = useState(null);
+  const [play, setPlay] = useState(null);
+  const [cid, setCid] = useState(0);
+  const [qn, setQn] = useState(0);
+  const [danmaku, setDanmaku] = useState([]);
+  const [danmakuOn, setDanmakuOn] = useState(true);
+  const [comments, setComments] = useState({ items: [], offset: "", hasMore: false, total: 0 });
+  const [related, setRelated] = useState([]);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const videoRef = useRef(null);
+  const boxRef = useRef(null);
+  const backupRef = useRef(0);
+  useDanmaku(videoRef, boxRef, danmaku, danmakuOn);
+
+  const fail = useCallback(
+    (err) => {
+      const message = err && err.message ? err.message : String(err);
+      setError(message);
+      if (onLog) onLog(`B 站播放：${message.slice(0, 80)}`, "error");
+    },
+    [onLog],
+  );
+
+  // 1) 详情（含 cid、分 P、合集）—— 换 bvid 就整页重来。
+  useEffect(() => {
+    let alive = true;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    setDetail(null);
+    setPlay(null);
+    setDanmaku([]);
+    setRelated([]);
+    setComments({ items: [], offset: "", hasMore: false, total: 0 });
+    backupRef.current = 0;
+    postJson("/api/bili/video_detail", { bvid: curBvid })
+      .then((data) => {
+        if (!alive) return;
+        const info = data.detail || null;
+        const pages = (info && info.pages) || [];
+        setDetail(info);
+        setCid(Number(data.cid || (pages[0] && pages[0].cid) || 0));
+        setQn(0);
+        setBusy(false);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setBusy(false);
+        fail(err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid, fail]);
+
+  // 2) 播放地址（换分 P / 换清晰度都重取）。
+  useEffect(() => {
+    if (!cid) return undefined;
+    let alive = true;
+    setPlay(null);
+    const body = { bvid: curBvid, cid, mode: "mp4" };
+    if (qn > 0) body.qn = qn;
+    postJson("/api/bili/playurl", body)
+      .then((data) => {
+        if (alive) setPlay(data.play || null);
+      })
+      .catch((err) => {
+        if (alive) fail(err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid, cid, qn, fail]);
+
+  // 3) 弹幕：失败不报错（没弹幕也能看）。
+  useEffect(() => {
+    if (!cid) return undefined;
+    let alive = true;
+    const duration = Number((detail && detail.video && detail.video.duration) || 0);
+    postJson("/api/bili/danmaku", { cid, duration })
+      .then((data) => {
+        if (!alive) return;
+        const list = Array.isArray(data.items) ? data.items : [];
+        setDanmaku(list);
+        if (onLog) onLog(`B 站弹幕：${list.length} 条（${data.segments || 1} 段）`, "info");
+      })
+      .catch(() => {
+        if (alive) setDanmaku([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cid, detail, onLog]);
+
+  const aid = detail && detail.video ? Number(detail.video.aid) || 0 : 0;
+
+  const loadComments = useCallback(
+    async (offset, append) => {
+      if (!aid) return;
+      try {
+        const data = await postJson("/api/bili/comments", { aid, offset: offset || "" });
+        const list = Array.isArray(data.items) ? data.items : [];
+        setComments((prev) => ({
+          items: append ? prev.items.concat(list) : list,
+          offset: String(data.next_offset || ""),
+          hasMore: Boolean(data.has_more),
+          total: Number(data.total) || 0,
+        }));
+      } catch (err) {
+        fail(err);
+      }
+    },
+    [aid, fail],
+  );
+
+  useEffect(() => {
+    if (!aid) return;
+    loadComments("", false);
+    // 只在 aid 变化时重拉第一页。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aid]);
+
+  useEffect(() => {
+    let alive = true;
+    postJson("/api/bili/related", { bvid: curBvid })
+      .then((data) => {
+        if (alive) setRelated(Array.isArray(data.videos) ? data.videos.slice(0, 8) : []);
+      })
+      .catch(() => {
+        if (alive) setRelated([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [curBvid]);
+
+  const info = detail || {};
+  const video = info.video || {};
+  const pages = Array.isArray(info.pages) ? info.pages : [];
+  const episodes = info.season && Array.isArray(info.season.episodes) ? info.season.episodes : [];
+  const mp4 = play && play.mp4 ? play.mp4 : null;
+  const canPlay = Boolean(mp4 && mp4.url);
+  const src = canPlay ? `/api/bili/stream?url=${encodeURIComponent(mp4.url)}` : "";
+  const accept = play && Array.isArray(play.accept) ? play.accept : [];
+
+  // 主线路挂了换备份线路（B 站每条流都给 2-3 个 CDN 备份）。
+  const handleMediaError = useCallback(() => {
+    const backups = (mp4 && Array.isArray(mp4.backup_urls) && mp4.backup_urls) || [];
+    const next = backupRef.current;
+    const el = videoRef.current;
+    if (next < backups.length && el) {
+      backupRef.current = next + 1;
+      el.src = `/api/bili/stream?url=${encodeURIComponent(backups[next])}`;
+      el.play().catch(() => {});
+      setNotice(`主线路不可用，已切到备份线路 ${next + 1}`);
+      return;
+    }
+    setError("播放失败：所有线路都取不到数据（可能在别的地区被限）");
+  }, [mp4]);
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.head },
+      h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回列表"),
+      h("div", { style: { ...S.title, marginRight: 0 } }, video.title || curBvid),
+      accept.length > 1
+        ? h(
+            "select",
+            {
+              value: String(qn || (play && play.quality) || ""),
+              style: { ...S.input, flex: "0 0 150px", minWidth: "130px", height: "32px" },
+              onChange: (event) => setQn(Number(event.target.value) || 0),
+            },
+            accept.map((option) =>
+              h(
+                "option",
+                { key: option.qn, value: String(option.qn) },
+                `${option.label}${option.need_login ? "（登录解锁）" : ""}${option.need_vip ? "（大会员）" : ""}`,
+              ),
+            ),
+          )
+        : null,
+      h(
+        "button",
+        {
+          type: "button",
+          style: S.buttonGhost,
+          onClick: () => setDanmakuOn((prev) => !prev),
+        },
+        danmakuOn ? `弹幕 开（${danmaku.length}）` : "弹幕 关",
+      ),
+      h("button", { type: "button", style: S.buttonGhost, onClick: () => openExternal(`${BILI_BASE}/video/${curBvid}`) }, "在浏览器打开"),
+    ),
+    notice ? h("div", { style: { ...S.hint, padding: "0 0 10px" } }, notice) : null,
+    error ? h("div", { style: S.error }, error) : null,
+    h(
+      "div",
+      { style: S.stage },
+      h(
+        "div",
+        { style: S.playerCol },
+        h(
+          "div",
+          { style: S.playerBox, ref: boxRef },
+          canPlay
+            ? h("video", {
+                key: src,
+                ref: videoRef,
+                style: S.video,
+                src,
+                poster: video.cover_url ? mediaUrl(video.cover_url, "image") : "",
+                controls: true,
+                autoPlay: true,
+                playsInline: true,
+                onError: handleMediaError,
+              })
+            : null,
+          h("div", { style: S.dmLayer }),
+        ),
+        !canPlay
+          ? h(
+              "div",
+              { style: S.hint },
+              busy ? "正在取播放地址…" : play ? "这个视频没有可内置播放的 MP4 流（可能只有 DASH 或受版权限制），可以点右上角在浏览器打开。" : "没有拿到播放地址。",
+            )
+          : null,
+        h(
+          "div",
+          { style: S.cardMeta },
+          h("span", null, `${formatCount((video.statistics || {}).play)} 播放 · ${formatCount((video.statistics || {}).danmaku)} 弹幕`),
+          video.duration ? h("span", null, `· ${clockText(video.duration)}`) : null,
+          play && play.quality_label ? h("span", null, `· 当前 ${play.quality_label}`) : null,
+        ),
+        pages.length > 1
+          ? h(
+              "div",
+              { style: S.panel },
+              h("div", { style: S.panelTitle }, `分 P（${pages.length}）`),
+              h(
+                "div",
+                { style: S.epRow },
+                pages.map((page) =>
+                  h(
+                    "button",
+                    {
+                      key: page.cid,
+                      type: "button",
+                      style: page.cid === cid ? { ...S.buttonSmall, borderColor: "var(--color-accent)" } : S.buttonSmall,
+                      onClick: () => setCid(Number(page.cid) || 0),
+                    },
+                    `P${page.index} ${page.part || ""}`.trim(),
+                  ),
+                ),
+              ),
+            )
+          : null,
+        episodes.length > 1
+          ? h(
+              "div",
+              { style: S.panel },
+              h("div", { style: S.panelTitle }, `合集：${info.season.title || ""}（${episodes.length}）`),
+              h(
+                "div",
+                { style: S.epRow },
+                episodes.map((ep) =>
+                  h(
+                    "button",
+                    {
+                      key: ep.bvid,
+                      type: "button",
+                      style: ep.bvid === curBvid ? { ...S.buttonSmall, borderColor: "var(--color-accent)" } : S.buttonSmall,
+                      onClick: () => {
+                        if (ep.bvid && ep.bvid !== curBvid) setCurBvid(ep.bvid);
+                      },
+                    },
+                    ep.title || ep.bvid,
+                  ),
+                ),
+              ),
+            )
+          : null,
+        h(
+          "div",
+          null,
+          h("div", { style: { ...S.panelTitle, margin: "4px 0 8px" } }, "相关推荐"),
+          h(BiliGrid, {
+            videos: related,
+            busy: false,
+            hasMore: false,
+            onOpen: (item) => {
+              if (item && item.bvid) setCurBvid(item.bvid);
+            },
+          }),
+        ),
+      ),
+      h(
+        "div",
+        { style: S.sideCol },
+        h(
+          "div",
+          { style: S.panel },
+          h("div", { style: S.panelTitle }, `评论 ${comments.total ? `（${formatCount(comments.total)}）` : ""}`),
+          comments.items.length
+            ? comments.items.map((item) =>
+                h(
+                  "div",
+                  { key: item.rpid, style: S.commentRow },
+                  h(
+                    "div",
+                    { style: S.commentHead },
+                    item.pinned ? h("span", { style: S.chip }, "置顶") : null,
+                    h("span", { style: { fontWeight: 700, color: "var(--color-text-secondary)" } }, item.author || "匿名"),
+                    item.location ? h("span", null, `· ${item.location}`) : null,
+                    h("span", null, `· ${formatCount(item.likes)} 赞`),
+                  ),
+                  h("div", { style: S.commentBody }, item.message),
+                  Array.isArray(item.preview_replies) && item.preview_replies.length
+                    ? h(
+                        "div",
+                        { style: { ...S.commentBody, color: "var(--color-text-muted)", paddingLeft: "10px", borderLeft: "2px solid var(--color-border)" } },
+                        item.preview_replies.map((sub) => h("div", { key: sub.rpid }, `${sub.author}：${sub.message}`)),
+                      )
+                    : null,
+                ),
+              )
+            : h("div", { style: S.hint }, aid ? "还没有评论" : "评论要等视频信息加载完"),
+          comments.hasMore
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  style: S.buttonGhost,
+                  onClick: () => loadComments(comments.offset, true),
+                },
+                "加载更多评论",
+              )
+            : null,
+        ),
+      ),
+    ),
+  );
+}
+
 /**
  * B 站面板：推荐 / 热门 / UP 主空间 + 扫码登录。
  *
@@ -592,7 +1105,9 @@ function BiliGrid({ videos, onOpen, onMore, hasMore, busy }) {
  * 2. **未登录也能用**：推荐/热门/空间都走访客态（buvid + WBI 签名）。空间完整
  *    投稿被风控时后端会降级到「置顶 + 合集」，回包带 `degraded`，这里要如实
  *    把提示显示出来，不能让用户以为那就是全部。
- * 3. **播放交给浏览器**，理由见 `openExternal`。
+ * 3. **播放走内置播放页**（`BiliPlayer`）：后端 `playurl` 取渐进式 MP4，
+ *    `danmaku` 给弹幕，`comments`/`related` 给侧栏。只有内置播放真播不了时才
+ *    交回浏览器（见 `openExternal`）。
  */
 function BiliPanel({ onLog }) {
   const [status, setStatus] = useState(null);
@@ -602,6 +1117,8 @@ function BiliPanel({ onLog }) {
   const [mid, setMid] = useState("");
   const [feed, setFeed] = useState({ videos: [], page: 1, fresh: 1, busy: false, hasMore: true });
   const [qr, setQr] = useState(null);
+  // 非空即在播放页（存 bvid）；返回列表时清空。
+  const [playing, setPlaying] = useState("");
   const timer = useRef(0);
   const seq = useRef(0);
 
@@ -717,104 +1234,116 @@ function BiliPanel({ onLog }) {
 
   const loggedIn = Boolean(status && status.logged_in);
 
-  return h(
-    "div",
-    null,
-    h(
-      "div",
-      { style: S.head },
-      h(
-        "span",
-        { style: S.chip },
-        loggedIn ? `已登录 B 站 · uid ${status.mid || "?"}` : "B 站：未登录（访客也能看推荐/热门）",
-      ),
-      loggedIn
-        ? null
-        : h("button", { type: "button", style: S.buttonGhost, onClick: startQr }, "扫码登录 B 站"),
-      h(
-        "button",
-        {
-          type: "button",
-          style: S.buttonGhost,
-          onClick: () => {
-            loadStatus();
-            loadFeed(sub, 1, 1, false);
-          },
-        },
-        "刷新",
-      ),
-    ),
-    qr
-      ? h(
+  // 播放页：整块替换列表（不 early return —— hooks 已经全部在上面跑完了）。
+  const body =
+    playing && playing.length
+      ? h(BiliPlayer, {
+          key: playing,
+          bvid: playing,
+          onLog,
+          onBack: () => setPlaying(""),
+        })
+      : h(
           "div",
-          { style: { ...S.userRow, flexDirection: "column", alignItems: "flex-start", gap: "8px" } },
-          h("div", { style: { fontSize: "0.8rem", fontWeight: 700, color: "var(--color-text)" } }, "用 B 站 App 扫码登录"),
-          qr.svg
-            ? h("img", { src: qr.svg, alt: "B 站登录二维码", width: 200, height: 200 })
-            : h("div", { style: S.hint }, "二维码渲染失败，可点下面的链接在浏览器里打开"),
+          null,
           h(
             "div",
-            { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } },
-            qr.state === "waiting_confirm" ? "已扫码，请在手机上确认" : qr.state === "waiting_scan" ? "等待扫码…" : qr.state,
-          ),
-          h(
-            "div",
-            { style: { display: "flex", gap: "8px" } },
-            qr.url ? h("button", { type: "button", style: S.buttonSmall, onClick: () => openExternal(qr.url) }, "在浏览器打开") : null,
+            { style: S.head },
+            h(
+              "span",
+              { style: S.chip },
+              loggedIn ? `已登录 B 站 · uid ${status.mid || "?"}` : "B 站：未登录（访客也能看推荐/热门）",
+            ),
+            loggedIn
+              ? null
+              : h("button", { type: "button", style: S.buttonGhost, onClick: startQr }, "扫码登录 B 站"),
             h(
               "button",
               {
                 type: "button",
-                style: S.buttonSmall,
+                style: S.buttonGhost,
                 onClick: () => {
-                  stopPolling();
-                  setQr(null);
+                  loadStatus();
+                  loadFeed(sub, 1, 1, false);
                 },
               },
-              "取消",
+              "刷新",
             ),
           ),
-        )
-      : null,
-    h(
-      "div",
-      { style: S.tabs },
-      h(TabButton, { active: sub === "recommend", onClick: () => setSub("recommend") }, "推荐"),
-      h(TabButton, { active: sub === "popular", onClick: () => setSub("popular") }, "热门"),
-      h(TabButton, { active: sub === "space", onClick: () => setSub("space") }, "UP 主空间"),
-    ),
-    sub === "space"
-      ? h(
-          "form",
-          {
-            style: S.head,
-            onSubmit: (event) => {
-              event.preventDefault();
-              loadFeed("space", 1, 1, false);
+          qr
+            ? h(
+                "div",
+                { style: { ...S.userRow, flexDirection: "column", alignItems: "flex-start", gap: "8px" } },
+                h("div", { style: { fontSize: "0.8rem", fontWeight: 700, color: "var(--color-text)" } }, "用 B 站 App 扫码登录"),
+                qr.svg
+                  ? h("img", { src: qr.svg, alt: "B 站登录二维码", width: 200, height: 200 })
+                  : h("div", { style: S.hint }, "二维码渲染失败，可点下面的链接在浏览器里打开"),
+                h(
+                  "div",
+                  { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } },
+                  qr.state === "waiting_confirm" ? "已扫码，请在手机上确认" : qr.state === "waiting_scan" ? "等待扫码…" : qr.state,
+                ),
+                h(
+                  "div",
+                  { style: { display: "flex", gap: "8px" } },
+                  qr.url ? h("button", { type: "button", style: S.buttonSmall, onClick: () => openExternal(qr.url) }, "在浏览器打开") : null,
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      style: S.buttonSmall,
+                      onClick: () => {
+                        stopPolling();
+                        setQr(null);
+                      },
+                    },
+                    "取消",
+                  ),
+                ),
+              )
+            : null,
+          h(
+            "div",
+            { style: S.tabs },
+            h(TabButton, { active: sub === "recommend", onClick: () => setSub("recommend") }, "推荐"),
+            h(TabButton, { active: sub === "popular", onClick: () => setSub("popular") }, "热门"),
+            h(TabButton, { active: sub === "space", onClick: () => setSub("space") }, "UP 主空间"),
+          ),
+          sub === "space"
+            ? h(
+                "form",
+                {
+                  style: S.head,
+                  onSubmit: (event) => {
+                    event.preventDefault();
+                    loadFeed("space", 1, 1, false);
+                  },
+                },
+                h("input", {
+                  style: S.input,
+                  placeholder: "UP 主 mid（主页 /space/ 后面那串数字）",
+                  value: mid,
+                  inputMode: "numeric",
+                  onChange: (event) => setMid(event.target.value.replace(/[^\d]/g, "")),
+                }),
+                h("button", { type: "submit", style: S.button }, "查看"),
+              )
+            : null,
+          notice ? h("div", { style: { ...S.hint, color: "var(--color-text-secondary)" } }, notice) : null,
+          error ? h("div", { style: S.error }, error) : null,
+          h(BiliGrid, {
+            videos: feed.videos,
+            busy: feed.busy,
+            hasMore: feed.hasMore,
+            // 点卡片开内置播放页；内置播不了时播放页里有「在浏览器打开」。
+            onOpen: (video) => {
+              if (video && video.bvid) setPlaying(video.bvid);
             },
-          },
-          h("input", {
-            style: S.input,
-            placeholder: "UP 主 mid（主页 /space/ 后面那串数字）",
-            value: mid,
-            inputMode: "numeric",
-            onChange: (event) => setMid(event.target.value.replace(/[^\d]/g, "")),
+            onMore: () => loadFeed(sub, feed.page + 1, feed.fresh, true),
           }),
-          h("button", { type: "submit", style: S.button }, "查看"),
-        )
-      : null,
-    notice ? h("div", { style: { ...S.hint, color: "var(--color-text-secondary)" } }, notice) : null,
-    error ? h("div", { style: S.error }, error) : null,
-    h(BiliGrid, {
-      videos: feed.videos,
-      busy: feed.busy,
-      hasMore: feed.hasMore,
-      onOpen: (video) => {
-        if (video && video.bvid) openExternal(`${BILI_BASE}/video/${video.bvid}`);
-      },
-      onMore: () => loadFeed(sub, feed.page + 1, feed.fresh, true),
-    }),
-  );
+        );
+
+  return h("div", null, body);
 }
 
 /* ────────────────────────────── 主视图 ────────────────────────────── */
