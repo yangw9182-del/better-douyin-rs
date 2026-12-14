@@ -518,6 +518,99 @@ pub fn list_users(body: &Value, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// 账号搜索回包里的「账号列表 + 这次是不是全部」。
+///
+/// 参考项目 `searchUsers`：只有 `has_more` 明确是 0/false 才算**搜完了**；
+/// 缺字段 = 「不知道还有没有下一页」，不能当成搜完 —— 见
+/// `mention_test.go` 的 `unknown completeness` 用例，它期望的就是不解析。
+///
+/// 两种回包形状都认：参考项目读到的是顶层 `user_list[].user_info`，
+/// 本项目 `api.rs` 在实抓里读到的是 `data[].data[]` 里的卡片。宁可多认一种形状，
+/// 也不要因为上游换了包装就静默变成「没搜到人」。
+pub fn search_accounts(body: &Value) -> (Vec<Value>, bool) {
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(list) = body.get("user_list").and_then(|v| v.as_array()) {
+        for item in list {
+            let user = item.get("user_info").unwrap_or(item);
+            if user.is_object() {
+                out.push(user.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(data) = body.get("data").and_then(|v| v.as_array()) {
+            for entry in data {
+                let Some(list) = entry.get("data").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for item in list {
+                    if item.get("user_info").is_none() && item.get("type").is_none() {
+                        continue;
+                    }
+                    out.push(item.get("user_info").unwrap_or(item).clone());
+                }
+            }
+        }
+    }
+    let complete = match body.get("has_more") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Number(n)) => n.as_i64() == Some(0),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s == "0" || s.eq_ignore_ascii_case("false")
+        }
+        _ => false,
+    };
+    (out, complete)
+}
+
+/// 把「纯文本昵称」解析成一个确定的 sec_uid。
+///
+/// 参考项目 `SearchMention` 的三条规矩，一条都不能省：
+///
+/// 1. 必须**搜完了**（`complete`），否则同名的另一个账号可能在后一页；
+/// 2. 昵称大小写不敏感地全等（`@甲` 不会命中「甲甲」或「小甲」）；
+/// 3. **恰好一个**不同的 sec_uid —— 两个账号同名就放弃，宁可不给链接，
+///    也不把用户点进另一个人的主页。
+///
+/// 返回 `None` 就是「解析不了」，调用方保持纯文本，别猜。
+pub fn resolve_mention(accounts: &[Value], name: &str) -> Option<Value> {
+    let want = name.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let want = want.to_lowercase();
+    let mut matched: Option<Value> = None;
+    for account in accounts {
+        let user = account.get("user_info").unwrap_or(account);
+        let nick = user
+            .get("nickname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if nick.to_lowercase() != want {
+            continue;
+        }
+        let sec_uid = user
+            .get("sec_uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        // 没有 sec_uid 的卡片链不过去；参考项目同样直接放弃整次解析。
+        if sec_uid.is_empty() {
+            return None;
+        }
+        if let Some(prev) = &matched {
+            let prev_uid = prev.get("sec_uid").and_then(|v| v.as_str()).unwrap_or("");
+            if prev_uid != sec_uid {
+                return None;
+            }
+        }
+        matched = Some(user.clone());
+    }
+    matched
+}
+
 /// 精选的分类（页内常量，没有接口可问）。
 ///
 /// shortcut：2026-11-15 抄自 `www.douyin.com/jingxuan`；标签页变化不频繁。
@@ -1224,6 +1317,73 @@ async fn follow_live(State(state): State<SharedState>) -> Response {
     ok(json!({ "success": true, "data": rooms, "count": rooms.len() }))
 }
 
+/// 把 `@昵称` 解析成确定的人（`SearchMention`）。
+///
+/// 只做「唯一同名」这一种解析：同名多个、没搜完、被风控，全部回 `resolved: false`，
+/// 前端保持纯文本。**不要**退化成「取第一个搜索结果」—— 那是最典型的点错人。
+async fn search_mention(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let name = str_any(&payload, &["name", "nickname", "keyword"]);
+    if name.is_empty() {
+        return fail("请提供要解析的昵称");
+    }
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("search_channel".into(), "aweme_user_web".into());
+    params.insert("search_source".into(), "normal_search".into());
+    params.insert("query_correct_type".into(), "1".into());
+    params.insert("is_filter_search".into(), "0".into());
+    params.insert("from_group_id".into(), String::new());
+    params.insert("offset".into(), "0".into());
+    params.insert("count".into(), "10".into());
+    params.insert("keyword".into(), name.clone());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/discover/search/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    if let Some(nil) = body.get("search_nil_info") {
+        let t = nil.get("search_nil_type").and_then(|v| v.as_str()).unwrap_or("");
+        let i = nil.get("search_nil_item").and_then(|v| v.as_str()).unwrap_or("");
+        if t == "verify_check" || i == "verify_check" {
+            return ok(json!({
+                "success": false,
+                "need_verify": true,
+                "message": "需要完成滑块验证后重试",
+                "verify_url": "https://www.douyin.com/",
+            }));
+        }
+        if t == "need_login" {
+            return ok(json!({
+                "success": false,
+                "need_login": true,
+                "message": "请先登录，再继续操作",
+                "verify_url": "https://www.douyin.com/",
+            }));
+        }
+    }
+    let (accounts, complete) = search_accounts(&body);
+    let hit = resolve_mention(&accounts, &name);
+    ok(json!({
+        "success": true,
+        "resolved": hit.is_some(),
+        "complete": complete,
+        "account": hit.as_ref().map(user_json).unwrap_or(Value::Null),
+        "candidates": accounts.len(),
+    }))
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/hot_search", get(hot_search))
@@ -1233,6 +1393,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/following", post(following))
         .route("/api/followers", post(followers))
         .route("/api/search_general", post(search_general))
+        .route("/api/search_mention", post(search_mention))
         .route("/api/search_live", post(search_live))
         .route("/api/picks", post(picks))
         .route("/api/picks_tabs", get(picks_tabs_route))
@@ -1516,5 +1677,71 @@ mod tests {
         assert_eq!(rooms[0]["web_rid"], "111");
         assert_eq!(rooms[0]["author_follow"], 1);
         assert_eq!(rooms[1]["web_rid"], "222");
+    }
+
+    /// 参考项目 `mention_test.go::TestSearchMention` 的五条用例，逐条搬过来。
+    fn mention(body: Value, name: &str) -> Option<String> {
+        let (accounts, complete) = search_accounts(&body);
+        if !complete {
+            return None;
+        }
+        resolve_mention(&accounts, name)
+            .and_then(|u| u.get("sec_uid").and_then(|v| v.as_str()).map(str::to_string))
+    }
+
+    #[test]
+    fn resolve_mention_matches_reference_table() {
+        let one = json!({ "user_info": { "nickname": "甲", "sec_uid": "s1" } });
+        let same = json!({ "user_info": { "nickname": "甲", "sec_uid": "s2" } });
+        // unique
+        assert_eq!(
+            mention(json!({ "has_more": 0, "user_list": [one] }), "甲").as_deref(),
+            Some("s1")
+        );
+        // shared nickname：两个不同的 sec_uid → 放弃
+        assert_eq!(
+            mention(json!({ "has_more": 0, "user_list": [one, same] }), "甲"),
+            None
+        );
+        // another page：没搜完不能下结论
+        assert_eq!(
+            mention(json!({ "has_more": 1, "user_list": [one] }), "甲"),
+            None
+        );
+        // unknown completeness：连 has_more 都没有
+        assert_eq!(mention(json!({ "user_list": [one] }), "甲"), None);
+        // 同一个人重复出现两次仍然是唯一命中（参考项目按 ID 去重）
+        assert_eq!(
+            mention(json!({ "has_more": 0, "user_list": [one, one] }), "甲").as_deref(),
+            Some("s1")
+        );
+    }
+
+    /// 昵称全等、大小写不敏感；前缀/包含都不算命中。
+    #[test]
+    fn resolve_mention_requires_exact_nickname() {
+        let body = json!({ "has_more": false, "user_list": [
+            { "user_info": { "nickname": "小甲", "sec_uid": "s9" } },
+            { "user_info": { "nickname": "Alice", "sec_uid": "sA" } }
+        ]});
+        assert_eq!(mention(body.clone(), "甲"), None);
+        assert_eq!(mention(body, "alice").as_deref(), Some("sA"));
+    }
+
+    /// 上游换包装成 `data[].data[]` 时也要认得出人，且 `has_more` 缺失即不完备。
+    #[test]
+    fn search_accounts_reads_data_wrapper() {
+        let body = json!({
+            "status_code": 0,
+            "has_more": "0",
+            "data": [{ "type": 4, "data": [
+                { "type": 4, "user_info": { "nickname": "乙", "sec_uid": "s2" } }
+            ]}]
+        });
+        let (accounts, complete) = search_accounts(&body);
+        assert!(complete);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["sec_uid"], "s2");
+        assert_eq!(search_accounts(&json!({ "data": [] })).1, false);
     }
 }
