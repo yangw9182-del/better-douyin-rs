@@ -5,15 +5,15 @@
 
 `web/assets` 不是前端源码的干净产物。上游 `better-douyin-py/frontend` 用
 `vite build` 编出来的东西我们逐字节比对过（归一化 CRLF 后 17/17 完全一致），
-但 `web/assets` 里有 5 个文件被**手工改过 minified 产物**，共 +34,031 字节，
+但 `web/assets` 里有 5 个文件被**手工改过 minified 产物**，共 +34,407 字节，
 前端源码树里找不到对应代码：
 
 | 文件 | 补丁 |
 |---|---|
-| fullscreen-player-BplDyva9.js | +16,446 B |
+| fullscreen-player-BplDyva9.js | +16,807 B |
 | index-B4PgFG0T.js | +6,665 B |
 | style-1Xp1QAWt.css | +5,099 B |
-| settings-view-CUJcVxKM.js | +4,567 B |
+| settings-view-CUJcVxKM.js | +4,582 B |
 | friends-status-view-zKCU_Lgs.js | +1,254 B |
 
 另有 4 份文件**不在上游构建里**，重建后会整个消失（不会报错，只 404），

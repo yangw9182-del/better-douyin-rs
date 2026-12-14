@@ -7,6 +7,29 @@
   ]
  },
  {
+  "at": 192,
+  "drop": 2,
+  "ins": [
+   "],Yl=`\r\r\r\n@keyframes better-douyin-danmaku-fly {",
+   "\r\r\r\n  from {"
+  ]
+ },
+ {
+  "at": 196,
+  "drop": 1,
+  "ins": [
+   "\r\r\r\n  to {"
+  ]
+ },
+ {
+  "at": 199,
+  "drop": 2,
+  "ins": [
+   "\r\r\r\n}",
+   "\r\r\r\n`;"
+  ]
+ },
+ {
   "at": 221,
   "drop": 1,
   "ins": [
@@ -82,16 +105,18 @@
   "at": 978,
   "drop": 1,
   "ins": [
-   "const ku=[\"😀\",\"😂\",\"🤣\",\"😊\",\"😍\",\"🥰\",\"😘\",\"😜\",\"🤔\",\"😎\",\"😭\",\"😡\",\"👍\",\"👎\",\"👏\",\"🙏\",\"💪\",\"🤝\",\"❤️\",\"🔥\",\"🎉\",\"🌹\",\"🍺\",\"⭐\"],bduEmoMap={",
+   "const ku=[\"😀\",\"😂\",\"🤣\",\"😊\",\"😍\",\"🥰\",\"😘\",\"😜\",\"🤔\",\"😎\",\"😭\",\"😡\",\"👍\",\"👎\",\"👏\",\"🙏\",\"💪\",\"🤝\",\"❤️\",\"🔥\",\"🎉\",\"🌹\",\"🍺\",\"⭐\"],bduEmoState={",
+   "map:{",
    "}",
-   ",bdEmoList=[],bdEmoLoaded=!1,bdEmoPending=!1,bdEmoText=function(e){",
+   ",list:[],loaded:!1,pending:!1}",
+   ",bdEmoText=function(e){",
    "const t=String(e||\"\");",
    "if(!t||t.indexOf(\"[\")<0)return t;",
    "const a=t.split(/(\\[[^\\[\\]]{",
    "1,12}",
    "\\])/);",
    "return a.map(function(c,i){",
-   "const u=bduEmoMap[c.slice(1,-1)];",
+   "const u=bduEmoState.map[c.slice(1,-1)];",
    "return u?r.jsx(\"img\",{",
    "src:xt(u,\"image\"),alt:c,title:c,className:\"mx-0.5 inline-block h-4 w-4 align-[-3px] object-contain\"}",
    ",c+\":\"+i):c}",
@@ -151,7 +176,7 @@
   "at": 1058,
   "drop": 1,
   "ins": [
-   "),[D,w]=n.useState(!1),[j,h]=n.useState(!1),[g,k]=n.useState(!1),[se,V]=n.useState(!1),[ne,ue]=n.useState(null),[ee,He]=n.useState(Nu),[ae,Xt]=n.useState(()=>G||Eu()),[it,nr]=n.useState(1),[S,q]=n.useState(\"auto\"),[F,M]=n.useState(null),[U,Y]=n.useState(0),[ce,le]=n.useState(\"\"),[At,Dn]=n.useState(null),vi=n.useRef(\"\"),Va=n.useRef(\"\"),[Ue,Be]=n.useState(0),[pe,Je]=n.useState(\"loading\"),[Ni,Pe]=n.useState(!1),[qt,rr]=n.useState(0),[ar,pt]=n.useState(!1),[ct,es]=n.useState(!1),[In,ts]=n.useState(!1),[gt,Ei]=n.useState(vu),[ns,Ci]=n.useState([]),[Gr,rs]=n.useState(!1),[as,ss]=n.useState(\"\"),[os,ji]=n.useState(!1),[sr,is]=n.useState(\"\"),[Si,Pi]=n.useState(()=>new Set),[ke,Fn]=n.useState(hu),[bdPrompt,bdSetPrompt]=n.useState(\"\"),[bdelEmo,bdSetEmo]=n.useState([]),[Ti,cs]=n.useState(pu),Gt=`min(${"
+   "),[D,w]=n.useState(!1),[j,h]=n.useState(!1),[g,k]=n.useState(!1),[se,V]=n.useState(!1),[ne,ue]=n.useState(null),[ee,He]=n.useState(Nu),[ae,Xt]=n.useState(()=>G||Eu()),[it,nr]=n.useState(1),[S,q]=n.useState(\"auto\"),[F,M]=n.useState(null),[U,Y]=n.useState(0),[ce,le]=n.useState(\"\"),[At,Dn]=n.useState(null),vi=n.useRef(\"\"),Va=n.useRef(\"\"),[Ue,Be]=n.useState(0),[pe,Je]=n.useState(\"loading\"),[Ni,Pe]=n.useState(!1),[qt,rr]=n.useState(0),[ar,pt]=n.useState(!1),[ct,es]=n.useState(!1),[In,ts]=n.useState(!1),[gt,Ei]=n.useState(vu),[ns,Ci]=n.useState([]),[Gr,rs]=n.useState(!1),[as,ss]=n.useState(\"\"),[os,ji]=n.useState(!1),[sr,is]=n.useState(\"\"),[Si,Pi]=n.useState(()=>new Set),[ke,Fn]=n.useState(hu),[bdPrompt,bdSetPrompt]=n.useState(\"\"),[bdelEmo,bdSetEmo]=n.useState([]),[bdEmoBusy,bdSetEmoBusy]=n.useState(!0),[Ti,cs]=n.useState(pu),Gt=`min(${"
   ]
  },
  {
@@ -335,7 +360,7 @@
   "at": 1399,
   "drop": 4,
   "ins": [
-   ",[]),/*★2026-12-12 顺序三态已拆到底栏独立按钮，这个开关只负责自动播放下一条*/\nEa=n.useCallback(()=>{"
+   ",[]),/*★2026-12-12 顺序三态已拆到底栏独立按钮，这个开关只负责自动播放下一条*/\r\r\r\nEa=n.useCallback(()=>{"
   ]
  },
  {
@@ -483,7 +508,7 @@
    ",[ke,de]),bdEmoEffect=n.useEffect(()=>{",
    "const bdES=bduEmoState;",
    "if(bdES.loaded){",
-   "bdSetEmo(bdES.list);",
+   "bdSetEmo(bdES.list),bdSetEmoBusy(!1);",
    "return}",
    "if(bdES.pending)return;",
    "bdES.pending=!0;",
@@ -493,9 +518,9 @@
    "const t=e&&e.success&&Array.isArray(e.data)?e.data:[];",
    "for(const a of t){",
    "if(a&&a.name&&a.url)bdES.map[a.name]=a.url}",
-   "bdES.list=t,bdES.loaded=!0,bdES.pending=!1,bdSetEmo(t)}",
+   "bdES.list=t,bdES.loaded=!0,bdES.pending=!1,bdSetEmo(t),bdSetEmoBusy(!1)}",
    ").catch(()=>{",
-   "bdES.pending=!1}",
+   "bdES.pending=!1,bdSetEmoBusy(!1)}",
    ")}",
    ",[]),Br=n.useRef(null),po=n.useRef({"
   ]
@@ -606,7 +631,7 @@
    ")}",
    ")]}",
    "),!bdDmOpen&&!lt&&r.jsxs(\"div\",{",
-   "className:\"flex min-w-0 max-w-[66vw] items-center gap-1 overflow-visible pb-0.5\",children:[/*★2026-12-12 合集内把「正序/倒序/自动」三态摆进底栏（原来躲在隐藏的 K 快捷键后面），合集外保持只有一个自动播放开关*/\nCe&&bdSO?r.jsx(\"span\",{",
+   "className:\"flex min-w-0 max-w-[66vw] items-center gap-1 overflow-visible pb-0.5\",children:[/*★2026-12-12 合集内把「正序/倒序/自动」三态摆进底栏（原来躲在隐藏的 K 快捷键后面），合集外保持只有一个自动播放开关*/\r\r\r\nCe&&bdSO?r.jsx(\"span\",{",
    "\"data-mix-order-group\":\"\",className:\"flex shrink-0 items-center gap-0.5 rounded-full bg-white/[0.12] p-0.5\",children:[\"asc\",\"desc\",\"auto\"].map(function(_v){",
    "var _ac=_v===\"auto\"?!bdOM:!!bdOM&&bdOR===_v;",
    "var _l=_v===\"asc\"?\"正序\":_v===\"desc\"?\"倒序\":\"自动\";",
@@ -617,7 +642,7 @@
    ",title:_t,className:H(\"rounded-full px-2 py-0.5 text-[0.68rem] leading-none transition-colors\",_ac?\"bg-accent font-semibold text-white\":\"text-white/70 hover:text-white\"),children:_l}",
    ")}",
    ")}",
-   "):null,\nr.jsx(An,{"
+   "):null,\r\r\r\nr.jsx(An,{"
   ]
  },
  {
@@ -766,11 +791,15 @@
   "at": 3156,
   "drop": 1,
   "ins": [
-   "\"data-emoji-picker\":!0,className:\"mb-1.5 grid grid-cols-8 gap-0.5 rounded-lg border border-white/[0.08] bg-[#252632] p-1.5\",onClick:e=>e.stopPropagation(),\"data-emoji-count\":bdelEmo.length,children:bdelEmo.length===0?r.jsxs(\"div\",{",
+   "\"data-emoji-picker\":!0,className:\"mb-1.5 grid grid-cols-8 gap-0.5 rounded-lg border border-white/[0.08] bg-[#252632] p-1.5\",onClick:e=>e.stopPropagation(),\"data-emoji-count\":bdelEmo.length,children:bdelEmo.length===0?(bdEmoBusy?r.jsxs(\"div\",{",
    "className:\"col-span-8 flex h-7 items-center justify-center text-[0.68rem] text-white/40\",children:[r.jsx(qe,{",
    "className:\"mr-1.5 h-3 w-3 animate-spin\"}",
    "),\"表情加载中…\"]}",
-   "):bdelEmo.map(e=>r.jsxs(\"button\",{"
+   "):ku.map(e=>r.jsx(\"button\",{",
+   "type:\"button\",\"aria-label\":e,title:e,onClick:t=>{",
+   "t.stopPropagation(),ra(a=>a+e)}",
+   ",className:\"flex h-7 items-center justify-center rounded text-[15px] transition-colors hover:bg-white/[0.12]\",children:e}",
+   ",e))):bdelEmo.map(e=>r.jsxs(\"button\",{"
   ]
  },
  {
@@ -826,6 +855,13 @@
    "type:\"button\",onClick:()=>void bdRelFetch(!1),className:\"mt-1 w-full rounded-md py-1.5 text-center text-[0.68rem] text-white/50 transition-colors hover:bg-white/10 hover:text-white/80\",children:\"换一批\"}",
    ")}",
    "):null]}"
+  ]
+ },
+ {
+  "at": 3424,
+  "drop": 1,
+  "ins": [
+   "\r\r\r\n"
   ]
  }
 ]
