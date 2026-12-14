@@ -1121,24 +1121,57 @@ pub async fn send_text(
     content: &str,
 ) -> anyhow::Result<Value> {
     let conversation = ensure_conversation(client, signer, to_uid).await?;
-    let conversation_id = conversation
-        .get("conversation_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let conversation_short_id: u64 = u64_field(&conversation, "conversation_short_id");
-    let ticket = conversation
-        .get("ticket")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
     let msg_content = serde_json::to_string(&json!({
         "mention_users": [],
         "aweType": 700,
         "richTextInfos": [],
         "text": content,
     }))?;
+    send_content(client, signer, &conversation, &msg_content, 7, content).await
+}
+
+/// 发送一条图片私信。
+///
+/// 图片字节必须先直传 VOD 再发引用（见 [`crate::im_upload`]），所以这里只负责
+/// 「拿到已经上传好的消息内容之后怎么发」：[`send_content`] 与文本私信共用一个
+/// 发送闸门 —— 身份令牌、TicketGuard、ECDSA 签名、KICK 识别一条都不能少。
+///
+/// 消息 `kind = 27`（图片），与参考实现 `uploadDM` 的 image 分支一致。
+pub async fn send_image(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    to_uid: &str,
+    upload: &Value,
+) -> anyhow::Result<Value> {
+    let conversation = ensure_conversation(client, signer, to_uid).await?;
+    let msg_content = serde_json::to_string(upload)?;
+    send_content(client, signer, &conversation, &msg_content, 27, "[图片]").await
+}
+
+/// 发送一条任意 `kind` 的私信内容（文本 7 / 图片 27 / 视频 30 / 文件 150 / 表情 5）。
+///
+/// 这是 `cmd=100` 的**唯一**发送路径：把消息内容交给它，它负责签名、组帧、
+/// 走页面上下文发送、并把服务端判罚翻译成人话。
+async fn send_content(
+    client: &DouyinClient,
+    signer: &RelationSigner,
+    conversation: &Value,
+    msg_content: &str,
+    kind: u32,
+    sent_text: &str,
+) -> anyhow::Result<Value> {
+    let conversation_id = conversation
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let conversation_short_id: u64 = u64_field(conversation, "conversation_short_id");
+    let ticket = conversation
+        .get("ticket")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
     let client_message_id = random_uuid();
     let sign_data = format!(
         "content={msg_content}&conversation_id={conversation_id}&conversation_short_id={conversation_short_id}"
@@ -1151,7 +1184,7 @@ pub async fn send_text(
         &msg_content,
         &client_message_id,
         now_ms(),
-        7,
+        kind,
     );
     let page_fp = crate::page_proxy::page_fingerprint().await;
     // ★★★ 2026-12-07 决定性修复（第十三处）：`cmd=100` 必须带
@@ -1263,10 +1296,12 @@ pub async fn send_text(
     Ok(json!({
         "success": true,
         "message": if ack.is_some() { "发送成功" } else { "发送请求已提交，等待私信通道确认" },
+        "text": sent_text,
+        "kind": kind,
         "client_message_id": client_message_id,
         "message_id": message_id,
         "pending_ack": ack.is_none(),
-        "conversation": conversation_json(&conversation),
+        "conversation": conversation_json(conversation),
         "raw": parsed,
     }))
 }
@@ -1533,6 +1568,15 @@ async fn im_request(
         anyhow::bail!("{message}");
     }
     Ok(value)
+}
+
+/// 普通 GET JSON 读取（走 `www-hj.douyin.com`，与其它 IM 读接口同一套头）。
+///
+/// 上传授权（`/aweme/v1/web/im/upload/config/v2`）是**普通 JSON**，不是 protobuf，
+/// 但必须与 IM 读接口带同一套 `sec-ch-ua`/csrf/UIFID 头 —— 它是「这个页面发起的」的
+/// 凭据，换一套头就换了一个设备身份。参考项目 `callWithLogin` 走的也是通用路径。
+pub async fn get_json(client: &DouyinClient, uri: &str) -> anyhow::Result<Value> {
+    im_request(client, uri, BTreeMap::new(), None, Method::GET).await
 }
 
 /// 分享面板好友（spotlight relation 原始响应）。

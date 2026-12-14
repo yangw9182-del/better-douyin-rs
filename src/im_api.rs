@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -643,7 +643,17 @@ async fn send_friend_video_share(
     fail("Rust 版暂未支持分享视频卡片私信，可先发送文字或链接")
 }
 
-/// 发送图片私信（暂未接入，明确提示）。
+/// 发送图片私信。
+///
+/// 前端（`friends-status-view`）只把图片读成 data URL 就发过来，真正的三步
+/// 「换授权 → 直传 VOD → 发引用」在后端完成：
+///   1. [`crate::im_upload::upload_image`] 用登录态换 STS 并直传，拿回
+///      `{aweType, resource_url:{oid,skey,md5,data_size}, 宽高}`；
+///   2. [`im::send_image`] 把这份引用当 `kind=27` 的消息内容发出去；
+///   3. 与文本私信共用同一道发送闸门（身份令牌 / TicketGuard / KICK 识别）。
+///
+/// 上传**先于**发送：上传失败时不会产生半条消息，用户看到的只是一句错误。
+/// 反过来先发再传，一个附件失败就会留下一条打不开的「[图片]」气泡。
 async fn send_friend_image_message(
     State(state): State<SharedState>,
     Json(payload): Json<Value>,
@@ -652,18 +662,76 @@ async fn send_friend_image_message(
     if to_uid.is_empty() {
         return fail("缺少好友数字 uid，无法发送图片");
     }
-    let signer = {
-        let config = state.config.read().await;
-        im::resolve_signer(&config)
+    let raw = str_of(&payload, &["image_data_url", "imageDataUrl"]);
+    if raw.is_empty() {
+        return fail("缺少图片内容（image_data_url）");
+    }
+    let file_name = {
+        let name = str_of(&payload, &["file_name", "fileName"]);
+        if name.is_empty() {
+            "image.jpg".to_string()
+        } else {
+            name
+        }
     };
-    if signer.is_none() {
+    let mime_type = str_of(&payload, &["mime_type", "mimeType"]);
+    let Some(client) = state.client().await else {
+        return ok(json!({ "success": false, "need_login": true, "message": "请先设置 Cookie" }));
+    };
+    let (signer, uid) = {
+        let config = state.config.read().await;
+        (im::resolve_signer(&config), im::current_uid_of(&config))
+    };
+    let Some(signer) = signer else {
         return ok(json!({
             "success": false,
             "message": im::missing_signer_message(),
             "need_relation_signer": true,
         }));
+    };
+    if uid.trim().is_empty() {
+        return fail("请先完成一次登录（缺少当前账号 uid），再发送图片");
     }
-    fail("Rust 版暂未支持图片私信，可先发送文字")
+    // 解码放在最前面：10MB 上限、base64 形状这些「用户能自己改」的错误，
+    // 不该等到换完上传授权才报。
+    let bytes = match crate::im_upload::decode_data_url(&raw) {
+        Ok(bytes) => bytes,
+        Err(err) => return fail(err),
+    };
+    let net = state.net.read().await.clone();
+    let upload_http = match crate::im_upload::build_upload_client(net.ssl_verify, net.proxy.as_deref())
+    {
+        Ok(client) => client,
+        Err(err) => return fail(format!("创建上传客户端失败：{err}")),
+    };
+    let width = int_of(&payload, "width", 0);
+    let height = int_of(&payload, "height", 0);
+    let upload = match crate::im_upload::upload_image(
+        &upload_http,
+        &client,
+        &uid,
+        &bytes,
+        &file_name,
+        &mime_type,
+        width,
+        height,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => return ok(im_failure_payload("上传图片失败", &err)),
+    };
+    match im::send_image(&client, &signer, &to_uid, &upload).await {
+        Ok(mut value) => {
+            // 与文本私信一致：刚发过 = 正在聊天，续 180s 代理窗租约。
+            crate::page_proxy::extend_im_lease();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("upload".into(), upload);
+            }
+            ok(value)
+        }
+        Err(err) => im_failure_response("发送图片失败", &err.to_string()),
+    }
 }
 
 /// 私信通道状态（前端轮询兜底）。
@@ -932,6 +1000,11 @@ async fn pin_friend(
     }
 }
 
+/// 图片私信路由的请求体上限：`MAX_IMAGE_BYTES` 的 base64 膨胀 + JSON 余量。
+fn image_body_limit() -> usize {
+    crate::im_upload::MAX_IMAGE_BYTES / 3 * 4 + 64 * 1024
+}
+
 pub fn routes() -> Router<SharedState> {
     let router = Router::new()
         .route("/api/get_friend_online_status", post(friend_online_status))
@@ -941,9 +1014,16 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/pin_friend", post(pin_friend))
         .route("/api/send_friend_message", post(send_friend_message))
         .route("/api/send_friend_video_share", post(send_friend_video_share))
+        // 图片走 base64 data URL：10MB 原图编码后约 13.4MB，而 axum 的 JSON
+        // 默认体上限是 2MB —— 不放宽的话请求会在进 handler **之前** 被 413 拦掉，
+        // 用户只看到「发送失败」而不知道是体积问题。上限从 `MAX_IMAGE_BYTES`
+        // 推出来（base64 放大 4/3，再加一点 JSON 包装余量），真正的 10MB 判定
+        // 在 `im_upload::decode_data_url` 里按**解码后**的字节数做 —— 那才是
+        // 抖音的限制口径。
         .route(
             "/api/send_friend_image_message",
-            post(send_friend_image_message),
+            post(send_friend_image_message)
+                .layer(DefaultBodyLimit::max(image_body_limit())),
         )
         .route(
             "/api/friend_chat_state",

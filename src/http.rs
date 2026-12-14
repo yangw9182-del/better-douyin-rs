@@ -299,6 +299,19 @@ pub fn build_http_client_no_redirect(
         .build()?)
 }
 
+/// 上传专用客户端（私信图片直传对象存储）。
+///
+/// 与普通接口的两处差别都为了「签名必须与真正发出去的请求逐字节相同」：
+/// - 超时放到 120 秒（手机原图十几 MB，30 秒不够；参考实现给了 90 秒）；
+/// - **不跟随重定向**：AWS4 签名的路径固定是 `/`，被 3xx 跳到别的路径后签名
+///   必然对不上，服务端只会回 `SignatureDoesNotMatch`，看不出真实原因。
+pub fn build_upload_client(ssl_verify: bool, proxy: Option<&str>) -> anyhow::Result<Client> {
+    Ok(base_builder(ssl_verify, proxy)?
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 #[derive(Clone)]
 pub struct DouyinClient {
     pub http: Client,
