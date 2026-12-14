@@ -22,7 +22,7 @@
 | 文件 | 来源 |
 |---|---|
 | live-view-BdLiveV1.js | 手写的直播视图 ES 模块（含直播发弹幕 / 礼物面板） |
-| discover-view-BdDiscV1.js | 手写的发现视图 ES 模块（热搜/搜索/精选/社交流/达人） |
+| discover-view-BdDiscV1.js | 手写的发现视图 ES 模块（热搜/搜索/精选/社交流/达人/B 站） |
 | hls.light.min.js | hls.js 1.7.5 light 版（Apache-2.0），播放 HLS 用 |
 | hls.LICENSE.txt | 上面那份的许可证原文 |
 
@@ -105,7 +105,7 @@ def load_index():
 # 它们不是「minified 产物上的补丁」，而是**整份手写/第三方的资源**，重建后
 # 会整个消失（不会有报错，只会 404）。所以 apply 阶段必须把它们一起复制过去：
 #   · live-view-BdLiveV1.js —— 直播视图，手写的 ES 模块（不参与构建，见其文件头）；
-#   · discover-view-BdDiscV1.js —— 发现视图（热搜/搜索/精选/社交流/达人），同样手写；
+    #   · discover-view-BdDiscV1.js —— 发现视图（热搜/搜索/精选/社交流/达人/B 站），同样手写；
 #   · hls.light.min.js     —— hls.js 1.7.5 的 light UMD 版（Apache-2.0），
 #                             Chromium 桌面版没有原生 HLS，直播间靠它播放；
 #   · hls.LICENSE.txt      —— 上面那份的许可证原文，分发必须带上。

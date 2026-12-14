@@ -20,6 +20,22 @@
  * 侧边栏「发现」入口（快捷键 E）就是这个消费方。每个 tab 只调它自己那几个接口，
  * 切 tab 时各自保留已加载的内容，不会互相清空。
  *
+ * ## 第二个平台：B 站（`tab === "bili"`）
+ *
+ * 参考项目 `MyDouyin` 是多平台的，Rust 这边已经把 B 站的读接口搬进 `src/bili.rs`
+ * （纯 HTTP + WBI 签名，没有 WebView、没有 CDP）。这个 tab 就是那些接口的消费方：
+ *
+ *   `/api/bili/status`  `/api/bili/qr_generate`  `/api/bili/qr_poll`
+ *   `/api/bili/recommend`  `/api/bili/popular`  `/api/bili/space_videos`
+ *
+ * 三处刻意的取舍：
+ *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
+ *     WebView 采 Cookie —— B 站不需要页面上下文；
+ *   · 未登录也能用（访客 buvid），空间完整投稿被风控时后端降级到「置顶 + 合集」，
+ *     回包带 `degraded`，这里必须把提示显示出来，不能假装那就是全部；
+ *   · 播放交给系统浏览器（见 `openExternal`）—— 抖音播放器只认 `aweme_id` 那套
+ *     结构，B 站是 DASH + 另一套签名，硬塞进去只会得到黑屏。
+ *
  * ## 复用了什么（全部来自 `./index-B4PgFG0T.js` 的导出）
  *
  *   · `F`  = 播放器浮层（`tr`，内部懒加载 FullscreenPlayer；props 与 feed 一致）
@@ -447,6 +463,360 @@ function LiveCard({ room, onOpen }) {
   );
 }
 
+/* ────────────────────────────── B 站（第二个平台） ────────────────────────────── */
+
+/**
+ * 用系统浏览器打开外部地址。
+ *
+ * 抖音的播放器浮层只认抖音的作品结构（`aweme_id` + 媒体地址），B 站的分片要
+ * DASH + 另一套签名，硬塞进去只会得到一块黑屏。所以 B 站这边先把「看视频」
+ * 老实交给浏览器；等 `playurl` 那套下沉到后端再换成本地播放。
+ *
+ * 三级回落与 index chunk 里的 `Zg()` 一致：Rust 外壳注入的 pywebview 兼容
+ * API → `window.open`（`--headless` 下浏览器里就是这么用）。
+ */
+function openExternal(url) {
+  const text = String(url || "").trim();
+  if (!/^https?:\/\//i.test(text)) return;
+  try {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.open_external_url) {
+      window.pywebview.api.open_external_url(text);
+      return;
+    }
+  } catch {
+    /* 外壳不可用时继续走下面的回落 */
+  }
+  window.open(text, "_blank", "noopener,noreferrer");
+}
+
+const BILI_BASE = "https://www.bilibili.com";
+
+/** B 站投稿卡片：条目结构与抖音完全不同（`bvid`/`statistics.play`/`author.name`）。 */
+function BiliCard({ video, onOpen }) {
+  const cover = mediaUrl(video.cover_url || "", "image");
+  const author = video.author || {};
+  const stats = video.statistics || {};
+  const minutes = Math.floor((Number(video.duration) || 0) / 60);
+  const seconds = String((Number(video.duration) || 0) % 60).padStart(2, "0");
+  return h(
+    "div",
+    { style: S.card, onClick: () => onOpen(video), title: video.desc || video.title || "" },
+    h(
+      "div",
+      { style: { ...S.cover, aspectRatio: "16 / 9" } },
+      cover
+        ? h("img", {
+            src: cover,
+            alt: "",
+            loading: "lazy",
+            style: S.coverImg,
+            onError: (event) => {
+              event.currentTarget.style.visibility = "hidden";
+            },
+          })
+        : null,
+      video.duration ? h("span", { style: S.badge }, `${minutes}:${seconds}`) : null,
+    ),
+    h(
+      "div",
+      { style: S.cardBody },
+      h("div", { style: S.cardTitle }, video.title || "（无标题）"),
+      h(
+        "div",
+        { style: S.cardMeta },
+        author.avatar
+          ? h("img", { src: mediaUrl(author.avatar, "image"), alt: "", style: S.avatar })
+          : null,
+        h(
+          "span",
+          {
+            style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+            onClick: (event) => {
+              event.stopPropagation();
+              if (author.mid) openExternal(`${BILI_BASE}/space/${author.mid}`);
+            },
+          },
+          author.name || "未知 UP 主",
+        ),
+      ),
+      h(
+        "div",
+        { style: { ...S.cardMeta, justifyContent: "space-between" } },
+        h("span", null, `${formatCount(stats.play)} 播放 · ${formatCount(stats.danmaku)} 弹幕`),
+        h("span", { style: S.hint, padding: 0 }, relTime(video.pubdate)),
+      ),
+    ),
+  );
+}
+
+function BiliGrid({ videos, onOpen, onMore, hasMore, busy }) {
+  if (!videos.length) {
+    return h("div", { style: S.hint }, busy ? "正在加载…" : "这里还没有内容");
+  }
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.grid },
+      videos.map((video) => h(BiliCard, { key: video.bvid, video, onOpen })),
+    ),
+    hasMore
+      ? h(
+          "div",
+          { style: S.footer },
+          h(
+            "button",
+            {
+              type: "button",
+              style: S.buttonGhost,
+              disabled: busy,
+              onClick: () => {
+                if (!busy) onMore();
+              },
+            },
+            busy ? "正在加载…" : "加载更多",
+          ),
+        )
+      : null,
+  );
+}
+
+/**
+ * B 站面板：推荐 / 热门 / UP 主空间 + 扫码登录。
+ *
+ * 只消费 `/api/bili/*`。三件必须说清的事：
+ *
+ * 1. **登录是 passport 扫码**，不是抖音那套 WebView 采 Cookie。后端 `/api/bili/
+ *    qr_generate` 直接回 `qr_svg`（data URI），这里只要贴出来 + 每 2 秒轮询。
+ * 2. **未登录也能用**：推荐/热门/空间都走访客态（buvid + WBI 签名）。空间完整
+ *    投稿被风控时后端会降级到「置顶 + 合集」，回包带 `degraded`，这里要如实
+ *    把提示显示出来，不能让用户以为那就是全部。
+ * 3. **播放交给浏览器**，理由见 `openExternal`。
+ */
+function BiliPanel({ onLog }) {
+  const [status, setStatus] = useState(null);
+  const [sub, setSub] = useState("recommend");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [mid, setMid] = useState("");
+  const [feed, setFeed] = useState({ videos: [], page: 1, fresh: 1, busy: false, hasMore: true });
+  const [qr, setQr] = useState(null);
+  const timer = useRef(0);
+  const seq = useRef(0);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const data = await getJson("/api/bili/status");
+      setStatus(data);
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadStatus();
+    return () => {
+      if (timer.current) window.clearInterval(timer.current);
+    };
+  }, [loadStatus]);
+
+  const loadFeed = useCallback(
+    async (which, page, fresh, append) => {
+      const mine = ++seq.current;
+      setFeed((prev) => ({ ...prev, busy: true }));
+      setError("");
+      setNotice("");
+      try {
+        let data;
+        if (which === "popular") {
+          data = await postJson("/api/bili/popular", { page });
+        } else if (which === "space") {
+          if (!mid.trim()) throw new Error("先填一个 UP 主 mid（主页地址里 /space/ 后面那串数字）");
+          data = await postJson("/api/bili/space_videos", { mid: mid.trim(), page });
+        } else {
+          data = await postJson("/api/bili/recommend", { fresh_index: fresh });
+        }
+        if (mine !== seq.current) return;
+        const list = Array.isArray(data.videos) ? data.videos : [];
+        setFeed((prev) => ({
+          videos: append ? prev.videos.concat(list) : list,
+          page: which === "recommend" ? page : Number(data.page) || page,
+          fresh: which === "recommend" ? (Number(data.fresh_index) || fresh) + 1 : prev.fresh,
+          busy: false,
+          hasMore: Boolean(data.has_more) && list.length > 0,
+        }));
+        // 后端降级时要明确告诉用户「这不是全部」。
+        if (data.degraded && data.message) setNotice(data.message);
+        if (onLog) onLog(`B 站 ${which}：${list.length} 条${data.degraded ? "（降级）" : ""}`, "info");
+      } catch (err) {
+        if (mine !== seq.current) return;
+        setFeed((prev) => ({ ...prev, busy: false }));
+        setError(err && err.message ? err.message : String(err));
+      }
+    },
+    [mid, onLog],
+  );
+
+  useEffect(() => {
+    loadFeed(sub, 1, 1, false);
+    // 只在切换子页时重拉；`mid` 由「查看」按钮显式触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sub]);
+
+  /* ── 扫码登录 ── */
+
+  const stopPolling = useCallback(() => {
+    if (timer.current) {
+      window.clearInterval(timer.current);
+      timer.current = 0;
+    }
+  }, []);
+
+  const startQr = useCallback(async () => {
+    setError("");
+    setNotice("");
+    try {
+      const data = await postJson("/api/bili/qr_generate", {});
+      const key = String(data.key || "");
+      if (!key) throw new Error("B 站没有下发二维码 key");
+      setQr({ key, svg: String(data.qr_svg || ""), url: String(data.url || ""), state: "waiting_scan" });
+      stopPolling();
+      timer.current = window.setInterval(async () => {
+        try {
+          const poll = await postJson("/api/bili/qr_poll", { key });
+          if (poll.logged_in) {
+            stopPolling();
+            setQr(null);
+            await loadStatus();
+            // 登录后 WBI key 会换，第一页重拉一次。
+            //
+            // ★ 顺序不能反：`loadFeed` 开头会 `setNotice("")` 清提示，先拉再写
+            // 才能让「已登录」留在界面上（真机验证时就是被它清掉的）。
+            await loadFeed(sub, 1, 1, false);
+            setNotice(`已登录 B 站（uid ${poll.mid || "?"}）`);
+            return;
+          }
+          if (poll.state === "expired") {
+            stopPolling();
+            setQr(null);
+            setError("二维码已过期，请重新获取");
+            return;
+          }
+          if (poll.state) setQr((prev) => (prev ? { ...prev, state: poll.state } : prev));
+        } catch (err) {
+          stopPolling();
+          setQr(null);
+          setError(err && err.message ? err.message : String(err));
+        }
+      }, 2000);
+    } catch (err) {
+      setError(err && err.message ? err.message : String(err));
+    }
+  }, [loadFeed, loadStatus, stopPolling, sub]);
+
+  const loggedIn = Boolean(status && status.logged_in);
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.head },
+      h(
+        "span",
+        { style: S.chip },
+        loggedIn ? `已登录 B 站 · uid ${status.mid || "?"}` : "B 站：未登录（访客也能看推荐/热门）",
+      ),
+      loggedIn
+        ? null
+        : h("button", { type: "button", style: S.buttonGhost, onClick: startQr }, "扫码登录 B 站"),
+      h(
+        "button",
+        {
+          type: "button",
+          style: S.buttonGhost,
+          onClick: () => {
+            loadStatus();
+            loadFeed(sub, 1, 1, false);
+          },
+        },
+        "刷新",
+      ),
+    ),
+    qr
+      ? h(
+          "div",
+          { style: { ...S.userRow, flexDirection: "column", alignItems: "flex-start", gap: "8px" } },
+          h("div", { style: { fontSize: "0.8rem", fontWeight: 700, color: "var(--color-text)" } }, "用 B 站 App 扫码登录"),
+          qr.svg
+            ? h("img", { src: qr.svg, alt: "B 站登录二维码", width: 200, height: 200 })
+            : h("div", { style: S.hint }, "二维码渲染失败，可点下面的链接在浏览器里打开"),
+          h(
+            "div",
+            { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } },
+            qr.state === "waiting_confirm" ? "已扫码，请在手机上确认" : qr.state === "waiting_scan" ? "等待扫码…" : qr.state,
+          ),
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px" } },
+            qr.url ? h("button", { type: "button", style: S.buttonSmall, onClick: () => openExternal(qr.url) }, "在浏览器打开") : null,
+            h(
+              "button",
+              {
+                type: "button",
+                style: S.buttonSmall,
+                onClick: () => {
+                  stopPolling();
+                  setQr(null);
+                },
+              },
+              "取消",
+            ),
+          ),
+        )
+      : null,
+    h(
+      "div",
+      { style: S.tabs },
+      h(TabButton, { active: sub === "recommend", onClick: () => setSub("recommend") }, "推荐"),
+      h(TabButton, { active: sub === "popular", onClick: () => setSub("popular") }, "热门"),
+      h(TabButton, { active: sub === "space", onClick: () => setSub("space") }, "UP 主空间"),
+    ),
+    sub === "space"
+      ? h(
+          "form",
+          {
+            style: S.head,
+            onSubmit: (event) => {
+              event.preventDefault();
+              loadFeed("space", 1, 1, false);
+            },
+          },
+          h("input", {
+            style: S.input,
+            placeholder: "UP 主 mid（主页 /space/ 后面那串数字）",
+            value: mid,
+            inputMode: "numeric",
+            onChange: (event) => setMid(event.target.value.replace(/[^\d]/g, "")),
+          }),
+          h("button", { type: "submit", style: S.button }, "查看"),
+        )
+      : null,
+    notice ? h("div", { style: { ...S.hint, color: "var(--color-text-secondary)" } }, notice) : null,
+    error ? h("div", { style: S.error }, error) : null,
+    h(BiliGrid, {
+      videos: feed.videos,
+      busy: feed.busy,
+      hasMore: feed.hasMore,
+      onOpen: (video) => {
+        if (video && video.bvid) openExternal(`${BILI_BASE}/video/${video.bvid}`);
+      },
+      onMore: () => loadFeed(sub, feed.page + 1, feed.fresh, true),
+    }),
+  );
+}
+
 /* ────────────────────────────── 主视图 ────────────────────────────── */
 
 const TABS = [
@@ -457,6 +827,8 @@ const TABS = [
   { id: "friend", label: "朋友" },
   { id: "later", label: "稍后再看" },
   { id: "users", label: "达人" },
+  // 第二个平台：B 站。接口在 `src/bili.rs`，纯 HTTP（WBI 签名），不走 WebView。
+  { id: "bili", label: "B 站" },
 ];
 
 export function DiscoverView() {
@@ -1055,6 +1427,9 @@ export function DiscoverView() {
           )
         : null,
     );
+  } else if (tab === "bili") {
+    // 抖音的搜索框对 B 站没有意义，所以这个分支自己带控件（见 `BiliPanel`）。
+    body = h(BiliPanel, { onLog: log });
   }
 
   return h(
@@ -1083,7 +1458,10 @@ export function DiscoverView() {
         "刷新",
       ),
     ),
-    h(
+    // 抖音的搜索框在 B 站分支里没用（那边有自己的 mid 输入），直接不渲染。
+    tab === "bili"
+      ? null
+      : h(
       "form",
       {
         style: S.head,
@@ -1100,7 +1478,7 @@ export function DiscoverView() {
       }),
       h("button", { type: "submit", style: S.button }, "搜索"),
     ),
-    suggest.length
+    suggest.length && tab !== "bili"
       ? h(
           "div",
           { style: S.suggestBox },

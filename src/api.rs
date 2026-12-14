@@ -335,6 +335,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::read_api::routes())
         .merge(crate::group_api::routes())
         .merge(crate::collect_folders::routes())
+        .merge(crate::bili::routes())
         // ★ 2026-12-11：未知 `/api/*` 必须回 404 JSON，不能落到静态目录。
         //
         // 主路由在 `main.rs` 上挂了 `ServeDir::fallback(index.html)` —— 那是给
@@ -2964,7 +2965,42 @@ const MEDIA_PROXY_ALLOW_SUFFIXES: &[&str] = &[
     "snssdk.com",
     "bytedance.com",
     "zijieapi.com",
+    // ── B 站（第二个平台）────────────────────────────────────────────
+    // ★ 2026-12-14 实测：B 站图床对 `Referer: https://www.douyin.com/` 回 **403**，
+    // 对 `bilibili.com` 或空 Referer 回 200。所以除了放行域名，`build_req` 里
+    // 还要按目标主机换 Referer（见 `media_proxy_referer`），否则前端封面全空。
+    "hdslb.com",
+    "biliimg.com",
+    "bilivideo.com",
+    "bilibili.com",
 ];
+
+/// 从绝对 URL 里取小写主机名（解析失败回空串）。
+fn target_host_bare(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .unwrap_or_default()
+}
+
+/// 代理目标该带哪个 `Referer`。
+///
+/// 抖音 CDN 只认 `douyin.com`；B 站图床/视频分片只认 `bilibili.com`（带抖音的
+/// Referer 实测直接 403），所以必须按主机分流，不能一个常量走天下。
+fn media_proxy_referer(host: &str) -> &'static str {
+    if host.ends_with("hdslb.com")
+        || host.ends_with("biliimg.com")
+        || host.ends_with("bilivideo.com")
+        || host.ends_with("bilibili.com")
+    {
+        "https://www.bilibili.com/"
+    } else {
+        "https://www.douyin.com/"
+    }
+}
 
 /// `host` 是否等于 `suffix` 或它的子域（`evil-douyin.com` 不算）。
 fn host_matches_suffix(host: &str, suffix: &str) -> bool {
@@ -3081,7 +3117,10 @@ async fn media_proxy(
         let mut req = download_http
             .get(target)
             .header(header::USER_AGENT, http::UA)
-            .header(header::REFERER, "https://www.douyin.com/")
+            .header(
+                header::REFERER,
+                media_proxy_referer(&target_host_bare(target)),
+            )
             .header(header::ACCEPT, "*/*")
             .header(header::ACCEPT_ENCODING, "identity;q=1, *;q=0");
         if let Some(range) = range_header.as_ref() {
@@ -4510,6 +4549,45 @@ mod share_link_tests {
                 media_proxy_host(bad).is_err(),
                 "必须拒绝：{bad}"
             );
+        }
+    }
+
+    /// B 站封面必须能过代理，且 Referer 要换成 `bilibili.com`。
+    ///
+    /// ★ 2026-12-14 实测：`i1.hdslb.com` 带 `Referer: https://www.douyin.com/`
+    /// 回 **403**，带 `bilibili.com` 或空 Referer 回 200 —— 只放行域名不改
+    /// Referer 的话，B 站 tab 里的封面会全空。
+    #[test]
+    fn media_proxy_allows_bilibili_and_swaps_referer() {
+        for ok in [
+            "https://i1.hdslb.com/bfs/archive/2e42752824225a1c578db1d66fe7ea727c9b7a68.jpg",
+            "https://archive.biliimg.com/bfs/archive/fc245aa2544774ae8457374bba45c81b7e098d8d.jpg",
+            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1/2/x.m4s?e=1",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        ] {
+            assert!(media_proxy_host(ok).is_ok(), "B 站域名应当放行：{ok}");
+            assert_eq!(
+                media_proxy_referer(&target_host_bare(ok)),
+                "https://www.bilibili.com/",
+                "B 站目标必须换 Referer：{ok}"
+            );
+        }
+
+        // 抖音目标仍然用抖音 Referer；未知/空主机回落到抖音，不会 panic。
+        for dy in [
+            "https://v11-weba.douyinvod.com/x/video/tos/cn/?a=1",
+            "https://p3-pc-sign.douyinpic.com/a.jpeg",
+        ] {
+            assert_eq!(
+                media_proxy_referer(&target_host_bare(dy)),
+                "https://www.douyin.com/"
+            );
+        }
+        assert_eq!(media_proxy_referer(&target_host_bare("坏地址")), "https://www.douyin.com/");
+
+        // 只加后缀白名单，不能因此把「长得像」的假域放进来。
+        for bad in ["https://evil-hdslb.com/x.jpg", "https://hdslb.com.evil.tld/x.jpg"] {
+            assert!(media_proxy_host(bad).is_err(), "假域必须拒绝：{bad}");
         }
     }
 

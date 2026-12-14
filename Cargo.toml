@@ -37,6 +37,14 @@ flate2 = "1"
 wry = "0.53"
 tao = "0.34"
 image = "0.25"
+# B 站扫码登录用的二维码：前端是手写的 ES 模块，没有 npm 工具链可用，塞一个
+# QR 编码器进去不如让服务端直接渲好。`qr_generate` 回一个 `data:image/svg+xml`
+# 的 data URI 就能显示，前端零依赖。
+#
+# 用默认特性（`svg` + `image` + `pic`）：`image 0.25` 本来就在依赖树里，
+# 不会多编一份；反过来关掉 `pic` 有把 `render::svg` 一起关掉的风险，
+# 而本机不许编译、只能靠 CI 验，所以这里选「默认值」这条确定性更高的路。
+qrcode = "0.14"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 

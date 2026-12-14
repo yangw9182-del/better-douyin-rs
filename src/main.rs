@@ -12,6 +12,7 @@
 
 mod action_api;
 mod api;
+mod bili;
 mod collect_folders;
 mod comment_image;
 mod comment_links;
