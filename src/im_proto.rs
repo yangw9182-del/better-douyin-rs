@@ -39,6 +39,20 @@ fn string_field(field: u32, value: &str) -> Vec<u8> {
     bytes_field(field, value.as_bytes())
 }
 
+// 给别的模块（直播 WS 的 ack 帧）拼 protobuf 用的公开入口。这里只是把内部
+// writer 暴露出来，不新增实现 —— 编码规则必须只有一份。
+pub fn proto_int(field: u32, value: u64) -> Vec<u8> {
+    int_field(field, value)
+}
+
+pub fn proto_bytes(field: u32, value: &[u8]) -> Vec<u8> {
+    bytes_field(field, value)
+}
+
+pub fn proto_string(field: u32, value: &str) -> Vec<u8> {
+    string_field(field, value)
+}
+
 fn map_entry(field: u32, k: &str, v: &str) -> Vec<u8> {
     let mut inner = string_field(1, k);
     inner.extend(string_field(2, v));

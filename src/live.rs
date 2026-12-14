@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::http::{DouyinClient, UA};
-use crate::im_proto::{Field, Fields};
+use crate::im_proto::{Field, Fields, proto_bytes, proto_int, proto_string};
 use crate::sign;
 
 pub const LIVE_ORIGIN: &str = "https://live.douyin.com";
@@ -151,20 +151,27 @@ impl LiveCategory {
 
 // ────────────────────────────── 弹幕解码 ──────────────────────────────
 
-/// 参考项目 `live_messages.go:25` 的 `LiveMessages`：解一帧直播推送。
+/// 一帧推送解出来的东西：消息 + （需要时）必须回给抖音的 ack 帧。
 ///
-/// 入参是 `/webcast/im/fetch/` 响应体或 WS 二进制帧的**原始字节**。返回空 Vec 是
-/// 正常情况（心跳 / 应答帧的 field 8 为空）。
-///
-/// 目前轮询路径直接解的是已经 `Fields::parse` 过的响应（省一次重复解析），所以这里
-/// 暂时只被单测用到；WS 那一路（`live_ws.go`）搬过来时就是它的入口。
-#[allow(dead_code)]
-pub fn live_messages(frame: &[u8]) -> Result<Vec<LiveMessage>, String> {
+/// ack 不是可选的礼貌：`Response.field9 != 0` 时服务端会**一直重发**同一批消息直到
+/// 收到 ack（参考项目 `live_ws.go:93` 的注释与 `live_upgrade_test.go` 的断言）。
+pub struct PushFrame {
+    pub messages: Vec<LiveMessage>,
+    pub ack: Option<Vec<u8>>,
+}
+
+/// 解一帧推送（`/webcast/im/fetch/` 响应体或 WS 二进制帧都走这里）。
+pub fn decode_push_frame(frame: &[u8]) -> Result<PushFrame, String> {
     let push = Fields::parse(frame);
     let data = match field_bytes(&push, 8) {
         Some(raw) if !raw.is_empty() => raw.to_vec(),
         // 心跳或应答：没有消息体。
-        _ => return Ok(Vec::new()),
+        _ => {
+            return Ok(PushFrame {
+                messages: Vec::new(),
+                ack: None,
+            });
+        }
     };
     let data = if data.starts_with(&[0x1f, 0x8b]) {
         gunzip_limited(&data).map_err(|e| format!("直播推送解压失败: {e}"))?
@@ -172,7 +179,36 @@ pub fn live_messages(frame: &[u8]) -> Result<Vec<LiveMessage>, String> {
         data
     };
     let batch = Fields::parse(&data);
-    Ok(decode_batch(&batch))
+    // ack PushFrame：field 2 = 本帧 log_id，field 7 = "ack"，field 8 = 本批 internal_ext。
+    let ack = if field_int(&batch, 9) != 0 {
+        Some(ack_frame(
+            field_int(&push, 2),
+            field_bytes(&batch, 5).unwrap_or(&[]),
+        ))
+    } else {
+        None
+    };
+    Ok(PushFrame {
+        messages: decode_batch(&batch),
+        ack,
+    })
+}
+
+/// ack 帧：`field 2 = log_id`、`field 7 = "ack"`、`field 8 = internal_ext`。
+///
+/// 单独抽出来是因为它只依赖两个已解出的值，不碰网络，可以离线断言（编码规则
+/// 全仓库只有这一份，WS 那一路也必须用它）。
+pub fn ack_frame(log_id: u64, internal_ext: &[u8]) -> Vec<u8> {
+    let mut out = proto_int(2, log_id);
+    out.extend(proto_string(7, "ack"));
+    out.extend(proto_bytes(8, internal_ext));
+    out
+}
+
+/// 只要消息的入口（轮询路径与单测用；WS 路径要 ack，用 [`decode_push_frame`]）。
+#[allow(dead_code)]
+pub fn live_messages(frame: &[u8]) -> Result<Vec<LiveMessage>, String> {
+    decode_push_frame(frame).map(|push| push.messages)
 }
 
 fn gunzip_limited(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -1114,6 +1150,12 @@ async fn live_enter_cookie(client: &DouyinClient, force_refresh: bool) -> String
         Some(ttwid) => format!("{ttwid}; {AC_NONCE}"),
         None => AC_NONCE.to_string(),
     }
+}
+
+/// 给 `live_ws` 用的公开入口：推送信道是**匿名**通道，用这份 Cookie 而不是登录态
+/// 那一份（登录 Cookie 带 ticket_guard 痕迹，混进来会被判异常）。
+pub async fn enter_cookie(client: &DouyinClient, force_refresh: bool) -> String {
+    live_enter_cookie(client, force_refresh).await
 }
 
 // ────────────────────────────── 网络：房间信息 ──────────────────────────────

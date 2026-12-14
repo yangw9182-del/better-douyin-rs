@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::api::SharedState;
 use crate::live;
+use crate::live_ws;
 
 fn ok(value: impl Into<Value>) -> Response {
     Json(value.into()).into_response()
@@ -135,6 +136,10 @@ async fn live_room(State(state): State<SharedState>, Json(payload): Json<Value>)
 }
 
 /// 拉一批直播弹幕。同一房间反复调用即持续轮询（游标在服务端保存）。
+///
+/// ★ 推送优先：这个房间的 WS 信道一旦连上（`live_ws`），这里就直接读本地缓冲，
+/// **不打上游**。连不上/断了/签名失败时才退回 HTTP 轮询 —— 两条路对前端是同一个
+/// 接口、同一份 `{messages, wait_ms}`，前端一行都不用改。
 async fn live_messages(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let web_rid = str_of(&payload, &["web_rid", "webRid", "rid"]);
     let room_id = str_of(&payload, &["room_id", "roomId"]);
@@ -146,6 +151,35 @@ async fn live_messages(State(state): State<SharedState>, Json(payload): Json<Val
         Err(resp) => return resp,
     };
 
+    // ① 已经有信道并且还活着：直接吐缓冲。空消息是正常情况（这 2 秒没人说话），
+    //    不能用「空 = 没连上」来判断，否则会退化成每个 tick 都多打一次轮询。
+    if let Some(channel) = live_ws::channel(&room_id) {
+        if channel.live() {
+            let messages = channel.drain();
+            return ok(json!({
+                "success": true,
+                "source": "ws",
+                "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+                "wait_ms": 2000,
+            }));
+        }
+    } else if !web_rid.is_empty() {
+        // ② 还没有信道：用匿名 Cookie 起一条（签名走页面，失败只记账不报错）。
+        let cookie = live::enter_cookie(&client, false).await;
+        if let Some(channel) = live_ws::ensure_channel(&room_id, &web_rid, cookie) {
+            if channel.live() {
+                let messages = channel.drain();
+                return ok(json!({
+                    "success": true,
+                    "source": "ws",
+                    "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+                    "wait_ms": 2000,
+                }));
+            }
+        }
+    }
+
+    // ③ 兜底：原来的 HTTP 轮询。
     let key = room_id.clone();
     // ★ 轮询必须串行：cursor 是这条流的水位线。做法是「把轮询器从表里取出来」而不是
     // 在 await 期间握着锁 —— `std::sync::MutexGuard` 不是 Send，握到 await 里
@@ -172,6 +206,7 @@ async fn live_messages(State(state): State<SharedState>, Json(payload): Json<Val
             let out: Vec<Value> = messages.iter().map(message_json).collect();
             ok(json!({
                 "success": true,
+                "source": "poll",
                 "messages": out,
                 "wait_ms": wait.as_millis() as u64,
             }))
@@ -179,6 +214,11 @@ async fn live_messages(State(state): State<SharedState>, Json(payload): Json<Val
         // 出错就把游标丢掉：下一次从头开始，别拿一个可能已失效的水位线继续。
         Err(err) => fail(err),
     }
+}
+
+/// 直播推送信道的诊断快照（哪个房间连着、重连了几次、最后一条错误）。
+async fn live_ws_status() -> Response {
+    ok(live_ws::status_json())
 }
 
 /// 当前进行中的福袋（没有就 `id: "0"`）。
@@ -789,6 +829,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/live_comment", post(live_comment))
         .route("/api/live_gifts", post(live_gifts))
         .route("/api/live_gift_send", post(live_gift_send))
+        .route("/api/live_ws_status", get(live_ws_status))
 }
 
 #[cfg(test)]
