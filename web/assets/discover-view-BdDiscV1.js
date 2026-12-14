@@ -27,6 +27,7 @@
  *
  *   `/api/bili/status`  `/api/bili/qr_generate`  `/api/bili/qr_poll`
  *   `/api/bili/recommend`  `/api/bili/popular`  `/api/bili/space_videos`
+ *   `/api/bili/search`  `/api/bili/suggest`  `/api/bili/hot_search`  `/api/bili/ranking`
  *
  * 三处刻意的取舍：
  *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
@@ -622,6 +623,300 @@ function BiliGrid({ videos, onOpen, onMore, hasMore, busy }) {
   );
 }
 
+/* ─────────────────── B 站搜索子页（热搜词 / 建议词 / 视频 / 用户）─────────────────── */
+
+/**
+ * 搜索子页。
+ *
+ * 三个后端接口的分工（都是访客可用，实测过）：
+ * - `POST /api/bili/hot_search`：进页面就拉，填满「大家正在搜」；
+ * - `POST /api/bili/suggest`：输入 400ms 后拉建议词（**另一个域**，
+ *   `s.search.bilibili.com`，api 域会回 HTML）；
+ * - `POST /api/bili/search`：一次给 `videos` + `users` 两组，页签只是本地切换，
+ *   不重复请求。`has_more` 由后端按 `page < numPages` 算。
+ *
+ * 标题里的 `<em class="keyword">` 已由后端剥掉（`strip_search_markup`），
+ * 这里当纯文本渲染。
+ */
+function BiliSearch({ onOpen, onLog }) {
+  const [keyword, setKeyword] = useState("");
+  const [terms, setTerms] = useState([]);
+  const [hot, setHot] = useState({ words: [], loaded: false });
+  const [view, setView] = useState("video");
+  const [error, setError] = useState("");
+  const [res, setRes] = useState({
+    keyword: "",
+    videos: [],
+    users: [],
+    page: 0,
+    pages: 0,
+    total: 0,
+    busy: false,
+    done: false,
+  });
+  const seq = useRef(0);
+
+  // 「大家正在搜」只拉一次；失败就静默留空（搜索框本身还能用）。
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const data = await postJson("/api/bili/hot_search", { limit: 12 });
+        if (alive) setHot({ words: Array.isArray(data.words) ? data.words : [], loaded: true });
+      } catch {
+        if (alive) setHot({ words: [], loaded: true });
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 建议词：防抖 400ms，并且过滤掉「跟输入完全相同」的那条。
+  useEffect(() => {
+    const text = keyword.trim();
+    if (!text) {
+      setTerms([]);
+      return undefined;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await postJson("/api/bili/suggest", { term: text });
+        const list = Array.isArray(data.terms) ? data.terms : [];
+        setTerms(list.filter((word) => word && word !== text).slice(0, 8));
+      } catch {
+        setTerms([]);
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
+  const runSearch = useCallback(
+    async (raw, page, append) => {
+      const text = String(raw == null ? keyword : raw).trim();
+      if (!text) return;
+      const mine = ++seq.current;
+      setError("");
+      setRes((prev) => ({ ...prev, busy: true }));
+      if (!append) {
+        setKeyword(text);
+        setTerms([]);
+      }
+      try {
+        const data = await postJson("/api/bili/search", { keyword: text, page: page || 1 });
+        if (mine !== seq.current) return;
+        const videos = Array.isArray(data.videos) ? data.videos : [];
+        const users = Array.isArray(data.users) ? data.users : [];
+        setRes((prev) => ({
+          keyword: text,
+          videos: append ? prev.videos.concat(videos) : videos,
+          users: append ? prev.users.concat(users) : users,
+          page: Number(data.page) || page || 1,
+          pages: Number(data.pages) || 0,
+          total: Number(data.total) || 0,
+          busy: false,
+          done: true,
+        }));
+        if (onLog) onLog(`B 站搜索「${text}」：${videos.length} 视频 / ${users.length} 用户`, "info");
+      } catch (err) {
+        if (mine !== seq.current) return;
+        setRes((prev) => ({ ...prev, busy: false, done: true }));
+        setError(err && err.message ? err.message : String(err));
+      }
+    },
+    [keyword, onLog],
+  );
+
+  const showHot = !res.done && !res.busy;
+  const hasMore = res.page > 0 && res.pages > 0 && res.page < res.pages;
+
+  return h(
+    "div",
+    null,
+    h(
+      "form",
+      {
+        style: S.head,
+        onSubmit: (event) => {
+          event.preventDefault();
+          runSearch(keyword, 1, false);
+        },
+      },
+      h("input", {
+        style: S.input,
+        placeholder: "搜 B 站视频 / UP 主（访客也能搜）",
+        value: keyword,
+        onChange: (event) => setKeyword(event.target.value),
+      }),
+      h("button", { type: "submit", style: S.button }, res.busy ? "搜索中…" : "搜索"),
+    ),
+    terms.length
+      ? h(
+          "div",
+          { style: S.suggestBox },
+          terms.map((word) =>
+            h("button", { key: word, type: "button", style: S.suggestChip, onClick: () => runSearch(word, 1, false) }, word),
+          ),
+        )
+      : null,
+    error ? h("div", { style: S.error }, error) : null,
+    showHot
+      ? h(
+          "div",
+          null,
+          h("div", { style: { ...S.hint, padding: "4px 0 10px" } }, "大家正在搜"),
+          hot.words.length
+            ? h(
+                "div",
+                { style: S.hotList },
+                hot.words.map((item, index) =>
+                  h(
+                    "div",
+                    { key: `${item.keyword}-${index}`, style: S.hotRow, onClick: () => runSearch(item.keyword, 1, false) },
+                    h("span", { style: S.hotIndex }, String(index + 1)),
+                    h("span", { style: S.hotWord }, item.show_name || item.keyword),
+                  ),
+                ),
+              )
+            : h("div", { style: S.hint }, hot.loaded ? "热搜暂时取不到（风控或网络），直接输入关键词也行" : "正在加载热搜…"),
+        )
+      : null,
+    res.done
+      ? h(
+          "div",
+          null,
+          h(
+            "div",
+            { style: S.head },
+            h(
+              "span",
+              { style: S.chip },
+              `「${res.keyword}」共 ${formatCount(res.total)} 条${res.pages ? ` · 第 ${res.page}/${res.pages} 页` : ""}`,
+            ),
+            h(TabButton, { active: view === "video", onClick: () => setView("video") }, `视频 ${res.videos.length}`),
+            h(TabButton, { active: view === "user", onClick: () => setView("user") }, `UP 主 ${res.users.length}`),
+          ),
+          view === "video"
+            ? h(BiliGrid, {
+                videos: res.videos,
+                busy: res.busy,
+                hasMore,
+                onOpen,
+                onMore: () => runSearch(res.keyword, res.page + 1, true),
+              })
+            : h(
+                "div",
+                { style: S.hotList },
+                res.users.length
+                  ? res.users.map((user) =>
+                      h(
+                        "div",
+                        {
+                          key: String(user.mid),
+                          style: { ...S.userRow, cursor: "pointer" },
+                          title: user.sign || "",
+                          onClick: () => openExternal(`${BILI_BASE}/space/${user.mid}`),
+                        },
+                        user.avatar
+                          ? h("img", { src: mediaUrl(user.avatar, "image"), alt: "", style: S.userAvatar })
+                          : null,
+                        h(
+                          "div",
+                          { style: { minWidth: 0, display: "flex", flexDirection: "column", gap: "2px" } },
+                          h("span", { style: { fontSize: "0.85rem", fontWeight: 700, color: "var(--color-text)" } }, user.name),
+                          h(
+                            "span",
+                            { style: { fontSize: "0.72rem", color: "var(--color-text-muted)" } },
+                            `${formatCount(user.fans)} 粉丝 · ${formatCount(user.videos)} 投稿`,
+                          ),
+                          user.sign
+                            ? h(
+                                "span",
+                                {
+                                  style: {
+                                    fontSize: "0.72rem",
+                                    color: "var(--color-text-muted)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  },
+                                },
+                                user.sign,
+                              )
+                            : null,
+                        ),
+                      ),
+                    )
+                  : h("div", { style: S.hint }, "这次没有匹配到 UP 主"),
+              ),
+        )
+      : null,
+  );
+}
+
+/* ───────────────────────── B 站排行子页 ───────────────────────── */
+
+/** 分区 id 取自 B 站网页版的分区表；`rid=0` 是全站。 */
+const BILI_RIDS = [
+  { rid: 0, label: "全站" },
+  { rid: 1, label: "动画" },
+  { rid: 3, label: "音乐" },
+  { rid: 4, label: "游戏" },
+  { rid: 5, label: "娱乐" },
+  { rid: 36, label: "知识" },
+  { rid: 119, label: "鬼畜" },
+  { rid: 129, label: "舞蹈" },
+  { rid: 160, label: "生活" },
+  { rid: 181, label: "影视" },
+  { rid: 188, label: "数码" },
+];
+
+/**
+ * 排行榜子页。后端 `/api/bili/ranking` 走未签名的 `/x/web-interface/ranking/v2`，
+ * 访客 `code:0`，一次 100 条，所以没有翻页（`hasMore` 恒 false）。
+ */
+function BiliRank({ onOpen, onLog }) {
+  const [rid, setRid] = useState(0);
+  const [state, setState] = useState({ videos: [], note: "", busy: false, loaded: false });
+  const [error, setError] = useState("");
+  const seq = useRef(0);
+
+  useEffect(() => {
+    const mine = ++seq.current;
+    setState((prev) => ({ ...prev, busy: true }));
+    setError("");
+    (async () => {
+      try {
+        const data = await postJson("/api/bili/ranking", { rid, type: "all" });
+        if (mine !== seq.current) return;
+        const videos = Array.isArray(data.videos) ? data.videos : [];
+        setState({ videos, note: String(data.note || ""), busy: false, loaded: true });
+        if (onLog) onLog(`B 站排行 rid=${rid}：${videos.length} 条`, "info");
+      } catch (err) {
+        if (mine !== seq.current) return;
+        setState((prev) => ({ ...prev, busy: false, loaded: true }));
+        setError(err && err.message ? err.message : String(err));
+      }
+    })();
+  }, [rid, onLog]);
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.tabs },
+      BILI_RIDS.map((item) =>
+        h(TabButton, { key: String(item.rid), active: item.rid === rid, onClick: () => setRid(item.rid) }, item.label),
+      ),
+    ),
+    state.note ? h("div", { style: { ...S.hint, padding: "0 0 10px" } }, state.note) : null,
+    error ? h("div", { style: S.error }, error) : null,
+    state.busy && !state.videos.length ? h("div", { style: S.hint }, "正在加载排行榜…") : null,
+    state.loaded ? h(BiliGrid, { videos: state.videos, busy: state.busy, hasMore: false, onOpen }) : null,
+  );
+}
+
 /* ───────────────────── B 站播放页（内置播放 + 弹幕 + 评论）───────────────────── */
 
 /** 一条弹幕从右边缘滑到左边缘用的秒数（B 站网页版约 8 秒）。 */
@@ -1102,7 +1397,7 @@ function BiliPlayer({ bvid, onBack, onLog }) {
  *
  * 1. **登录是 passport 扫码**，不是抖音那套 WebView 采 Cookie。后端 `/api/bili/
  *    qr_generate` 直接回 `qr_svg`（data URI），这里只要贴出来 + 每 2 秒轮询。
- * 2. **未登录也能用**：推荐/热门/空间都走访客态（buvid + WBI 签名）。空间完整
+ * 2. **未登录也能用**：推荐/热门/排行/搜索/空间都走访客态（buvid + WBI 签名）。空间完整
  *    投稿被风控时后端会降级到「置顶 + 合集」，回包带 `degraded`，这里要如实
  *    把提示显示出来，不能让用户以为那就是全部。
  * 3. **播放走内置播放页**（`BiliPlayer`）：后端 `playurl` 取渐进式 MP4，
@@ -1176,6 +1471,8 @@ function BiliPanel({ onLog }) {
   );
 
   useEffect(() => {
+    // 搜索/排行是自带请求的子页，不归 `loadFeed` 管（切过去别白发推荐请求）。
+    if (sub === "search" || sub === "rank") return;
     loadFeed(sub, 1, 1, false);
     // 只在切换子页时重拉；`mid` 由「查看」按钮显式触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1210,7 +1507,7 @@ function BiliPanel({ onLog }) {
             //
             // ★ 顺序不能反：`loadFeed` 开头会 `setNotice("")` 清提示，先拉再写
             // 才能让「已登录」留在界面上（真机验证时就是被它清掉的）。
-            await loadFeed(sub, 1, 1, false);
+            if (sub !== "search" && sub !== "rank") await loadFeed(sub, 1, 1, false);
             setNotice(`已登录 B 站（uid ${poll.mid || "?"}）`);
             return;
           }
@@ -1264,7 +1561,7 @@ function BiliPanel({ onLog }) {
                 style: S.buttonGhost,
                 onClick: () => {
                   loadStatus();
-                  loadFeed(sub, 1, 1, false);
+                  if (sub !== "search" && sub !== "rank") loadFeed(sub, 1, 1, false);
                 },
               },
               "刷新",
@@ -1307,6 +1604,8 @@ function BiliPanel({ onLog }) {
             { style: S.tabs },
             h(TabButton, { active: sub === "recommend", onClick: () => setSub("recommend") }, "推荐"),
             h(TabButton, { active: sub === "popular", onClick: () => setSub("popular") }, "热门"),
+            h(TabButton, { active: sub === "rank", onClick: () => setSub("rank") }, "排行"),
+            h(TabButton, { active: sub === "search", onClick: () => setSub("search") }, "搜索"),
             h(TabButton, { active: sub === "space", onClick: () => setSub("space") }, "UP 主空间"),
           ),
           sub === "space"
@@ -1331,16 +1630,20 @@ function BiliPanel({ onLog }) {
             : null,
           notice ? h("div", { style: { ...S.hint, color: "var(--color-text-secondary)" } }, notice) : null,
           error ? h("div", { style: S.error }, error) : null,
-          h(BiliGrid, {
-            videos: feed.videos,
-            busy: feed.busy,
-            hasMore: feed.hasMore,
-            // 点卡片开内置播放页；内置播不了时播放页里有「在浏览器打开」。
-            onOpen: (video) => {
-              if (video && video.bvid) setPlaying(video.bvid);
-            },
-            onMore: () => loadFeed(sub, feed.page + 1, feed.fresh, true),
-          }),
+          // 点卡片开内置播放页；内置播不了时播放页里有「在浏览器打开」。
+          sub === "search"
+            ? h(BiliSearch, { onOpen: (video) => video && video.bvid && setPlaying(video.bvid), onLog })
+            : sub === "rank"
+              ? h(BiliRank, { onOpen: (video) => video && video.bvid && setPlaying(video.bvid), onLog })
+              : h(BiliGrid, {
+                  videos: feed.videos,
+                  busy: feed.busy,
+                  hasMore: feed.hasMore,
+                  onOpen: (video) => {
+                    if (video && video.bvid) setPlaying(video.bvid);
+                  },
+                  onMore: () => loadFeed(sub, feed.page + 1, feed.fresh, true),
+                }),
         );
 
   return h("div", null, body);

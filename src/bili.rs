@@ -659,6 +659,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/danmaku", post(video_danmaku))
         .route("/api/bili/comments", post(comments))
         .route("/api/bili/related", post(related))
+        .route("/api/bili/search", post(search))
+        .route("/api/bili/suggest", post(suggest))
+        .route("/api/bili/hot_search", post(hot_search))
+        .route("/api/bili/ranking", post(ranking))
         // 视频流不走 `/api/media/proxy`：那条路会把每段 Range 夹到 4 MB、还会
         // 对图片做缩放，播放/拖动进度会被拖死。这里只做「补 Referer + 透传 Range」。
         .route("/api/bili/stream", get(stream))
@@ -2197,6 +2201,408 @@ async fn related(State(state): State<SharedState>, Json(payload): Json<Value>) -
     ok(json!({ "success": true, "videos": videos_of(&items) }))
 }
 
+/* ─────────────────────── 搜索 / 热搜 / 建议词 / 排行 ─────────────────────── */
+
+/// 搜索页专用的 Referer（`api.bilibili.com` 的搜索接口它认这个）。
+const SEARCH_REFERER: &str = "https://search.bilibili.com/";
+/// 建议词在**另一个域**（`s.search.bilibili.com`），不是 `api.bilibili.com`。
+const BASE_SUGGEST: &str = "https://s.search.bilibili.com";
+
+/// 去掉搜索结果标题里的高亮标签：`【<em class="keyword">周杰伦</em>】` → `【周杰伦】`。
+///
+/// ★ 搜索接口的 `title` 是**带 HTML 的**（命中词包在 `<em class="keyword">` 里），
+/// 直接塞进 React 会当成文本显示成一串标签。这里只做「剥标签 + 反转义」，
+/// 不渲染成富文本 —— 前端没有 dangerouslySetInnerHTML 这种口子。
+fn strip_search_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+/// 搜索结果的 `duration` 是 `"419:2"` / `"1:02:03"` 这种**字符串**（不是秒数）。
+///
+/// 按「从右往左进位」解析：最后一个数是秒，倒数第二个是分，再往前是小时。
+/// `"419:2"` = 419 分 2 秒 = 25142 秒 —— 实测 100 首合集的时长就这么长。
+fn parse_clock_secs(raw: &str) -> i64 {
+    let text = raw.trim();
+    if text.is_empty() {
+        return 0;
+    }
+    let mut total = 0i64;
+    let mut scale = 1i64;
+    for part in text.rsplit(':') {
+        let digits: String = part.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        match digits.parse::<i64>() {
+            Ok(value) => total += value * scale,
+            Err(_) => return 0,
+        }
+        scale = scale.saturating_mul(60);
+    }
+    total
+}
+
+/// 搜索结果里的视频条目归一。
+///
+/// 搜索接口的字段是**扁平**的（`author` / `mid` / `uface` / `play` / `danmaku`），
+/// 和推荐流/空间投稿的嵌套 `owner`/`stat` 完全不同，所以不能复用 `video_of`。
+fn search_video_of(item: &Value) -> Option<Value> {
+    let bvid = item.get("bvid").and_then(|v| v.as_str()).unwrap_or("");
+    let title = strip_search_markup(item.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+    if bvid.is_empty() || title.is_empty() {
+        return None;
+    }
+    // `pic` 是 `//i0.hdslb.com/...`，`cover` 有时带 `http:`。
+    let cover = item
+        .get("pic")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("cover").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim_start_matches("//")
+        .to_string();
+    let cover_url = if cover.is_empty() {
+        String::new()
+    } else if cover.starts_with("http") {
+        cover
+    } else {
+        format!("https://{cover}")
+    };
+    let avatar = item
+        .get("uface")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("upic").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim_start_matches("//")
+        .to_string();
+    let avatar_url = if avatar.is_empty() {
+        String::new()
+    } else if avatar.starts_with("http") {
+        avatar
+    } else {
+        format!("https://{avatar}")
+    };
+    // `play` / `danmaku` 有时是数字、有时是字符串（"12180"）。`video_review` 是弹幕数。
+    let count_of = |key: &str| -> i64 {
+        item.get(key)
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .unwrap_or(0)
+    };
+    Some(json!({
+        "bvid": bvid,
+        "aid": count_of("aid"),
+        "title": title,
+        "desc": item.get("description").or_else(|| item.get("desc")).and_then(|v| v.as_str()).unwrap_or(""),
+        "cover_url": cover_url,
+        "duration": parse_clock_secs(item.get("duration").and_then(|v| v.as_str()).unwrap_or("")),
+        "pubdate": count_of("pubdate"),
+        "author": {
+            "mid": count_of("mid").max(count_of("uid")),
+            "name": item.get("author").and_then(|v| v.as_str()).unwrap_or("").trim(),
+            "avatar": avatar_url,
+        },
+        "statistics": {
+            "play": count_of("play"),
+            "like": count_of("like"),
+            "danmaku": count_of("video_review").max(count_of("danmaku")),
+        },
+        "type_name": item.get("typename").and_then(|v| v.as_str()).unwrap_or(""),
+    }))
+}
+
+/// 搜索里的用户条目归一（只在「用户」页签用）。
+fn search_user_of(item: &Value) -> Option<Value> {
+    let mid = field_i64(item, "mid");
+    let name = item.get("uname").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if mid <= 0 || name.is_empty() {
+        return None;
+    }
+    let avatar = item
+        .get("upic")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches("//")
+        .to_string();
+    Some(json!({
+        "mid": mid,
+        "name": name,
+        "sign": item.get("usign").and_then(|v| v.as_str()).unwrap_or(""),
+        "fans": field_i64(item, "fans"),
+        "videos": field_i64(item, "videos"),
+        "avatar": if avatar.is_empty() { String::new() } else if avatar.starts_with("http") { avatar } else { format!("https://{avatar}") },
+        "level": field_i64(item, "level"),
+    }))
+}
+
+/// `POST /api/bili/search` body: `{"keyword": "周杰伦", "page": 1, "kind": "video"|"user"}`
+///
+/// ★ 实测：**签名版** `/x/web-interface/wbi/search/type` 与未签名的
+/// `/x/web-interface/search/type` 对访客都回 **HTTP 412**（风控）；而未签名的
+/// `/x/web-interface/search/all/v2?keyword=` 访客 `code:0`，一次给 20 条视频 +
+/// 用户/番剧等分组。所以这里走 all/v2，再从 `data.result[]` 按
+/// `result_type` 挑出 `video` / `bili_user` 两组。
+async fn search(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let keyword = str_of(&payload, "keyword");
+    if keyword.is_empty() {
+        return fail("缺少 keyword");
+    }
+    let page = int_of(&payload, "page", 1).max(1);
+    let kind = match str_of(&payload, "kind").as_str() {
+        "user" => "user",
+        _ => "video",
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/web-interface/search/all/v2",
+        &[("keyword", keyword.clone()), ("page", page.to_string())],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, SEARCH_REFERER).await {
+        Ok(body) => body,
+        Err(e) => {
+            return if e.is_risk() {
+                fail(format!(
+                    "B 站搜索被风控（{}）。搜索接口对访客限流很紧，过一会儿再试或登录后重试",
+                    e.message
+                ))
+            } else {
+                fail(e.message)
+            };
+        }
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let mut videos = Vec::new();
+    let mut users = Vec::new();
+    for group in body
+        .pointer("/data/result")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        let result_type = group.get("result_type").and_then(|v| v.as_str()).unwrap_or("");
+        let list = group
+            .get("data")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        match result_type {
+            "video" => {
+                for item in &list {
+                    if let Some(video) = search_video_of(item) {
+                        videos.push(video);
+                    }
+                }
+            }
+            "bili_user" => {
+                for item in &list {
+                    if let Some(user) = search_user_of(item) {
+                        users.push(user);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let total = body
+        .pointer("/data/numResults")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let pages = body
+        .pointer("/data/numPages")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    ok(json!({
+        "success": true,
+        "keyword": keyword,
+        "kind": kind,
+        "page": page,
+        "total": total,
+        "pages": pages,
+        "has_more": page < pages,
+        "suggest_keyword": body.pointer("/data/suggest_keyword").and_then(|v| v.as_str()).unwrap_or(""),
+        // 两个列表都给出去：前端「视频」页签用 videos，「用户」页签用 users。
+        "videos": if kind == "user" { Vec::new() } else { videos },
+        "users": users,
+    }))
+}
+
+/// `POST /api/bili/suggest` body: `{"term": "周杰伦"}`
+///
+/// 建议词在 `s.search.bilibili.com/main/suggest`（**不是** api 域，走 api 域回 HTML）。
+/// 回 `result.tag[]`，每条带 `value`（纯词）和 `name`（带高亮的 HTML）。
+async fn suggest(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let term = str_of(&payload, "term");
+    if term.is_empty() {
+        return ok(json!({ "success": true, "terms": [] }));
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = format!(
+        "{BASE_SUGGEST}/main/suggest?term={}",
+        urlencoding::encode(&term)
+    );
+    let body = match get_json_ref(&http, &url, &cookie, SEARCH_REFERER).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let mut terms: Vec<String> = Vec::new();
+    for tag in body
+        .pointer("/result/tag")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        let value = tag
+            .get("value")
+            .and_then(|v| v.as_str())
+            .or_else(|| tag.get("term").and_then(|v| v.as_str()))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if value.is_empty() || terms.iter().any(|t| t == &value) {
+            continue;
+        }
+        terms.push(value);
+    }
+    ok(json!({ "success": true, "terms": terms }))
+}
+
+/// `POST /api/bili/hot_search` —— 搜索框下面的「大家正在搜」。
+///
+/// ★ 实测**未签名**的 `/x/web-interface/search/square?limit=10` 也回 `code:0`
+/// （签名版一样），所以这里用未签名那条，省掉一次 WBI key 刷新。
+async fn hot_search(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let limit = int_of(&payload, "limit", 10).clamp(1, 30);
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/web-interface/search/square",
+        &[("limit", limit.to_string())],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, SEARCH_REFERER).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let mut words = Vec::new();
+    for item in body
+        .pointer("/data/trending/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        let keyword = item
+            .get("keyword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if keyword.is_empty() {
+            continue;
+        }
+        let show = item
+            .get("show_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(keyword);
+        words.push(json!({ "keyword": keyword, "show_name": show }));
+    }
+    ok(json!({ "success": true, "words": words }))
+}
+
+/// `POST /api/bili/ranking` body: `{"rid": 0, "type": "all"}`
+///
+/// 排行榜 `/x/web-interface/ranking/v2`：访客未签名 `code:0`，`rid=0`（全站）
+/// 一次回 100 条。`rid` 是分区 id（1=动画、4=游戏…），`type` 是 `all`/`origin`。
+async fn ranking(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let rid = int_of(&payload, "rid", 0).max(0);
+    let kind = match str_of(&payload, "type").as_str() {
+        "origin" => "origin",
+        _ => "all",
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/web-interface/ranking/v2",
+        &[("rid", rid.to_string()), ("type", kind.to_string())],
+    );
+    let body = match get_json_ref(
+        &http,
+        &url,
+        &cookie,
+        "https://www.bilibili.com/v/popular/rank/all/",
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let items = body
+        .pointer("/data/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let videos = videos_of(&items);
+    ok(json!({
+        "success": true,
+        "rid": rid,
+        "type": kind,
+        "videos": videos,
+        "note": body.pointer("/data/note").and_then(|v| v.as_str()).unwrap_or(""),
+    }))
+}
+
 /* ───────────────────────────── 视频流代理 ───────────────────────────── */
 
 /// `GET /api/bili/stream?url=<播放地址>` —— 透传字节流，只补 `Referer`。
@@ -2792,5 +3198,89 @@ mod tests {
         assert_eq!(quality_label(16), "流畅 360P");
         assert_eq!(quality_label(125), "真彩 HDR");
         assert_eq!(quality_label(0), "未知清晰度");
+    }
+
+    /* ── 搜索 / 建议词 / 热搜 / 排行 ── */
+
+    /// 搜索标题里的高亮标签必须剥掉，实体要反转义。
+    #[test]
+    fn strip_search_markup_removes_em_and_entities() {
+        assert_eq!(
+            strip_search_markup(r#"【无损音质】<em class="keyword">周杰伦</em>歌曲精选100首"#),
+            "【无损音质】周杰伦歌曲精选100首"
+        );
+        assert_eq!(strip_search_markup("A &amp; B &lt;C&gt;"), "A & B <C>");
+        assert_eq!(strip_search_markup("  <em>x</em>  "), "x");
+        assert_eq!(strip_search_markup(""), "");
+    }
+
+    /// 搜索结果的时长是 `"419:2"` 这种字符串：从右往左按 60 进位。
+    #[test]
+    fn parse_clock_secs_reads_minutes_and_hours() {
+        assert_eq!(parse_clock_secs("419:2"), 419 * 60 + 2);
+        assert_eq!(parse_clock_secs("1:02:03"), 3723);
+        assert_eq!(parse_clock_secs("5:0"), 300);
+        assert_eq!(parse_clock_secs("59"), 59);
+        assert_eq!(parse_clock_secs(""), 0);
+        assert_eq!(parse_clock_secs("  "), 0);
+        // 脏数据不能 panic。
+        assert_eq!(parse_clock_secs("abc"), 0);
+        assert_eq!(parse_clock_secs("::"), 0);
+    }
+
+    /// 搜索视频条目是**扁平**结构（author/mid/uface/play），不能用 `video_of`。
+    #[test]
+    fn search_video_of_flattens_bilibili_search_fields() {
+        let item = json!({
+            "bvid": "BV1q4FTeBEMj",
+            "aid": 113911642789603i64,
+            "title": "<em class=\"keyword\">周杰伦</em>歌曲精选100首",
+            "pic": "//i0.hdslb.com/bfs/archive/a.jpg",
+            "duration": "419:2",
+            "pubdate": 1738326240,
+            "author": " 无损音乐合集 ",
+            "mid": 1346923466,
+            "uface": "//i1.hdslb.com/bfs/face/f.jpg",
+            "play": "66026608",
+            "video_review": 29186,
+            "danmaku": 29186,
+            "typename": "电台",
+            "description": "描述"
+        });
+        let v = search_video_of(&item).expect("合法搜索结果必须留下");
+        assert_eq!(v["title"], "周杰伦歌曲精选100首");
+        assert_eq!(v["duration"], 419 * 60 + 2);
+        assert_eq!(v["author"]["name"], "无损音乐合集");
+        assert_eq!(v["author"]["mid"], 1346923466);
+        assert_eq!(v["author"]["avatar"], "https://i1.hdslb.com/bfs/face/f.jpg");
+        assert_eq!(v["cover_url"], "https://i0.hdslb.com/bfs/archive/a.jpg");
+        assert_eq!(v["statistics"]["play"], 66026608, "字符串数字也要解析");
+        assert_eq!(v["statistics"]["danmaku"], 29186);
+        assert_eq!(v["type_name"], "电台");
+
+        assert!(search_video_of(&json!({ "title": "没 bvid" })).is_none());
+        assert!(search_video_of(&json!({ "bvid": "BV1", "title": "<em></em>" })).is_none());
+    }
+
+    /// 搜索用户条目：头像补协议、没 mid/名字的丢掉。
+    #[test]
+    fn search_user_of_normalizes_and_filters() {
+        let item = json!({
+            "mid": 1745584728,
+            "uname": " 杰威尔音乐 ",
+            "usign": "签名",
+            "fans": 1124056,
+            "videos": 127,
+            "upic": "//i1.hdslb.com/bfs/face/u.jpg",
+            "level": 6
+        });
+        let u = search_user_of(&item).expect("合法用户必须留下");
+        assert_eq!(u["name"], "杰威尔音乐");
+        assert_eq!(u["avatar"], "https://i1.hdslb.com/bfs/face/u.jpg");
+        assert_eq!(u["fans"], 1124056);
+        assert_eq!(u["level"], 6);
+
+        assert!(search_user_of(&json!({ "mid": 0, "uname": "x" })).is_none());
+        assert!(search_user_of(&json!({ "mid": 7, "uname": "  " })).is_none());
     }
 }
