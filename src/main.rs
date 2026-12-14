@@ -14,6 +14,7 @@ mod action_api;
 mod api;
 mod collect_folders;
 mod comment_links;
+mod comment_mentions;
 mod config;
 mod download_api;
 mod downloads;

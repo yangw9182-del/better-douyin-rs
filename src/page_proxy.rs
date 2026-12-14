@@ -3113,24 +3113,46 @@ pub async fn comment_publish(
     text: &str,
     reply_id: &str,
     reply_to_reply_id: &str,
+    mentions: &[crate::comment_mentions::PublishMention],
 ) -> Result<Value, String> {
+    // ★ 先 trim 再解析提及：`text_extra` 的偏移相对**发出去的那段文本**，
+    // 前端草稿里可能带首尾空白/换行，直接拿原串算会整体偏几格。
+    let text = text.trim();
+    let resolved = crate::comment_mentions::resolve_mentions(text, mentions);
+    let text_extra = crate::comment_mentions::encode_text_extra(&resolved);
     let url = query_url("/aweme/v1/web/comment/publish/").await;
     let mut pairs = vec![
         ("aweme_id", aweme_id),
         ("text", text),
-        ("text_extra", "[]"),
-        ("is_following", "0"),
-        ("aweme_type", "0"),
+        ("text_extra", text_extra.as_str()),
+        // 参考实现（comment_publish.go）真实前端带的这两个计时字段。
+        ("comment_send_celltime", "0"),
+        ("comment_video_celltime", "0"),
     ];
     if !reply_id.is_empty() {
         pairs.push(("reply_id", reply_id));
-    }
-    if !reply_to_reply_id.is_empty() {
-        pairs.push(("reply_to_reply_id", reply_to_reply_id));
+        pairs.push((
+            "reply_to_reply_id",
+            if reply_to_reply_id.is_empty() {
+                "0"
+            } else {
+                reply_to_reply_id
+            },
+        ));
     }
     let body = form_body(&pairs);
-    parse_result(&page_fetch(&url, &body).await?)
-        .map(|parsed| json!({ "success": true, "message": "评论已发布", "detail": parsed }))
+    parse_result(&page_fetch(&url, &body).await?).map(|parsed| {
+        json!({
+            "success": true,
+            "message": "评论已发布",
+            // 上游有时不回 text_extra；本地按同样规则算一份，前端直接可渲染。
+            "links": crate::comment_links::links_json(
+                text,
+                &crate::comment_mentions::extras_for_links(&resolved),
+            ),
+            "detail": parsed,
+        })
+    })
 }
 
 /// 发送弹幕。

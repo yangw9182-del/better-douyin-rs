@@ -142,6 +142,44 @@ fn str_field(payload: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+/// 评论发布时的 @ 提及列表。
+///
+/// 前端只传「勾了谁」，偏移由后端按最终文本现算（见 `comment_mentions`）。
+/// 三种写法都认，都是数组：
+/// `[{"user_id":"1","sec_uid":"MS4w","nickname":"阿明"}]`、`["阿明"]`、
+/// `[{"name":"阿明","uid":"1"}]`。
+fn mentions_field(payload: &Value) -> Vec<crate::comment_mentions::PublishMention> {
+    use crate::comment_mentions::PublishMention;
+    let Some(list) = payload
+        .get("mentions")
+        .or_else(|| payload.get("mention_list"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|item| {
+            let (user_id, sec_uid, nickname) = if let Some(name) = item.as_str() {
+                (String::new(), String::new(), name.trim().to_string())
+            } else {
+                (
+                    str_field(item, &["user_id", "userId", "uid", "id"]),
+                    str_field(item, &["sec_uid", "secUid", "sec_user_id"]),
+                    str_field(item, &["nickname", "name", "user_name"]),
+                )
+            };
+            if nickname.is_empty() || (user_id.is_empty() && sec_uid.is_empty()) {
+                return None;
+            }
+            Some(PublishMention {
+                user_id,
+                sec_uid,
+                nickname,
+            })
+        })
+        .collect()
+}
+
 /// 确保动作代理窗（CDP 9233）在跑；不在就拉起并等它就绪。
 ///
 /// ⑧ 合集「有时打开没视频」的根因：`get_mix_videos` 原来直接调
@@ -268,11 +306,13 @@ fn call_page_proxy<'a>(
             }
             "comment_publish" => {
                 let text = str_field(payload, &["text"]);
+                let mentions = mentions_field(payload);
                 crate::page_proxy::comment_publish(
                     &aweme_id,
                     &text,
                     &str_field(payload, &["reply_id"]),
                     &str_field(payload, &["reply_to_reply_id"]),
+                    &mentions,
                 )
                 .await
             }

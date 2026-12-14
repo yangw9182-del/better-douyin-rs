@@ -1,9 +1,16 @@
 {
  "fullscreen-player-BplDyva9.js": {
-  "upstream_sha256": "057e0d14b30761b066ecee61a4c82e0150bc77afd6ce42da973568b90cee5636",
-  "patched_sha256": "67e16ba0fbdc5c396a051156c471a3c3a44845a455feb835d5a6c19b8d2afc05",
-  "segments": 4091,
-  "hunks": 9,
-  "added_bytes": 10197
+  "upstream_sha256": "67e16ba0fbdc5c396a051156c471a3c3a44845a455feb835d5a6c19b8d2afc05",
+  "patched_sha256": "8fdf7ac2640a79f193e55eefc23c26c65a3c8c0e27d35fa24f85869be1302788",
+  "segments": 4473,
+  "hunks": 12,
+  "added_bytes": 4595
+ },
+ "index-B4PgFG0T.js": {
+  "upstream_sha256": "7cc793cef4d57db661377069bfdad64f774b77a59c732711d569794ee1b7c45c",
+  "patched_sha256": "8cce8df0a1411c0778778fc88d66470c1920158fbb1f40084fe3adb7c5b89da2",
+  "segments": 12019,
+  "hunks": 3,
+  "added_bytes": 35
  }
 }
