@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -43,7 +43,13 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/get_author_mixes", post(get_author_mixes))
         .route("/api/author_mixes", post(get_author_mixes))
         .route("/api/comment_digg", post(comment_digg))
-        .route("/api/comment_publish", post(comment_publish))
+        // 带图评论要收 base64 data URL：10MB 原图编码后约 13.4MB，而 axum 默认
+        // JSON 体上限是 2MB —— 不放宽的话请求会在进 handler **之前**被 413 拦掉，
+        // 用户只看到「发布失败」。上限与私信图片同一口径（见 `im_upload`）。
+        .route(
+            "/api/comment_publish",
+            post(comment_publish).layer(DefaultBodyLimit::max(comment_body_limit())),
+        )
         // ★ 2026-11-20：页面上下文动作代理（不走纯 HTTP，避免 Argus 烧会话）。
         .route("/api/action_via_page", post(action_via_page))
         // 前端 `Ru()` 用 GET 调重启（`F("/api/restart_app")` 未带 method），
@@ -269,6 +275,14 @@ async fn via_page_ensure(payload: &Value, action: &str) -> Result<Value, String>
     }
 }
 
+/// 评论路由的请求体上限：`MAX_COMMENT_IMAGE_BYTES` 的 base64 膨胀 + JSON 余量。
+///
+/// 与 `im_api::image_body_limit` 同一算法；两处都从各自的「解码后字节上限」
+/// 推出来，改常量时不会出现「一个路由放得下、另一个 413」。
+fn comment_body_limit() -> usize {
+    crate::comment_image::MAX_COMMENT_IMAGE_BYTES / 3 * 4 + 64 * 1024
+}
+
 /// 允许通过 `/api/action_via_page` 分发的动作白名单。
 ///
 /// 与 `call_page_proxy` 的 match 分支必须一一对应：漏一个 = 那个动作永远 400；
@@ -307,12 +321,35 @@ fn call_page_proxy<'a>(
             "comment_publish" => {
                 let text = str_field(payload, &["text"]);
                 let mentions = mentions_field(payload);
+                // 配图：handler 已经把上传结果（ImageX uri/宽高/格式）塞进
+                // `image` 字段；这里转成发布接口要的四个表单参数。
+                // 参考实现缺了 `paste_edit_method` / `one_level_comment_rank`
+                // 会「评论发出去但图不显示」，所以由 `page_proxy` 一并补。
+                let image = payload.get("image").cloned().unwrap_or(Value::Null);
+                let image = crate::comment_image::CommentImage {
+                    uri: str_field(&image, &["uri"]),
+                    width: image
+                        .get("width")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    height: image
+                        .get("height")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    format: str_field(&image, &["format"]),
+                };
+                let pairs = if image.uri.is_empty() {
+                    Vec::new()
+                } else {
+                    image.publish_pairs()
+                };
                 crate::page_proxy::comment_publish(
                     &aweme_id,
                     &text,
                     &str_field(payload, &["reply_id"]),
                     &str_field(payload, &["reply_to_reply_id"]),
                     &mentions,
+                    &pairs,
                 )
                 .await
             }
@@ -1406,11 +1443,101 @@ async fn comment_digg(State(_state): State<SharedState>, Json(payload): Json<Val
 }
 
 /// 发布评论。★ 2026-11-20：改走页面上下文代理（发评论风控最严，纯 HTTP 必烧会话）。
-async fn comment_publish(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
-    if str_field(&payload, &["aweme_id", "awemeId"]).is_empty()
-        || str_field(&payload, &["text"]).is_empty()
-    {
+///
+/// ★ 2026-12-14：支持**带图评论**。前端除了 `text` 还会带 `image_data_url`
+/// （base64 data URL，也可以直接给裸 base64）与可选 `width`/`height`/`file_name`。
+/// 顺序是「先传图、拿到了 uri 才发评论」：传图失败时评论一个字都不会发出去，
+/// 用户看到的只是一句错误 —— 反过来会留下一条缺图的评论。
+///
+/// 只带图不带文字也是合法的（抖音允许纯图评论），所以 `text` 为空时
+/// 只要给了图片就放行。
+async fn comment_publish(
+    State(state): State<SharedState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let aweme_id = str_field(&payload, &["aweme_id", "awemeId"]);
+    if aweme_id.is_empty() {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 aweme_id 或 text");
+    }
+    let raw = str_field(&payload, &["image_data_url", "imageDataUrl"]);
+    let text = str_field(&payload, &["text"]);
+    if text.is_empty() && raw.is_empty() {
+        return fail_code(StatusCode::BAD_REQUEST, "请输入评论内容或添加图片");
+    }
+    let mut payload = payload;
+    if !raw.is_empty() {
+        let bytes = match crate::im_upload::decode_data_url(&raw) {
+            Ok(bytes) => bytes,
+            Err(err) => return ok(json!({ "success": false, "message": err })),
+        };
+        let file_name = str_field(&payload, &["file_name", "fileName"]);
+        let prepared = match crate::comment_image::prepare_comment_image(&bytes, &file_name) {
+            Ok(prepared) => prepared,
+            Err(err) => return ok(json!({ "success": false, "message": err })),
+        };
+        let uid = {
+            let config = state.config.read().await;
+            crate::im::current_uid_of(&config)
+        };
+        if uid.trim().is_empty() {
+            return ok(json!({
+                "success": false,
+                "need_login": true,
+                "message": "请先完成一次登录（缺少当前账号 uid），再发带图评论",
+            }));
+        }
+        let net = state.net.read().await.clone();
+        let (ssl_verify, proxy) = (net.ssl_verify, net.proxy.clone());
+        let http = match crate::im_upload::build_upload_client(ssl_verify, proxy.as_deref()) {
+            Ok(client) => client,
+            Err(err) => return ok(json!({ "success": false, "message": format!("创建上传客户端失败：{err}") })),
+        };
+        let measured = crate::comment_image::CommentImage {
+            uri: String::new(),
+            width: prepared.width,
+            height: prepared.height,
+            format: prepared.format.clone(),
+        };
+        // ★ 上传必须先把代理窗拉起来：换凭证走的是**页面上下文** GET。
+        if !ensure_action_proxy().await {
+            return ok(json!({
+                "success": false,
+                "need_action_proxy": true,
+                "message": "动作代理不可用：代理窗启动超时，请稍后重试",
+            }));
+        }
+        let uploaded = match crate::comment_image::upload_comment_image(
+            &http,
+            &uid,
+            &prepared.data,
+            &prepared.file_name,
+            measured,
+        )
+        .await
+        {
+            Ok(image) => image,
+            Err(err) => {
+                if err.contains(crate::comment_image::NEED_LOGIN) {
+                    return ok(json!({
+                        "success": false,
+                        "need_login": true,
+                        "message": "传图凭证已失效，请重新登录后再发带图评论",
+                    }));
+                }
+                return ok(json!({ "success": false, "message": err }));
+            }
+        };
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "image".into(),
+                json!({
+                    "uri": uploaded.uri,
+                    "width": uploaded.width,
+                    "height": uploaded.height,
+                    "format": uploaded.format,
+                }),
+            );
+        }
     }
     page_action_response(via_page_ensure(&payload, "comment_publish").await)
 }

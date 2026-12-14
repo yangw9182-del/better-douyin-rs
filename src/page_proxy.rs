@@ -3114,6 +3114,7 @@ pub async fn comment_publish(
     reply_id: &str,
     reply_to_reply_id: &str,
     mentions: &[crate::comment_mentions::PublishMention],
+    image_pairs: &[(&str, String)],
 ) -> Result<Value, String> {
     // ★ 先 trim 再解析提及：`text_extra` 的偏移相对**发出去的那段文本**，
     // 前端草稿里可能带首尾空白/换行，直接拿原串算会整体偏几格。
@@ -3139,6 +3140,16 @@ pub async fn comment_publish(
                 reply_to_reply_id
             },
         ));
+    }
+    // 配图：`image_uri_list` / `image_widths` / `image_heights` / `image_formats`
+    // 四个参数必须**一起**带。参考实现还带 `paste_edit_method` 与
+    // `one_level_comment_rank=-1` —— 缺了它们评论能发出去但图不显示。
+    for (key, value) in image_pairs {
+        pairs.push((key, value.as_str()));
+    }
+    if !image_pairs.is_empty() {
+        pairs.push(("paste_edit_method", "non_paste"));
+        pairs.push(("one_level_comment_rank", "-1"));
     }
     let body = form_body(&pairs);
     parse_result(&page_fetch(&url, &body).await?).map(|parsed| {

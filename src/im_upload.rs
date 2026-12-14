@@ -204,7 +204,7 @@ struct UploadAddress {
     extra_headers: Vec<(String, String)>,
 }
 
-fn value_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+pub(crate) fn value_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     let mut cur = value;
     for key in path {
         cur = cur.get(*key)?;
@@ -212,7 +212,7 @@ fn value_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn str_at(value: &Value, path: &[&str]) -> String {
+pub(crate) fn str_at(value: &Value, path: &[&str]) -> String {
     value_at(value, path)
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -220,7 +220,7 @@ fn str_at(value: &Value, path: &[&str]) -> String {
         .to_string()
 }
 
-fn int_at(value: &Value, path: &[&str]) -> i64 {
+pub(crate) fn int_at(value: &Value, path: &[&str]) -> i64 {
     match value_at(value, path) {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
@@ -522,7 +522,7 @@ fn parse_commit(reply: &Value) -> Result<UploadedImage, String> {
 
 /// 统一发请求并解析：非 2xx 也先把 body 里的元数据错误读出来（VOD 的错误在
 /// `ResponseMetadata.Error` 里，光看状态码说不清是签名错还是 space 错）。
-async fn send(builder: reqwest::RequestBuilder, step: &str) -> Result<Value, String> {
+pub(crate) async fn send(builder: reqwest::RequestBuilder, step: &str) -> Result<Value, String> {
     let response = builder
         .send()
         .await
@@ -546,7 +546,7 @@ async fn send(builder: reqwest::RequestBuilder, step: &str) -> Result<Value, Str
     Ok(value)
 }
 
-fn reply_int(value: &Value, keys: &[&str]) -> i64 {
+pub(crate) fn reply_int(value: &Value, keys: &[&str]) -> i64 {
     for key in keys {
         if let Some(found) = value.get(*key) {
             if let Some(n) = found.as_i64() {
@@ -562,7 +562,7 @@ fn reply_int(value: &Value, keys: &[&str]) -> i64 {
     0
 }
 
-fn reply_str(value: &Value, path: &[&str]) -> String {
+pub(crate) fn reply_str(value: &Value, path: &[&str]) -> String {
     // VOD 回的 JSON 字段大小写不固定（`UploadID` / `uploadid` 都出现过），
     // 这里在每一层上做一次大小写兜底。
     let mut cur = value;
@@ -582,7 +582,7 @@ fn reply_str(value: &Value, path: &[&str]) -> String {
     cur.as_str().unwrap_or("").trim().to_string()
 }
 
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
@@ -614,7 +614,7 @@ fn hmac_sha256(key: &[u8], msg: &str) -> Vec<u8> {
 ///
 /// 不能直接用 `urlencoding::encode`：它把 `~` 编成 `%7E`，而 AWS 规范签名要求
 /// `~` 原样保留 —— 少数一个字符，整个签名就废了。
-fn rfc3986(raw: &str) -> String {
+pub(crate) fn rfc3986(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         match byte {
@@ -644,29 +644,45 @@ fn amz_date_now() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// 拼出签名头 + 最终 URL。路径恒为 `/`（VOD 网关把所有动作都放在 query 里）。
-fn signed_request(
-    method: &str,
-    query: &BTreeMap<String, String>,
-    body: Option<&[u8]>,
-    space: &VodSpace,
-) -> Result<(String, HeaderMap), String> {
-    signed_request_at(method, query, body, space, &amz_date_now())
+/// 时间戳（可带时钟偏移）。
+///
+/// 评论传图凭证会回 `current_time`（秒），本地时钟与它差超过一分钟时用它校正 ——
+/// 签名时间戳偏差太大会被网关当过期请求拒掉（`RequestTimeTooSkewed`）。
+pub(crate) fn amz_date_with_offset(offset_secs: i64) -> String {
+    let base = chrono::Utc::now() + chrono::Duration::seconds(offset_secs);
+    base.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// 同上，但时间戳由调用方给 —— 单测要能对着**固定输入**校验签名，
-/// 而不是每次跑都因为 `X-Amz-Date` 变了而「验不了也只能看形状」。
-fn signed_request_at(
+/// AWS4 临时凭据（STS）。VOD 与 ImageX 各自换各的，字段一样。
+#[derive(Debug, Clone)]
+pub(crate) struct Aws4Creds {
+    pub access: String,
+    pub secret: String,
+    pub session: String,
+}
+
+/// 通用 AWS4-HMAC-SHA256 签名（网关、region、service 全部由调用方给）。
+///
+/// 路径恒为 `/`：VOD 与 ImageX 都是 S3 兼容网关，所有动作放在 query 里。
+/// 只签 `x-amz-*` 三类头 —— 与参考实现 `signedUploadRequest` 逐字段一致。
+///
+/// 抽出来是因为评论传图（ImageX，`2018-08-01` / service `imagex`）与私信传图
+/// （VOD，`2020-11-19` / service `vod`）只差这三个常量，签名本体不该抄两遍。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn amz_signed_request(
+    gateway: &str,
+    region: &str,
+    service: &str,
     method: &str,
     query: &BTreeMap<String, String>,
     body: Option<&[u8]>,
-    space: &VodSpace,
+    creds: &Aws4Creds,
     amz_date: &str,
 ) -> Result<(String, HeaderMap), String> {
     let body_hash = sha256_hex(body.unwrap_or(&[]));
     let mut signed: Vec<(String, String)> = vec![
         ("x-amz-date".to_string(), amz_date.to_string()),
-        ("x-amz-security-token".to_string(), space.session.clone()),
+        ("x-amz-security-token".to_string(), creds.session.clone()),
     ];
     if body.is_some() {
         signed.push(("x-amz-content-sha256".to_string(), body_hash.clone()));
@@ -692,14 +708,14 @@ fn signed_request_at(
     let day = amz_date
         .get(..8)
         .ok_or_else(|| "签名时间戳格式不合法".to_string())?;
-    let scope = format!("{day}/{VOD_REGION}/{VOD_SERVICE}/aws4_request");
+    let scope = format!("{day}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let k_date = hmac_sha256(format!("AWS4{}", space.secret).as_bytes(), day);
-    let k_region = hmac_sha256(&k_date, VOD_REGION);
-    let k_service = hmac_sha256(&k_region, VOD_SERVICE);
+    let k_date = hmac_sha256(format!("AWS4{}", creds.secret).as_bytes(), day);
+    let k_region = hmac_sha256(&k_date, region);
+    let k_service = hmac_sha256(&k_region, service);
     let k_signing = hmac_sha256(&k_service, "aws4_request");
     let signature = hex::encode(hmac_sha256(&k_signing, &string_to_sign));
 
@@ -710,7 +726,7 @@ fn signed_request_at(
         }
     };
     insert(&mut headers, "x-amz-date", amz_date);
-    insert(&mut headers, "x-amz-security-token", &space.session);
+    insert(&mut headers, "x-amz-security-token", &creds.session);
     if body.is_some() {
         insert(&mut headers, "x-amz-content-sha256", &body_hash);
     }
@@ -719,20 +735,55 @@ fn signed_request_at(
         "authorization",
         &format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            space.access
+            creds.access
         ),
     );
     Ok((
-        format!("{VOD_GATEWAY}/?{}", canonical_query(query)),
+        format!("{}/?{}", gateway.trim_end_matches('/'), canonical_query(query)),
         headers,
     ))
+}
+
+/// 拼出签名头 + 最终 URL。路径恒为 `/`（VOD 网关把所有动作都放在 query 里）。
+fn signed_request(
+    method: &str,
+    query: &BTreeMap<String, String>,
+    body: Option<&[u8]>,
+    space: &VodSpace,
+) -> Result<(String, HeaderMap), String> {
+    signed_request_at(method, query, body, space, &amz_date_now())
+}
+
+/// 同上，但时间戳由调用方给 —— 单测要能对着**固定输入**校验签名，
+/// 而不是每次跑都因为 `X-Amz-Date` 变了而「验不了也只能看形状」。
+fn signed_request_at(
+    method: &str,
+    query: &BTreeMap<String, String>,
+    body: Option<&[u8]>,
+    space: &VodSpace,
+    amz_date: &str,
+) -> Result<(String, HeaderMap), String> {
+    amz_signed_request(
+        VOD_GATEWAY,
+        VOD_REGION,
+        VOD_SERVICE,
+        method,
+        query,
+        body,
+        &Aws4Creds {
+            access: space.access.clone(),
+            secret: space.secret.clone(),
+            session: space.session.clone(),
+        },
+        amz_date,
+    )
 }
 
 /// CRC-32（IEEE 802.3，与 Go 的 `crc32.ChecksumIEEE` / `crc32fast` 同值）。
 ///
 /// 自己实现而不是加依赖：这条路径只用来填 `Content-CRC32` 头，标准里就一个
 /// 多项式，源码比多一个 crate（还要动 Cargo.lock）更可控。
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut table = [0u32; 256];

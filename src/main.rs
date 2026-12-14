@@ -13,6 +13,7 @@
 mod action_api;
 mod api;
 mod collect_folders;
+mod comment_image;
 mod comment_links;
 mod comment_mentions;
 mod config;
