@@ -1,5 +1,12 @@
 [
  {
+  "at": 4,
+  "drop": 1,
+  "ins": [
+   "c as H,f as Ge,g as Xg,bT as er,bU as ii,bV as Xr,bW as tr,bX as Yt,bY as gc,bZ as bc,b_ as Aa,b$ as yc,c0 as kc,c1 as Fo,c2 as La,c3 as Da,c4 as Oo,m as xt,c5 as _c,c6 as vc,c7 as Ia,c8 as Nc,c9 as Ec,ca as Cc,aI as Wo,cb as jc,cc as Sc,cd as Pc,ce as Tc,cf as Ho,cg as Rc,ch as $r,ci as at,cj as st,ck as Mc,cl as Ac,cm as Lc,cn as Dc,co as Uo,cp as Bo,cq as Ic,bN as Fc,cr as ye,cs as Oc,ct as Wc,cu as Hc,cv as Ko,cw as Uc,cx as Bc,cy as Kc,cz as $c,p as $o,cA as zc,cB as Yc,cC as Xc,cD as qc,h as Gc,cE as Jc,cF as Qc,cG as Zc,cH as Vc,cI as el,cJ as zr,a as tl,cK as nl,cL as rl,cM as zo,cN as al}"
+  ]
+ },
+ {
   "at": 58,
   "drop": 1,
   "ins": [
@@ -166,9 +173,80 @@
   ]
  },
  {
-  "at": 1053,
-  "drop": 1,
+  "at": 1052,
+  "drop": 2,
   "ins": [
+   "\n/* ── bd：文案里的 #话题 / @某人（后端 format::desc_links_of） ──\n * 上游正文是一整块纯文本，链路信息在 `video.desc_links` 里（UTF-16 码元区间，\n * 与 JS 字符串下标同口径，直接 slice）。没拿到这一项就原样显示，不猜。 */\nfunction bdOpenAuthor(name, secUid) {",
+   "\n  try {",
+   "\n    Xg.getState().openUser({",
+   "\n      uid: \"\", nickname: name || \"抖音用户\", avatar_thumb: \"\", avatar_medium: \"\",\n      avatar_larger: \"\", signature: \"\", follower_count: 0, following_count: 0,\n      total_favorited: 0, aweme_count: 0, favoriting_count: 0,\n      is_follow: false, follow_status: 0, sec_uid: secUid || \"\",\n      unique_id: \"\", verify_status: 0,\n    }",
+   ", {",
+   " intent: \"author\", loadVideos: true }",
+   ");",
+   "\n  }",
+   " catch (err) {",
+   " /* store 不可用时什么都不做，别让播放器崩 */ }",
+   "\n}",
+   "\nfunction bdResolveAndOpenAuthor(name) {",
+   "\n  fetch(\"/api/search_mention\", {",
+   "\n    method: \"POST\", credentials: \"same-origin\",\n    headers: {",
+   " \"Content-Type\": \"application/json\" }",
+   ",\n    body: JSON.stringify({",
+   " name: name }",
+   "),\n  }",
+   ").then(function (r) {",
+   " return r.json();",
+   " }",
+   ").then(function (j) {",
+   "\n    if (j && j.success && j.resolved && j.account && j.account.sec_uid) {",
+   "\n      bdOpenAuthor(name, j.account.sec_uid);",
+   "\n    }",
+   "\n  }",
+   ").catch(function () {",
+   " /* 解析不出来就不跳，静默 */ }",
+   ");",
+   "\n}",
+   "\nfunction bdDescNodes(video) {",
+   "\n  var desc = video && typeof video.desc === \"string\" ? video.desc : \"\";",
+   "\n  var links = video && Array.isArray(video.desc_links) ? video.desc_links : [];",
+   "\n  if (!links.length) return desc || \"无描述\";",
+   "\n  var out = [], pos = 0;",
+   "\n  links.forEach(function (lk, idx) {",
+   "\n    var s = Number(lk && lk.start), e = Number(lk && lk.end);",
+   "\n    if (!isFinite(s) || !isFinite(e) || s < pos || e <= s || e > desc.length) return;",
+   "\n    if (s > pos) out.push(desc.slice(pos, s));",
+   "\n    var text = desc.slice(s, e), topic = lk.kind === \"topic\";",
+   "\n    out.push(r.jsx(\"button\", {",
+   "\n      type: \"button\",\n      onClick: function (ev) {",
+   "\n        ev.stopPropagation();",
+   "\n        if (topic) {",
+   "\n          try {",
+   " Xg.getState().search(text.replace(/^#/, \"\"));",
+   " }",
+   " catch (err) {",
+   "}",
+   "\n        }",
+   " else if (lk.sec_uid) {",
+   "\n          bdOpenAuthor(text.replace(/^@/, \"\"), lk.sec_uid);",
+   "\n        }",
+   " else {",
+   "\n          bdResolveAndOpenAuthor(text.replace(/^@/, \"\"));",
+   "\n        }",
+   "\n      }",
+   ",\n      className: topic\n        ? \"text-accent font-semibold hover:underline\"\n        : \"text-info font-semibold hover:underline\",\n      children: text,\n    }",
+   ", \"bd-desc-\" + idx));",
+   "\n    pos = e;",
+   "\n  }",
+   ");",
+   "\n  if (pos < desc.length) out.push(desc.slice(pos));",
+   "\n  return out.length ? out : \"无描述\";",
+   "\n}",
+   "\n/* 调试用：cdp_eval 里直接喂合成 video 验切分逻辑（不影响渲染）。 */\ntry {",
+   " window.__bdDescNodes = bdDescNodes;",
+   " }",
+   " catch (err) {",
+   "}",
+   "\nfunction Lu({",
    "videos:o,initialIndex:i=0,initialMediaIndex:m=0,initialPositionMs:p=0,open:d,onClose:O,onDownload:v,onLoadMore:A,onShowDetail:C,onAuthor:I,onVideoUpdate:K,openComments:E=!1,initialComment:te=null,startMuted:G=!1,mixInfo:Q=null,mixEpisodes:bdMixV=null,mixIndex:bdMixI=0,onPickMixEpisode:bdPickMix=null,onOpenWorks:bdOpenWorks=null,onOpenMixHistory:bdOpenHistory=null,onToggleMixOrder:J,mixOrderLabel:L,mixOrderState:bdOR=null,mixManual:bdOM=!1,mixDetected:bdOD=null,onSetMixOrder:bdSO=null,onVideoIndexChange:$}"
   ]
  },
@@ -821,6 +899,13 @@
    "src:xt(e.url,\"image\"),alt:e.name,loading:\"lazy\",className:\"h-6 w-6 object-contain\"}",
    ")]}",
    ",e.name))}"
+  ]
+ },
+ {
+  "at": 3334,
+  "drop": 1,
+  "ins": [
+   "className:\"mt-1 line-clamp-2 text-[0.82rem] leading-[1.32] text-white/90 [text-shadow:0_1px_3px_rgba(0,0,0,0.8)]\",children:bdDescNodes(s)}"
   ]
  },
  {

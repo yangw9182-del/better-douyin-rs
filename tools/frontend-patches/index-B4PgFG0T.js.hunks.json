@@ -675,6 +675,24 @@
   ]
  },
  {
+  "at": 10530,
+  "drop": 1,
+  "ins": [
+   "let i=null;",
+   "try{",
+   "const u=await fetch(\"/api/unread\",{",
+   "credentials:\"same-origin\"}",
+   ");",
+   "const j=await u.json().catch(()=>null);",
+   "if(j&&j.success&&typeof j.count==\"number\")i={",
+   "success:!0,unread_count:j.count}",
+   "}",
+   "catch{",
+   "}",
+   "if(!i)i=await Qu({"
+  ]
+ },
+ {
   "at": 11194,
   "drop": 1,
   "ins": [

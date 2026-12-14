@@ -8,17 +8,24 @@
  },
  "fullscreen-player-BplDyva9.js": {
   "upstream_sha256": "9315513ea16f31c9d56cb48289f6923e1d4ecb39939f64b594ca9534988cd120",
-  "patched_sha256": "08ef7fc29e76836341c4f67f1b5cade71e833c39bdb1cc3d25d92a7ffca0bbff",
+  "patched_sha256": "b241cd0532db6b268358cca6962301909df1a2849bb5923184647c12f824f74f",
   "segments": 3425,
-  "hunks": 60,
-  "added_bytes": 16807
+  "hunks": 62,
+  "added_bytes": 19515
  },
  "index-B4PgFG0T.js": {
   "upstream_sha256": "74bf3199417ae1524ba32b461ed39895a7ac59985513cbc21907e91a1b57802a",
-  "patched_sha256": "2c44c90e10ca7a943ae2e5ee3235a5ac610a8c0f04bc1ba6525a465bb04fd2ac",
+  "patched_sha256": "7cc793cef4d57db661377069bfdad64f774b77a59c732711d569794ee1b7c45c",
   "segments": 11741,
-  "hunks": 56,
-  "added_bytes": 6665
+  "hunks": 57,
+  "added_bytes": 6867
+ },
+ "notices-view-B0fIW2r9.js": {
+  "upstream_sha256": "5b65d36d72af65c5dd0a023218ab81a342093585c890816b4e164f5e1e7394c8",
+  "patched_sha256": "38de2485afeba386a31775d10e9df7e0134ec5c05f6e64ace9b24dd8ef073653",
+  "segments": 341,
+  "hunks": 2,
+  "added_bytes": 1212
  },
  "settings-view-CUJcVxKM.js": {
   "upstream_sha256": "777b3c2b9ced60d672e12ae0ca925d04a0034c7f28069874c24afb8ae37e9ee4",

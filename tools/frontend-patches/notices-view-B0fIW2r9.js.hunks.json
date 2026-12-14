@@ -1,0 +1,46 @@
+[
+ {
+  "at": 142,
+  "drop": 1,
+  "ins": [
+   "\n/* ── bd：通知已读水位 ──\n * 抖音的 /notice/count/ 不吃已读回执，列表接口的 is_mark_read=1 又会替用户\n * 把整组标已读。所以我们**不改**列表请求，自己记水位：用户真打开面板 →\n * POST /api/notices/seen 抬基线 → 再问一次 /api/unread 拿折算后的红点数。 */\nfunction bdNoticeSeen(payload, applyCount) {",
+   "\n  try {",
+   "\n    var raw = Number(payload && payload.unread_count || 0) || 0;",
+   "\n    var list = payload && Array.isArray(payload.notices) ? payload.notices.slice(0, 10) : [];",
+   "\n    fetch(\"/api/notices/seen\", {",
+   "\n      method: \"POST\", credentials: \"same-origin\",\n      headers: {",
+   " \"Content-Type\": \"application/json\" }",
+   ",\n      body: JSON.stringify({",
+   " raw_unread: raw, notices: list }",
+   "),\n    }",
+   ").then(function () {",
+   "\n      return fetch(\"/api/unread\", {",
+   " credentials: \"same-origin\" }",
+   ");",
+   "\n    }",
+   ").then(function (r) {",
+   "\n      return r.json();",
+   "\n    }",
+   ").then(function (j) {",
+   "\n      if (j && j.success && typeof j.count === \"number\" && typeof applyCount === \"function\") {",
+   "\n        applyCount(j.count);",
+   "\n      }",
+   "\n    }",
+   ").catch(function () {",
+   " /* 老版本后端没这两条路由：静默，红点照旧 */ }",
+   ");",
+   "\n  }",
+   " catch (err) {",
+   " /* 不打扰用户 */ }",
+   "\n}",
+   "\nfunction Le(){"
+  ]
+ },
+ {
+  "at": 153,
+  "drop": 1,
+  "ins": [
+   "f(r=>l?[...r,...c]:c),k(!!e.has_more),M(Number(e.cursor||0)),l||(s(Number(e.unread_count||0)),S(Date.now()),bdNoticeSeen(e,s)),p(\"\")}"
+  ]
+ }
+]
