@@ -374,6 +374,16 @@ pub fn watch_later_videos(body: &Value) -> Vec<Value> {
     videos_of(items.into_iter())
 }
 
+/// 官方「观看历史」的一页（`/aweme/v1/web/history/read/`，参考 `History`）。
+pub fn history_videos(body: &Value) -> Vec<Value> {
+    let items = body
+        .get("aweme_list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    videos_of(items.into_iter())
+}
+
 /// 评论框的「大家都在搜」：`data[].words[].word` 里第一个非空词。
 pub fn comment_search_prompt(body: &Value) -> Option<String> {
     let entries = body.get("data").and_then(|v| v.as_array())?;
@@ -1218,6 +1228,50 @@ async fn watch_later(State(state): State<SharedState>, Json(payload): Json<Value
     }))
 }
 
+/// 官方「观看历史」（搜索页/我的页的「观看历史」）。
+///
+/// 参考 `History`：`max_cursor` 从 0 起，`count=20`；`has_more` 要**上游说还有
+/// **且**游标真的动了**才算 —— 末页之后上游偶发回 `has_more:1` 加不动的游标，
+/// 只看 has_more 会让前端无限翻。
+///
+/// 与 `/api/history/read` 的区别：那条是「上报自查」（走代理页、只回 id、不冷启），
+/// 这条是给人看的列表（走纯 HTTP + 签名，带完整视频信息）。
+async fn history(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let cursor = int_of(&payload, "max_cursor", int_of(&payload, "cursor", 0)).max(0);
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+    let mut params = BTreeMap::new();
+    params.insert("max_cursor".into(), cursor.to_string());
+    params.insert("count".into(), "20".into());
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/history/read/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    let videos = history_videos(&body);
+    let next = body.get("max_cursor").and_then(|v| v.as_i64()).unwrap_or(0);
+    let has_more_upstream = body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    ok(json!({
+        "success": true,
+        "videos": videos,
+        "count": videos.len(),
+        // 游标必须前进，且这一页不是空的 —— 两个条件缺一个都会变成死循环翻页。
+        "has_more": has_more_upstream && next != cursor && !videos.is_empty(),
+        "max_cursor": next,
+    }))
+}
+
 /// 评论框的「大家都在搜」提示词（`business_id=30068` 是评论区的业务号）。
 async fn comment_prompt(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let aweme_id = str_any(&payload, &["aweme_id", "awemeId"]);
@@ -1434,6 +1488,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/follow_feed", post(follow_feed))
         .route("/api/friend_feed", post(friend_feed))
         .route("/api/watch_later", post(watch_later))
+        .route("/api/history", post(history))
         .route("/api/comment_prompt", post(comment_prompt))
         .route("/api/unread", get(unread))
         .route("/api/notices/seen", post(notices_seen))
