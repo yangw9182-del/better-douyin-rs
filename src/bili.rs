@@ -4483,7 +4483,8 @@ mod tests {
         assert!(tags_of(&[]).is_empty());
     }
 
-    /// 章节看点：只留 `type=2`（缺省也认）、秒数合法、文案非空的项；    /// `imgUrl` 的 `http://` 原样保留（B 站给的就是 http，代理会补 Referer）。
+    /// 章节看点：只留 `type=2`（缺省也认）、秒数合法、文案非空的项；
+    /// `imgUrl` 的 `http://` 原样保留（B 站给的就是 http，代理会补 Referer）。
     #[test]
     fn chapters_of_keeps_typed_sane_ranges() {
         let items = vec![

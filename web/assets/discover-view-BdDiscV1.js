@@ -996,6 +996,7 @@ function BiliPgcCard({ ep, onOpen }) {
 function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
   const [play, setPlay] = useState(null);
   const [line, setLine] = useState(0);
+  const [qn, setQn] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [danmaku, setDanmaku] = useState([]);
@@ -1017,11 +1018,9 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
     setLine(0);
     setError("");
     setNotice("");
-    postJson("/api/bili/pgc_playurl", {
-      ep_id: Number(ep.ep_id) || 0,
-      cid: Number(ep.cid) || 0,
-      mode: "mp4",
-    })
+    const body = { ep_id: Number(ep.ep_id) || 0, cid: Number(ep.cid) || 0, mode: "mp4" };
+    if (qn > 0) body.qn = qn;
+    postJson("/api/bili/pgc_playurl", body)
       .then((data) => {
         if (!alive) return;
         setPlay(data.play || null);
@@ -1033,7 +1032,7 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
     return () => {
       alive = false;
     };
-  }, [ep, onLog]);
+  }, [ep, qn, onLog]);
 
   // 弹幕按 cid 取，跟 UGC 一模一样；失败静默（没弹幕也能看）。
   useEffect(() => {
@@ -1120,6 +1119,7 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
   }, [line, lines.length]);
 
   const label = (item) => `${item.index ? `${item.index} ` : ""}${item.title || ""}`.trim() || `ep${item.ep_id}`;
+  const accept = play && Array.isArray(play.accept) ? play.accept : [];
 
   return h(
     "div",
@@ -1129,6 +1129,24 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
       { style: S.head },
       h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回季度"),
       h("div", { style: { ...S.title, marginRight: 0 } }, label(ep)),
+      // 番剧清晰度上限跟账号走（非大会员常见 720P 封顶），所以选项完全按接口下发的画。
+      accept.length > 1
+        ? h(
+            "select",
+            {
+              value: String(qn || (play && play.quality) || ""),
+              style: { ...S.input, flex: "0 0 150px", minWidth: "130px", height: "32px" },
+              onChange: (event) => setQn(Number(event.target.value) || 0),
+            },
+            accept.map((option) =>
+              h(
+                "option",
+                { key: option.qn, value: String(option.qn) },
+                `${option.label}${option.need_login ? "（登录解锁）" : ""}${option.need_vip ? "（大会员）" : ""}`,
+              ),
+            ),
+          )
+        : null,
       h(
         "button",
         {
