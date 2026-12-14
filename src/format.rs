@@ -597,6 +597,179 @@ pub fn mentions_of(aweme: &Value) -> Vec<Value> {
     out
 }
 
+/// 文案里可点的片段：`#话题` 与 `@某人`（参考项目 `desc_links.go::splitDescLinks`）。
+///
+/// 参考实现是一条正则 `https?://[^\s\p{Z}]+|[#@][^\s\p{Z}#@，。！？、：；,.!?:;…]+`
+/// 加两条特判。我们不加 `regex` 依赖（它会拖进来一棵编译期很重的树），
+/// 手写一个等价扫描：URL 整段吃掉（否则 `https://x.com/@user` 里的 `@` 会
+/// 变成一个人），其余只认 `#` / `@` 开头的片段，遇到空白和标点就收尾。
+///
+/// 两道必须的过滤：
+/// 1. `@` 前面紧挨着字母/数字/`. _ % + -` 的是**邮箱**（`a@b.com`），跳过；
+/// 2. 落在 `mentions` 覆盖范围内的位置不再当纯文本扫，直接用上游的 `sec_uid`。
+///
+/// 返回值同时给 UTF-16 码元偏移（`start`/`end`，前端 `slice` 直接可用）和
+/// UTF-8 字节偏移（`byte_start`/`byte_end`）。
+pub fn desc_links_of(desc: &str, mentions: &[Value]) -> Vec<Value> {
+    if desc.is_empty() {
+        return Vec::new();
+    }
+    // 字节位置 → UTF-16 码元位置（只填字符边界，其余 usize::MAX）。
+    let mut u16_at = vec![usize::MAX; desc.len() + 1];
+    let mut u16 = 0usize;
+    for (byte, ch) in desc.char_indices() {
+        u16_at[byte] = u16;
+        u16 += ch.len_utf16();
+    }
+    u16_at[desc.len()] = u16;
+
+    // 上游给的 mention 区间（按起点排好，重叠的丢掉）。
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    for m in mentions {
+        let (Some(s), Some(e)) = (
+            m.get("byte_start").and_then(|v| v.as_u64()),
+            m.get("byte_end").and_then(|v| v.as_u64()),
+        ) else {
+            continue;
+        };
+        let (s, e) = (s as usize, e as usize);
+        let sec_uid = m.get("sec_uid").and_then(|v| v.as_str()).unwrap_or("");
+        if sec_uid.is_empty() || e <= s || e > desc.len() || s < spans.last().map(|x| x.1).unwrap_or(0)
+        {
+            continue;
+        }
+        if !desc.is_char_boundary(s) || !desc.is_char_boundary(e) {
+            continue;
+        }
+        if !desc[s..].starts_with('@') {
+            continue;
+        }
+        spans.push((s, e, sec_uid.to_string()));
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+
+    let push_link = |start: usize, end: usize, sec_uid: &str, out: &mut Vec<Value>| {
+        let text = &desc[start..end];
+        let kind = if text.starts_with('@') { "mention" } else { "topic" };
+        out.push(json!({
+            "kind": kind,
+            "start": u16_at[start],
+            "end": u16_at[end],
+            "byte_start": start,
+            "byte_end": end,
+            "text": text,
+            "sec_uid": sec_uid,
+            // 话题没有 sec_uid，点它应当走搜索；这里给前端一个明确的动作名。
+            "action": if kind == "topic" { "search" } else { "user" },
+        }));
+    };
+
+    // 扫一段纯文本：[from, to)。遇到 URL 整段跳过。
+    let scan_plain = |from: usize, to: usize, out: &mut Vec<Value>| {
+        let mut i = from;
+        while i < to {
+            let rest = &desc[i..to];
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                // 整条 URL 吃掉：它是可点的，但不是我们要的 #/@ 链接，
+                // 关键是别让里面的 `@` 被当成一个人。
+                let mut j = i;
+                for (off, ch) in rest.char_indices() {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    j = i + off + ch.len_utf8();
+                }
+                i = j.max(desc[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(to));
+                continue;
+            }
+            let Some(first) = rest.chars().next() else {
+                break;
+            };
+            if first != '#' && first != '@' {
+                i += first.len_utf8();
+                continue;
+            }
+            // 收尾：空白或标点（`#`/`@` 本身也收尾，`#a@b` 是两个 token）。
+            let mut j = i + first.len_utf8();
+            for ch in desc[j..to].chars() {
+                if ch.is_whitespace() || is_desc_sep(ch) {
+                    break;
+                }
+                j += ch.len_utf8();
+            }
+            if j == i + first.len_utf8() {
+                // 光秃秃的 `#` / `@`，没有内容。
+                i = j;
+                continue;
+            }
+            if first == '@' && is_email_prefix(desc, i) {
+                i = j;
+                continue;
+            }
+            push_link(i, j, "", out);
+            i = j;
+        }
+    };
+
+    let mut last = 0usize;
+    for (s, e, sec_uid) in &spans {
+        scan_plain(last, *s, &mut out);
+        push_link(*s, *e, sec_uid, &mut out);
+        last = *e;
+    }
+    scan_plain(last, desc.len(), &mut out);
+    out
+}
+
+/// 文案分词里算「分隔符」的标点（照抄参考项目的字符集）。
+fn is_desc_sep(ch: char) -> bool {
+    matches!(
+        ch,
+        '#' | '@'
+            | '，'
+            | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '：'
+            | '；'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ':'
+            | ';'
+            | '（'
+            | '）'
+            | '('
+            | ')'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '<'
+            | '>'
+            | '"'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+/// `@` 前面紧挨邮箱字符 → 这是邮箱，不是 @某人。
+fn is_email_prefix(desc: &str, at: usize) -> bool {
+    let Some(prev) = desc[..at].chars().next_back() else {
+        return false;
+    };
+    prev.is_ascii_alphanumeric() || matches!(prev, '.' | '_' | '%' | '+' | '-')
+}
+
 /// 推荐流单条视频（对齐 `/api/recommended_feed` 的 videos[]）。
 pub fn recommended_video(aweme: &Value) -> Option<Value> {
     let aweme_id = aweme.get("aweme_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -741,6 +914,10 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
     // 的 `text_extra` 同一个口径），所以要先建「码元 → 字节」表；偏移落在
     // 代理对中间（emoji 只占半个）就当作没命中，宁可不链也不链错。
     let mentions = mentions_of(aweme);
+    // 文案切分：`#话题` / `@某人` / 邮箱排除 / URL 整段跳过（参考 `splitDescLinks`）。
+    // 前端拿到 links 就能直接渲染成可点片段，不用自己再写一遍分词。
+    let desc_text = aweme.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+    let desc_links = desc_links_of(desc_text, &mentions);
 
     // 图文作品（`images` 非空且没有视频直链）→ `media_type="image"`，
     // `media_urls` 每条都带着自己的 `type`，前端 `as()`/`Ls()` 直接按 type 分派，
@@ -770,6 +947,7 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
         "chapter_bar_color": aweme.get("chapter_bar_color").and_then(|v| v.as_str()).unwrap_or_default(),
         "author_declaration": author_declaration,
         "mentions": mentions,
+        "desc_links": desc_links,
         "author": {
             "uid": author.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
             "nickname": author.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -1365,6 +1543,45 @@ mod tests {
         });
         let video = recommended_video(&aweme).expect("video");
         assert!(video["author_declaration"].is_null());
+    }
+
+    /// 参考 `splitDescLinks`：`#`/`@` 分词、邮箱排除、URL 整段跳过。
+    #[test]
+    fn desc_links_splits_topics_and_mentions() {
+        let desc = "看这个 #风景 吧@甲，邮箱 me@x.com 链接 https://a.com/@ghost";
+        let mentions = vec![json!({
+            "byte_start": "看这个 #风景 吧".len(),
+            "byte_end": "看这个 #风景 吧@甲".len(),
+            "text": "@甲",
+            "sec_uid": "s1",
+        })];
+        let links = desc_links_of(desc, &mentions);
+        let kinds: Vec<&str> = links.iter().map(|l| l["kind"].as_str().unwrap()).collect();
+        let texts: Vec<&str> = links.iter().map(|l| l["text"].as_str().unwrap()).collect();
+        // 邮箱里的 @ 不算；URL 里的 @ghost 也不算。
+        assert_eq!(texts, vec!["#风景", "@甲"]);
+        assert_eq!(kinds, vec!["topic", "mention"]);
+        assert_eq!(links[1]["sec_uid"], "s1");
+        assert_eq!(links[0]["action"], "search");
+        assert_eq!(links[1]["action"], "user");
+    }
+
+    /// 偏移同时给 UTF-16 与字节两套；emoji 打头时两者不相等。
+    #[test]
+    fn desc_links_offsets_cover_utf16_and_bytes() {
+        let desc = "👋#风景";
+        let links = desc_links_of(desc, &[]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["byte_start"], 4);
+        assert_eq!(links[0]["start"], 2, "emoji 占两个 UTF-16 码元");
+        assert_eq!(links[0]["end"], 5);
+    }
+
+    /// 只有裸 `#`/`@`、正文里没有可点片段时给空数组（前端据此走纯文本）。
+    #[test]
+    fn desc_links_empty_when_nothing_clickable() {
+        assert!(desc_links_of("", &[]).is_empty());
+        assert!(desc_links_of("纯文案 # @ 而已", &[]).is_empty());
     }
 
     /// 测试向量逐字照抄参考项目 `mention_test.go:TestVideoMentions`。
