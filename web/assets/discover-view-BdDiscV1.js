@@ -32,6 +32,8 @@
  *     （播放页的进度条预览帧、标签、章节看点刻度）
  *   `/api/bili/interact_state`  `/api/bili/like|coin|fav|follow`  `/api/bili/dm_send`
  *     （后四个是**写接口**，只在用户点击时发，不发探测请求）
+ *   `/api/bili/pgc_timeline`  `/api/bili/pgc_season`  `/api/bili/pgc_playurl`
+ *     （番剧/影视：另一套 PGC API，回包是 `result` 不是 `data`，后端已归一）
  *
  * 三处刻意的取舍：
  *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
@@ -918,6 +920,390 @@ function BiliRank({ onOpen, onLog }) {
     error ? h("div", { style: S.error }, error) : null,
     state.busy && !state.videos.length ? h("div", { style: S.hint }, "正在加载排行榜…") : null,
     state.loaded ? h(BiliGrid, { videos: state.videos, busy: state.busy, hasMore: false, onOpen }) : null,
+  );
+}
+
+/* ───────────────────── B 站番剧 / 影视子页（PGC）───────────────────── */
+
+/**
+ * PGC（番剧/影视）跟 UGC 视频是**两套 API**，这个子页只走 PGC 那三个：
+ *
+ *   `/api/bili/pgc_timeline`  `/pgc/web/timeline`  番剧更新表（按天）
+ *   `/api/bili/pgc_season`    `/pgc/view/web/season` 季度详情 + 全部分集
+ *   `/api/bili/pgc_playurl`   `/pgc/player/web/playurl` 单集取流（渐进式 MP4）
+ *
+ * 三个都是**未签名、访客可用**的读接口；番剧分辨率上限跟账号走（非大会员通常
+ * 720P 封顶），所以后端拿不到目标 `qn` 时不报错，这里就按实际下发的播。
+ *
+ * ★ 前端不用关心 `result` 与 `data` 的区别 —— 后端已经把 PGC 的 `result`
+ * 归一成跟 UGC 一致的形状（`duration` 也从毫秒换成秒）。
+ */
+const BILI_PGC_TYPES = [
+  { types: 1, label: "番剧" },
+  { types: 4, label: "国创" },
+  { types: 2, label: "电影" },
+  { types: 7, label: "电视剧" },
+  { types: 5, label: "纪录片" },
+];
+
+const BILI_WEEK = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+function BiliPgcCard({ ep, onOpen }) {
+  const cover = mediaUrl(ep.cover || "", "image");
+  return h(
+    "div",
+    { style: S.card, onClick: () => onOpen(ep), title: ep.title || "" },
+    h(
+      "div",
+      { style: S.cover },
+      cover
+        ? h("img", {
+            src: cover,
+            alt: "",
+            loading: "lazy",
+            style: S.coverImg,
+            onError: (event) => {
+              event.currentTarget.style.visibility = "hidden";
+            },
+          })
+        : null,
+      ep.pub_time ? h("span", { style: S.badge }, ep.pub_time) : null,
+    ),
+    h(
+      "div",
+      { style: S.cardBody },
+      h("div", { style: S.cardTitle }, ep.title || "（无标题）"),
+      // 更新表的 `pub_index`（"第2话"）和季度的 `index`（"2"）是两种字段，卡片两种都要认。
+      h(
+        "div",
+        { style: S.cardMeta },
+        ep.pub_index || ep.index || "",
+        ep.episode_id ? h("span", null, `ep${ep.episode_id}`) : null,
+      ),
+    ),
+  );
+}
+
+/**
+ * 单集播放页。跟 `BiliPlayer` 同一个套路（渐进式 MP4 + 备份线路切状态），
+ * 差别只是取流接口和分集来源：这里分集是季度里的 `episodes`，不是 bvid。
+ */
+function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
+  const [play, setPlay] = useState(null);
+  const [line, setLine] = useState(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    setPlay(null);
+    setLine(0);
+    setError("");
+    setNotice("");
+    postJson("/api/bili/pgc_playurl", {
+      ep_id: Number(ep.ep_id) || 0,
+      cid: Number(ep.cid) || 0,
+      mode: "mp4",
+    })
+      .then((data) => {
+        if (!alive) return;
+        setPlay(data.play || null);
+        if (onLog) onLog(`B 站番剧 ep${ep.ep_id}：${(data.play && data.play.quality_label) || "已取流"}`, "info");
+      })
+      .catch((err) => {
+        if (alive) setError(err && err.message ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [ep, onLog]);
+
+  const mp4 = play && play.mp4 ? play.mp4 : null;
+  // 跟 UGC 播放页同一套「线路 = 状态」的处理：直接写 el.src 会被重渲刷回去。
+  const lines = useMemo(() => {
+    const primary = (mp4 && mp4.url) || "";
+    const backups = (mp4 && Array.isArray(mp4.backup_urls) && mp4.backup_urls) || [];
+    return [primary, ...backups].filter((url) => url);
+  }, [mp4]);
+  const src = line < lines.length ? `/api/bili/stream?url=${encodeURIComponent(lines[line] || "")}` : "";
+  const canPlay = Boolean(src);
+
+  const handleMediaError = useCallback(() => {
+    if (line + 1 < lines.length) {
+      setLine(line + 1);
+      setNotice(`主线路不可用，已切到备份线路 ${line + 1}`);
+      return;
+    }
+    setError("播放失败：所有线路都取不到数据（这一集可能要大会员或不在当前地区）");
+  }, [line, lines.length]);
+
+  const label = (item) => `${item.index ? `${item.index} ` : ""}${item.title || ""}`.trim() || `ep${item.ep_id}`;
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.head },
+      h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回季度"),
+      h("div", { style: { ...S.title, marginRight: 0 } }, label(ep)),
+      h(
+        "button",
+        {
+          type: "button",
+          style: S.buttonGhost,
+          onClick: () => openExternal(`${BILI_BASE}/bangumi/play/ep${ep.ep_id}`),
+        },
+        "在浏览器打开",
+      ),
+    ),
+    notice ? h("div", { style: { ...S.hint, padding: "0 0 10px" } }, notice) : null,
+    error ? h("div", { style: S.error }, error) : null,
+    h(
+      "div",
+      { style: S.stage },
+      h(
+        "div",
+        { style: S.playerCol },
+        h(
+          "div",
+          { style: S.playerBox },
+          canPlay
+            ? h("video", {
+                key: src,
+                style: S.video,
+                src,
+                controls: true,
+                autoPlay: true,
+                playsInline: true,
+                onError: handleMediaError,
+              })
+            : null,
+          h("div", { style: S.dmLayer }),
+        ),
+        !canPlay ? h("div", { style: S.hint }, play ? "这一集没有可内置播放的 MP4 流（可能只有 DASH 或要大会员），可以点右上角在浏览器打开。" : "正在取播放地址…") : null,
+        play && play.quality_label ? h("div", { style: S.cardMeta }, `当前 ${play.quality_label}`) : null,
+        episodes.length > 1
+          ? h(
+              "div",
+              { style: S.panel },
+              h("div", { style: S.panelTitle }, `分集（${episodes.length}）`),
+              h(
+                "div",
+                { style: S.epRow },
+                episodes.map((item) =>
+                  h(
+                    "button",
+                    {
+                      key: String(item.ep_id),
+                      type: "button",
+                      style: item.ep_id === ep.ep_id ? { ...S.buttonSmall, borderColor: "var(--color-accent)" } : S.buttonSmall,
+                      title: item.title || "",
+                      onClick: () => {
+                        if (item.ep_id !== ep.ep_id) onPick(item);
+                      },
+                    },
+                    label(item),
+                  ),
+                ),
+              ),
+            )
+          : null,
+        loggedIn
+          ? null
+          : h("div", { style: { ...S.hint, padding: "4px 0" } }, "未登录也能看：番剧按访客上限下发清晰度（通常 720P）。"),
+      ),
+    ),
+  );
+}
+
+/** 季度详情页：封面/简介/分集列表，点一集进播放页。 */
+function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
+  const [season, setSeason] = useState(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [ep, setEp] = useState(null);
+
+  useEffect(() => {
+    let alive = true;
+    setBusy(true);
+    setError("");
+    postJson("/api/bili/pgc_season", { season_id: seasonId })
+      .then((data) => {
+        if (!alive) return;
+        const info = data.season || null;
+        setSeason(info);
+        setBusy(false);
+        if (onLog) onLog(`B 站季度 ${seasonId}：${((info && info.episodes) || []).length} 集`, "info");
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setBusy(false);
+        setError(err && err.message ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [seasonId, onLog]);
+
+  if (ep) {
+    return h(BiliPgcPlayer, {
+      key: `ep-${ep.ep_id}`,
+      ep,
+      episodes: (season && season.episodes) || [],
+      onPick: (next) => setEp(next),
+      onBack: () => setEp(null),
+      onLog,
+      loggedIn,
+    });
+  }
+
+  const episodes = season && Array.isArray(season.episodes) ? season.episodes : [];
+  const styles = (season && season.styles) || [];
+  const areas = (season && season.areas) || [];
+  const stat = (season && season.stat) || {};
+  const cover = season && season.cover ? mediaUrl(season.cover, "image") : "";
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.head },
+      h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回更新表"),
+      h("div", { style: { ...S.title, marginRight: 0 } }, (season && season.title) || `季度 ${seasonId}`),
+      season ? h("span", { style: S.chip }, `${season.total || episodes.length} 集`) : null,
+      h(
+        "button",
+        {
+          type: "button",
+          style: S.buttonGhost,
+          onClick: () => openExternal(`${BILI_BASE}/bangumi/play/ss${seasonId}`),
+        },
+        "在浏览器打开",
+      ),
+    ),
+    error ? h("div", { style: S.error }, error) : null,
+    busy && !season ? h("div", { style: S.hint }, "正在加载季度信息…") : null,
+    season
+      ? h(
+          "div",
+          { style: S.stage },
+          cover ? h("img", { src: cover, alt: "", style: { flex: "0 0 180px", width: "180px", borderRadius: "var(--radius-md)", objectFit: "cover" } }) : null,
+          h(
+            "div",
+            { style: { flex: "1 1 320px", minWidth: "260px", display: "flex", flexDirection: "column", gap: "8px" } },
+            styles.length || areas.length
+              ? h(
+                  "div",
+                  { style: { ...S.epRow, gap: "6px" } },
+                  styles.map((name) => h("span", { key: `st-${name}`, style: S.suggestChip }, name)),
+                  areas.map((name) => h("span", { key: `ar-${name}`, style: S.suggestChip }, name)),
+                )
+              : null,
+            h(
+              "div",
+              { style: S.cardMeta },
+              h("span", null, `${formatCount(stat.views)} 播放`),
+              h("span", null, `· ${formatCount(stat.favorites)} 追番`),
+              h("span", null, `· ${formatCount(stat.likes)} 点赞`),
+              season.newest_ep ? h("span", null, `· 更新到 ${season.newest_ep}`) : null,
+            ),
+            season.evaluate ? h("div", { style: { ...S.hint, padding: 0, color: "var(--color-text-secondary)" } }, season.evaluate) : null,
+          ),
+        )
+      : null,
+    episodes.length
+      ? h(
+          "div",
+          { style: { marginTop: "14px" } },
+          h("div", { style: { ...S.panelTitle, marginBottom: "8px" } }, `分集（${episodes.length}）`),
+          h(
+            "div",
+            { style: S.grid },
+            episodes.map((item) =>
+              h(BiliPgcCard, {
+                key: String(item.ep_id),
+                ep: item,
+                onOpen: (picked) => setEp(picked),
+              }),
+            ),
+          ),
+        )
+      : busy
+        ? null
+        : h("div", { style: S.hint }, "这个季度没有可播的分集"),
+  );
+}
+
+/**
+ * 番剧子页：默认进「番剧」更新表（按天分组的卡片），点卡片进季度详情。
+ * 更新表用 `types` 切分类（番剧/国创/电影/电视剧/纪录片），一次请求换一屏。
+ */
+function BiliBangumi({ onLog, loggedIn }) {
+  const [types, setTypes] = useState(1);
+  const [state, setState] = useState({ days: [], busy: false, loaded: false });
+  const [error, setError] = useState("");
+  const [seasonId, setSeasonId] = useState(0);
+  const seq = useRef(0);
+
+  useEffect(() => {
+    const mine = ++seq.current;
+    setState((prev) => ({ ...prev, busy: true }));
+    setError("");
+    postJson("/api/bili/pgc_timeline", { types })
+      .then((data) => {
+        if (mine !== seq.current) return;
+        const days = Array.isArray(data.days) ? data.days : [];
+        setState({ days, busy: false, loaded: true });
+        if (onLog) onLog(`B 站更新表 types=${types}：${days.length} 天`, "info");
+      })
+      .catch((err) => {
+        if (mine !== seq.current) return;
+        setState((prev) => ({ ...prev, busy: false, loaded: true }));
+        setError(err && err.message ? err.message : String(err));
+      });
+  }, [types, onLog]);
+
+  if (seasonId) {
+    return h(BiliSeason, { key: `ss-${seasonId}`, seasonId, onBack: () => setSeasonId(0), onLog, loggedIn });
+  }
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.tabs },
+      BILI_PGC_TYPES.map((item) =>
+        h(TabButton, { key: String(item.types), active: item.types === types, onClick: () => setTypes(item.types) }, item.label),
+      ),
+    ),
+    error ? h("div", { style: S.error }, error) : null,
+    state.busy && !state.days.length ? h("div", { style: S.hint }, "正在加载更新表…") : null,
+    state.loaded && !state.days.length && !error ? h("div", { style: S.hint }, "这一分类最近没有更新") : null,
+    state.days.map((day) =>
+      h(
+        "div",
+        { key: day.date || String(day.day_of_week), style: { marginBottom: "18px" } },
+        h(
+          "div",
+          { style: { ...S.panelTitle, marginBottom: "8px" } },
+          `${day.date || ""}${BILI_WEEK[Number(day.day_of_week)] ? ` · ${BILI_WEEK[Number(day.day_of_week)]}` : ""}`,
+        ),
+        h(
+          "div",
+          { style: S.grid },
+          (day.episodes || []).map((item) =>
+            h(BiliPgcCard, {
+              key: `${day.date}-${item.season_id}-${item.episode_id}`,
+              ep: item,
+              onOpen: (picked) => setSeasonId(Number(picked.season_id) || 0),
+            }),
+          ),
+        ),
+      ),
+    ),
   );
 }
 
@@ -2043,8 +2429,8 @@ function BiliPanel({ onLog }) {
   );
 
   useEffect(() => {
-    // 搜索/排行是自带请求的子页，不归 `loadFeed` 管（切过去别白发推荐请求）。
-    if (sub === "search" || sub === "rank") return;
+    // 搜索/排行/番剧是自带请求的子页，不归 `loadFeed` 管（切过去别白发推荐请求）。
+    if (sub === "search" || sub === "rank" || sub === "bangumi") return;
     loadFeed(sub, 1, 1, false);
     // 只在切换子页时重拉；`mid` 由「查看」按钮显式触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2079,7 +2465,7 @@ function BiliPanel({ onLog }) {
             //
             // ★ 顺序不能反：`loadFeed` 开头会 `setNotice("")` 清提示，先拉再写
             // 才能让「已登录」留在界面上（真机验证时就是被它清掉的）。
-            if (sub !== "search" && sub !== "rank") await loadFeed(sub, 1, 1, false);
+            if (sub !== "search" && sub !== "rank" && sub !== "bangumi") await loadFeed(sub, 1, 1, false);
             setNotice(`已登录 B 站（uid ${poll.mid || "?"}）`);
             return;
           }
@@ -2134,7 +2520,7 @@ function BiliPanel({ onLog }) {
                 style: S.buttonGhost,
                 onClick: () => {
                   loadStatus();
-                  if (sub !== "search" && sub !== "rank") loadFeed(sub, 1, 1, false);
+                  if (sub !== "search" && sub !== "rank" && sub !== "bangumi") loadFeed(sub, 1, 1, false);
                 },
               },
               "刷新",
@@ -2178,6 +2564,7 @@ function BiliPanel({ onLog }) {
             h(TabButton, { active: sub === "recommend", onClick: () => setSub("recommend") }, "推荐"),
             h(TabButton, { active: sub === "popular", onClick: () => setSub("popular") }, "热门"),
             h(TabButton, { active: sub === "rank", onClick: () => setSub("rank") }, "排行"),
+            h(TabButton, { active: sub === "bangumi", onClick: () => setSub("bangumi") }, "番剧"),
             h(TabButton, { active: sub === "search", onClick: () => setSub("search") }, "搜索"),
             h(TabButton, { active: sub === "space", onClick: () => setSub("space") }, "UP 主空间"),
           ),
@@ -2208,7 +2595,9 @@ function BiliPanel({ onLog }) {
             ? h(BiliSearch, { onOpen: (video) => video && video.bvid && setPlaying(video.bvid), onLog })
             : sub === "rank"
               ? h(BiliRank, { onOpen: (video) => video && video.bvid && setPlaying(video.bvid), onLog })
-              : h(BiliGrid, {
+              : sub === "bangumi"
+                ? h(BiliBangumi, { onLog, loggedIn })
+                : h(BiliGrid, {
                   videos: feed.videos,
                   busy: feed.busy,
                   hasMore: feed.hasMore,

@@ -662,6 +662,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/preview", post(preview))
         .route("/api/bili/tags", post(tag_list))
         .route("/api/bili/chapters", post(chapters))
+        // PGC（番剧/影视）：另一套 API，回包字段是 `result` 不是 `data`。
+        .route("/api/bili/pgc_timeline", post(pgc_timeline))
+        .route("/api/bili/pgc_season", post(pgc_season))
+        .route("/api/bili/pgc_playurl", post(pgc_playurl))
         // 互动写接口：都必须登录 + bili_jct。前端只在播放页/卡片上点点，别自动调。
         .route("/api/bili/like", post(like))
         .route("/api/bili/coin", post(coin))
@@ -2452,6 +2456,281 @@ async fn chapters(State(state): State<SharedState>, Json(payload): Json<Value>) 
     ok(json!({ "success": true, "bvid": bvid, "cid": cid, "chapters": chapters_of(&items) }))
 }
 
+/* ─────────────────────── PGC（番剧/影视）─────────────────────── */
+
+/// 番剧时间表的 `result` → 天列表。
+///
+/// ★ 实测（2026-12-14）`/pgc/web/timeline?types=1&before=6&after=6` 回
+/// `result: [{date, day_of_week, episodes: [{season_id, episode_id, title,
+/// cover, pub_time, pub_index}]}]`。`pub_time` 是 **"10:00" 字符串**（当天的
+/// 钟点），不是时间戳 —— 所以原样交出去，别试着转 epoch。
+fn timeline_of(days: &[Value]) -> Vec<Value> {
+    days.iter()
+        .filter_map(|day| {
+            let mut episodes = Vec::new();
+            for ep in day
+                .get("episodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+            {
+                let season_id = field_i64(ep, "season_id");
+                let title = ep
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if season_id <= 0 || title.is_empty() {
+                    continue;
+                }
+                episodes.push(json!({
+                    "season_id": season_id,
+                    "episode_id": field_i64(ep, "episode_id"),
+                    "title": title,
+                    "cover": sheet_url(ep.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+                    "pub_time": ep.get("pub_time").and_then(|v| v.as_str()).unwrap_or(""),
+                    "pub_index": ep.get("pub_index").and_then(|v| v.as_str()).unwrap_or(""),
+                }));
+            }
+            if episodes.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "date": day.get("date").and_then(|v| v.as_str()).unwrap_or(""),
+                "day_of_week": day.get("day_of_week").and_then(|v| v.as_i64()).unwrap_or(0),
+                "episodes": episodes,
+            }))
+        })
+        .collect()
+}
+
+/// `POST /api/bili/pgc_timeline` body: `{}`（可选 `{"types": 1}`）
+///
+/// `/pgc/web/timeline`：番剧更新表。`types` 1=番剧、2=电影、4=纪录片、
+/// 5=国创、7=电视剧（实测 console 客户端用这些值，网页端时间表同源）。
+async fn pgc_timeline(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let kind = match int_of(&payload, "types", 1) {
+        t @ (1 | 2 | 4 | 5 | 7) => t,
+        _ => 1,
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/pgc/web/timeline",
+        &[
+            ("types", kind.to_string()),
+            ("before", "6".to_string()),
+            ("after", "6".to_string()),
+        ],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/anime/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let days = body
+        .pointer("/result")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    ok(json!({ "success": true, "types": kind, "days": timeline_of(&days) }))
+}
+
+/// `/pgc/view/web/season` 的 `result` → 季度详情。
+///
+/// ★ 实测（2026-12-14，season_id=374576）：`result` 里
+/// `season_title/title/evaluate/cover/areas/stars(actually styles)/publish/stat`
+/// 和 `episodes: [{id, ep_id, aid, bvid, cid, title, long_title, cover,
+/// duration(毫秒!), pub_time, badge}]`。`duration` 是**毫秒**（1385000 = 23:05），
+/// 跟 UGC 的秒数不一样，这里统一换成秒交出去，前端不用再记两套。
+fn season_of(result: &Value) -> Value {
+    let mut episodes = Vec::new();
+    for ep in result
+        .get("episodes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        let ep_id = field_i64(ep, "ep_id").max(field_i64(ep, "id"));
+        let cid = field_i64(ep, "cid");
+        if ep_id <= 0 || cid <= 0 {
+            continue;
+        }
+        let long_title = ep
+            .get("long_title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let short = ep
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let duration_ms = field_i64(ep, "duration");
+        episodes.push(json!({
+            "ep_id": ep_id,
+            "aid": field_i64(ep, "aid"),
+            "bvid": ep.get("bvid").and_then(|v| v.as_str()).unwrap_or(""),
+            "cid": cid,
+            "title": if long_title.is_empty() { short } else { long_title },
+            "index": short,
+            "cover": sheet_url(ep.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+            // 秒（原值是毫秒）；接口偶尔给 0，那就保持 0。
+            "duration": if duration_ms > 0 { duration_ms / 1000 } else { 0 },
+            "pub_time": field_i64(ep, "pub_time"),
+            "badge": ep.get("badge").and_then(|v| v.as_str()).unwrap_or(""),
+        }));
+    }
+    let styles: Vec<String> = result
+        .get("styles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    let areas: Vec<String> = result
+        .get("areas")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .collect();
+    json!({
+        "season_id": field_i64(result, "season_id"),
+        "title": result
+            .get("season_title")
+            .and_then(|v| v.as_str())
+            .or_else(|| result.get("title").and_then(|v| v.as_str()))
+            .map(|s| s.trim())
+            .unwrap_or(""),
+        "subtitle": result.get("subtitle").and_then(|v| v.as_str()).unwrap_or(""),
+        "evaluate": result.get("evaluate").and_then(|v| v.as_str()).unwrap_or(""),
+        "cover": sheet_url(result.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+        "square_cover": sheet_url(
+            result.get("square_cover").and_then(|v| v.as_str()).unwrap_or(""),
+        ),
+        "styles": styles,
+        "areas": areas,
+        "total": field_i64(result, "total_count"),
+        "newest_ep": field_i64(result, "newest_ep_index"),
+        "stat": {
+            "views": field_i64_at(result, "/stat", "views"),
+            "favorites": field_i64_at(result, "/stat", "favorites"),
+            "likes": field_i64_at(result, "/stat", "likes"),
+            "coins": field_i64_at(result, "/stat", "coins"),
+        },
+        "episodes": episodes,
+    })
+}
+
+/// `POST /api/bili/pgc_season` body: `{"season_id": 374576}`
+///
+/// `/pgc/view/web/season`：季度详情 + 全部分集（**未签名、访客可用**）。
+/// ★ PGC 接口的回包字段是 `result` 而不是 UGC 的 `data`，这是两套 API 最大的差别。
+async fn pgc_season(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let season_id = int_of(&payload, "season_id", 0);
+    if season_id <= 0 {
+        return fail("缺少 season_id");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url("/pgc/view/web/season", &[("season_id", season_id.to_string())]);
+    let referer = format!("{BASE_WEB}/bangumi/play/ss{season_id}");
+    let body = match get_json_ref(&http, &url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let result = body.get("result").cloned().unwrap_or(Value::Null);
+    if !result.is_object() {
+        return fail("B 站没有返回这个季度的信息（可能地区受限）");
+    }
+    ok(json!({ "success": true, "season_id": season_id, "season": season_of(&result) }))
+}
+
+/// `POST /api/bili/pgc_playurl` body: `{"ep_id": 8557749, "cid": 44073684364, "qn": 80, "mode": "mp4"}`
+///
+/// `/pgc/player/web/playurl`：番剧单集取流。实测（2026-12-14，ep_id=8557749）：
+/// - `fnval=16` → `result.dash.{video,audio}`（4 视频 + 3 音频），`accept_quality=[64,32,16]`；
+/// - `fnval=1`  → `result.durl[0]`（1 条渐进式 MP4，带 `backup_url`/`size`/`length`）；
+/// - 回包字段同样是 `result`，不是 `data`。
+///
+/// ★ 番剧的 `qn` 上限跟账号有关（非大会员常见 720P 封顶），所以拿不到目标
+/// 清晰度时不要报错，按 B 站下发的为准。
+async fn pgc_playurl(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let ep_id = int_of(&payload, "ep_id", 0);
+    let cid = int_of(&payload, "cid", 0);
+    if ep_id <= 0 || cid <= 0 {
+        return fail("缺少 ep_id / cid（先用 /api/bili/pgc_season 取分集）");
+    }
+    let qn = match int_of(&payload, "qn", 80) {
+        q if q <= 0 => 80,
+        q => q,
+    };
+    let mp4_only = str_of(&payload, "mode") == "mp4";
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let logged_in = session.logged_in();
+    let referer = format!("{BASE_WEB}/bangumi/play/ep{ep_id}");
+    let url = query_url(
+        "/pgc/player/web/playurl",
+        &[
+            ("ep_id", ep_id.to_string()),
+            ("cid", cid.to_string()),
+            ("qn", qn.to_string()),
+            ("fnval", if mp4_only { "1" } else { "16" }.to_string()),
+            ("fnver", "0".to_string()),
+            ("fourk", "1".to_string()),
+        ],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let result = body.get("result").cloned().unwrap_or(Value::Null);
+    if !result.is_object() {
+        return fail("这个分集没有可播放的流（可能大会员专享或地区受限）");
+    }
+    let parsed = parse_playurl(&result, qn, logged_in);
+    ok(json!({
+        "success": true,
+        "ep_id": ep_id,
+        "cid": cid,
+        "logged_in": logged_in,
+        "stream_base": "/api/bili/stream?url=",
+        "play": parsed,
+    }))
+}
+
 /* ─────────────────────── 互动写接口（点赞 / 投币 / 收藏 / 关注）─────────────────────── */
 
 /// 一次表单 POST。
@@ -4199,8 +4478,7 @@ mod tests {
         assert!(tags_of(&[]).is_empty());
     }
 
-    /// 章节看点：只留 `type=2`（缺省也认）、秒数合法、文案非空的项；
-    /// `imgUrl` 的 `http://` 原样保留（B 站给的就是 http，代理会补 Referer）。
+    /// 章节看点：只留 `type=2`（缺省也认）、秒数合法、文案非空的项；    /// `imgUrl` 的 `http://` 原样保留（B 站给的就是 http，代理会补 Referer）。
     #[test]
     fn chapters_of_keeps_typed_sane_ranges() {
         let items = vec![
@@ -4230,6 +4508,82 @@ mod tests {
         assert_eq!(chapters[2]["content"], "没有 type 的一节");
         // 多数短视频没有 view_points —— 空数组而不是报错
         assert!(chapters_of(&[]).is_empty());
+    }
+
+    /// PGC 季度归一：毫秒 → 秒、`ep_id` 兜 `id`、缺 cid 的分集丢掉、
+    /// 风格/地区摊平成字符串数组（前端直接拼）。
+    #[test]
+    fn season_of_normalizes_duration_and_episodes() {
+        let result = json!({
+            "season_id": 374576,
+            "season_title": " 新米奇妙妙屋 第一季 ",
+            "title": "备用标题",
+            "evaluate": "简介",
+            "cover": "https://i0.hdslb.com/a.png",
+            "square_cover": "",
+            "styles": ["原创", "少儿", 7],
+            "areas": [{ "id": 3, "name": "美国" }, { "id": 4 }],
+            "total_count": 8,
+            "newest_ep_index": 8,
+            "stat": { "views": 273830, "favorites": 335627, "likes": 1704, "coins": 107 },
+            "episodes": [
+                // id / ep_id 都在：取 ep_id；duration 是毫秒 → 1385 秒
+                { "id": 8557749, "ep_id": 8557749, "aid": 117710256081488, "bvid": "BV1ka1vzTEou",
+                  "cid": 44073684364, "title": "1", "long_title": "米奇的新帮手",
+                  "cover": "http://i0.hdslb.com/b.png", "duration": 1385000, "pub_time": 1796868000,
+                  "badge": "" },
+                // 只有 id（老回包）：照样能用
+                { "id": 700, "cid": 800, "title": "2", "long_title": "", "duration": 0 },
+                // 没 cid 的分集必须丢掉（播不了）
+                { "ep_id": 999, "title": "3", "long_title": "x" }
+            ]
+        });
+        let season = season_of(&result);
+        assert_eq!(season["season_id"], 374576);
+        assert_eq!(season["title"], "新米奇妙妙屋 第一季");
+        assert_eq!(season["total"], 8);
+        assert_eq!(season["styles"], json!(["原创", "少儿"]));
+        assert_eq!(season["areas"], json!(["美国"]));
+        assert_eq!(season["stat"]["views"], 273830);
+        let eps = season["episodes"].as_array().unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0]["ep_id"], 8557749);
+        assert_eq!(eps[0]["duration"], 1385); // 毫秒 → 秒
+        assert_eq!(eps[0]["title"], "米奇的新帮手"); // long_title 优先
+        assert_eq!(eps[0]["index"], "1");
+        assert_eq!(eps[0]["cover"], "http://i0.hdslb.com/b.png");
+        assert_eq!(eps[1]["ep_id"], 700);
+        assert_eq!(eps[1]["title"], "2"); // 没有 long_title 就用 title
+        assert_eq!(eps[1]["duration"], 0);
+    }
+
+    /// 番剧时间表：`pub_time` 是 "10:00" 字符串，缺 season_id/标题的条目丢掉。
+    #[test]
+    fn timeline_of_keeps_named_episodes_and_string_times() {
+        let days = vec![
+            json!({
+                "date": "2026-12-10", "day_of_week": 3,
+                "episodes": [
+                    { "season_id": 374576, "episode_id": 8557750, "title": "新米奇妙妙屋 第一季",
+                      "cover": "https://i0.hdslb.com/a.png", "pub_time": "10:00", "pub_index": "第1话" },
+                    // 没 season_id：点不进去，丢掉
+                    { "episode_id": 1, "title": "无季度" },
+                    // 没标题：列表里显示不出来，丢掉
+                    { "season_id": 5, "title": "  " },
+                ],
+            }),
+            // 空天整条丢掉
+            json!({ "date": "2026-12-11", "day_of_week": 4, "episodes": [] }),
+        ];
+        let out = timeline_of(&days);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["date"], "2026-12-10");
+        let eps = out[0]["episodes"].as_array().unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0]["season_id"], 374576);
+        assert_eq!(eps[0]["pub_time"], "10:00"); // 字符串原样保留
+        assert_eq!(eps[0]["pub_index"], "第1话");
+        assert!(timeline_of(&[]).is_empty());
     }
 
     /// 发弹幕表单：越界一律拒绝（`progress` 单位是毫秒，负数夹成 0）。
