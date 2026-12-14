@@ -952,15 +952,7 @@ async fn search_general(State(state): State<SharedState>, Json(payload): Json<Va
     }
     // ★ `search_nil_info.verify_check` = 要滑块。`finish()` 一般已经判成 need_verify，
     // 但这里再兜一层：否则会被当成「没搜到」。
-    if body
-        .get("search_nil_info")
-        .map(|nil| {
-            let t = nil.get("search_nil_type").and_then(|v| v.as_str()).unwrap_or("");
-            let i = nil.get("search_nil_item").and_then(|v| v.as_str()).unwrap_or("");
-            t == "verify_check" || i == "verify_check"
-        })
-        .unwrap_or(false)
-    {
+    if search_needs_verify(&body) {
         return ok(json!({
             "success": false,
             "need_verify": true,
@@ -1029,15 +1021,7 @@ async fn search_live(State(state): State<SharedState>, Json(payload): Json<Value
     if let Err(err) = ensure_ok(&body) {
         return fail(err);
     }
-    if body
-        .get("search_nil_info")
-        .map(|nil| {
-            let t = nil.get("search_nil_type").and_then(|v| v.as_str()).unwrap_or("");
-            let i = nil.get("search_nil_item").and_then(|v| v.as_str()).unwrap_or("");
-            t == "verify_check" || i == "verify_check"
-        })
-        .unwrap_or(false)
-    {
+    if search_needs_verify(&body) {
         return ok(json!({
             "success": false,
             "need_verify": true,
@@ -1062,6 +1046,112 @@ async fn search_live(State(state): State<SharedState>, Json(payload): Json<Value
         "offset": cursor,
         "search_id": if search_id.is_empty() { logid } else { search_id.as_str() },
     }))
+}
+
+/// 视频搜索（搜索页「视频」tab，`/aweme/v1/web/search/item/`）。
+///
+/// 参考实现 `Search`（`client.go:1639`）：`search_channel=aweme_video_web`。
+/// 与「综合」是同族的两条路 —— 综合先被要求验证时（`search_nil_info.verify_check`）
+/// 视频这条通常还能用，所以两条都要有，前端才能自动降级。
+///
+/// ★ 未登录时这条接口回 `status_code:2483`（参考实现
+/// `statusSearchNeedsLogin`，2026-11-30 实测）。2483 不是「搜不到」，
+/// 按 `ensure_ok` 的通用报错会变成一句看不懂的「上游返回 status_code=2483」，
+/// 所以这里单独译成 need_login。
+async fn search_video(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let keyword = str_any(&payload, &["keyword", "Keyword"]);
+    if keyword.is_empty() {
+        return fail("请输入搜索关键词");
+    }
+    let offset = int_of(&payload, "offset", 0).max(0);
+    let search_id = str_any(&payload, &["search_id", "searchId"]);
+    let Some(client) = state.client().await else {
+        return fail("请先设置Cookie");
+    };
+
+    // 参考 `searchQuery`：参数与顺序照抄。
+    let mut params = BTreeMap::new();
+    params.insert("search_channel".into(), "aweme_video_web".into());
+    params.insert("keyword".into(), keyword);
+    params.insert("search_source".into(), "normal_search".into());
+    params.insert("query_correct_type".into(), "1".into());
+    params.insert("is_filter_search".into(), "0".into());
+    params.insert("offset".into(), offset.to_string());
+    params.insert("count".into(), "10".into());
+    if !search_id.is_empty() {
+        params.insert("search_id".into(), search_id.clone());
+    }
+
+    let body = match get_json(
+        &client,
+        reqwest::Method::GET,
+        "/aweme/v1/web/search/item/",
+        params,
+        WEB_REFERER,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if body.get("status_code").and_then(|v| v.as_i64()) == Some(SEARCH_NEEDS_LOGIN) {
+        return ok(json!({
+            "success": false,
+            "need_login": true,
+            "message": "视频搜索需要登录后使用",
+        }));
+    }
+    if let Err(err) = ensure_ok(&body) {
+        return fail(err);
+    }
+    if search_needs_verify(&body) {
+        return ok(json!({
+            "success": false,
+            "need_verify": true,
+            "message": "需要完成滑块验证后重试",
+            "verify_url": "https://www.douyin.com/",
+        }));
+    }
+    let videos = general_search_videos(&body);
+    let cursor = body.get("cursor").and_then(|v| v.as_i64()).unwrap_or(offset);
+    let logid = body
+        .get("extra")
+        .and_then(|v| v.get("logid"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let has_more_upstream = body.get("has_more").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+    let has_more = has_more_upstream && cursor > offset && !videos.is_empty();
+    ok(json!({
+        "success": true,
+        "videos": videos,
+        "count": videos.len(),
+        "has_more": has_more,
+        "offset": cursor,
+        "search_id": if search_id.is_empty() { logid } else { search_id.as_str() },
+    }))
+}
+
+/// 搜索类接口回「要登录」的 `status_code`（参考 `statusSearchNeedsLogin`）。
+const SEARCH_NEEDS_LOGIN: i64 = 2483;
+
+/// 搜索回包是否在要求过滑块。
+///
+/// `search_nil_info.verify_check` 是抖音拒绝搜结果的常规形态；`finish()` 一般
+/// 已经把它判成 need_verify，但两条搜索路由都再兜一层，免得被当成「没搜到」。
+fn search_needs_verify(body: &Value) -> bool {
+    body.get("search_nil_info")
+        .map(|nil| {
+            let t = nil
+                .get("search_nil_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let i = nil
+                .get("search_nil_item")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            t == "verify_check" || i == "verify_check"
+        })
+        .unwrap_or(false)
 }
 
 /// 精选（`/aweme/v2/web/module/feed/`，POST，参数在 query）。
@@ -1634,6 +1724,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/following", post(following))
         .route("/api/followers", post(followers))
         .route("/api/search_general", post(search_general))
+        .route("/api/search_video", post(search_video))
         .route("/api/search_mention", post(search_mention))
         .route("/api/search_live", post(search_live))
         .route("/api/picks", post(picks))

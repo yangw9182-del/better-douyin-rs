@@ -606,24 +606,41 @@ export function DiscoverView() {
   }, [keyword]);
 
   /* ── 综合搜索 ── */
+  //
+  // ★ 2026-12-14：综合（`aweme_general`）比「视频」（`aweme_video_web`）更早被
+  // 要求过滑块（参考实现 `SearchGeneralElseVideos` 实测结论）。所以综合一旦被
+  // 验证/登录拦住，就标记为「暂不可用」并**直接**降级到视频通道重搜同一条，
+  // 而不是把滑块弹窗糊到用户脸上；视频通道也拦住了才走原来的验证弹窗。
 
-  const runSearch = useCallback(async (word, offset, searchId, append) => {
+  const generalBlocked = useRef(false);
+
+  const runSearch = useCallback(async (word, offset, searchId, append, chan) => {
     const text = String(word == null ? keyword : word).trim();
     if (!text) {
       setError("请输入搜索关键词");
       return;
     }
+    const channel = chan || (generalBlocked.current ? "video" : "general");
     const seq = ++searchSeq.current;
     setSearch((prev) => ({ ...prev, busy: true }));
     setError("");
     try {
-      const data = await postJson("/api/search_general", {
-        keyword: text,
-        offset: offset || 0,
-        search_id: searchId || "",
-      });
+      const data = await postJson(
+        channel === "video" ? "/api/search_video" : "/api/search_general",
+        {
+          keyword: text,
+          offset: offset || 0,
+          search_id: searchId || "",
+        },
+      );
       if (seq !== searchSeq.current) return;
-      if (handleVerify(data, () => runSearch(text, offset, searchId, append))) {
+      // 综合被拦 → 记住并降级，不弹窗。
+      if (channel === "general" && data && (data.need_verify || data.need_login)) {
+        generalBlocked.current = true;
+        log("综合搜索被抖音拦下，改用视频搜索", "warning");
+        return runSearch(text, offset, searchId, append, "video");
+      }
+      if (handleVerify(data, () => runSearch(text, offset, searchId, append, channel))) {
         setSearch((prev) => ({ ...prev, busy: false }));
         return;
       }
@@ -638,10 +655,16 @@ export function DiscoverView() {
         busy: false,
         done: true,
       }));
-      log(`搜索「${text}」：${list.length} 条`, "info");
+      log(`搜索「${text}」${channel === "video" ? "（视频）" : ""}：${list.length} 条`, "info");
     } catch (err) {
       if (seq !== searchSeq.current) return;
-      if (handleVerify(err && err.payload, () => runSearch(text, offset, searchId, append))) {
+      const payload = err && err.payload;
+      if (channel === "general" && payload && (payload.need_verify || payload.need_login)) {
+        generalBlocked.current = true;
+        log("综合搜索被抖音拦下，改用视频搜索", "warning");
+        return runSearch(text, offset, searchId, append, "video");
+      }
+      if (handleVerify(payload, () => runSearch(text, offset, searchId, append, channel))) {
         setSearch((prev) => ({ ...prev, busy: false }));
         return;
       }
