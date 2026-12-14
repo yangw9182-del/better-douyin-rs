@@ -747,11 +747,17 @@ async fn mark_friend_read(State(state): State<SharedState>, Json(payload): Json<
         "https://www.douyin.com/aweme/v1/web/im_communication/msg_read_switch/",
         "?device_platform=webapp&aid=6383&channel=channel_pc_web"
     );
-    match crate::action_api::ensure_action_proxy().await {
-        true => {}
-        false => {
-            return fail("动作代理不可用：登录窗未运行（请先在桌面窗口完成登录）");
-        }
+    // ★ 2026-12-14：这里原来调 `ensure_action_proxy()`，于是**只要前端上报一次已读**
+    // 就会冷启 ~300MB 的代理窗（20~40s），把「代理窗按需起、用完即关」彻底废掉。
+    // 已读上报是「顺手上报」，不是用户主动发起的动作 —— 和 `mark_read_best_effort`
+    // 同一条判断：代理窗在跑才报，没跑就明确回 `skipped`，让前端知道「没同步」
+    // 而不是「成功」或「失败」。
+    if crate::page_proxy::page_target_ws().await.is_none() {
+        return ok(json!({
+            "success": false,
+            "skipped": true,
+            "message": "动作代理窗未运行，这次已读没有同步到网页端（下次打开会话且代理窗在跑时会自动补上）",
+        }));
     }
     let body_text = body.to_string();
     match crate::page_proxy::page_post_json(url, &body_text).await {

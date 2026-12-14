@@ -43,10 +43,88 @@
   ]
  },
  {
+  "at": 567,
+  "drop": 1,
+  "ins": [
+   "function bduStatusCard(){",
+   "const[t,r]=n.useState(null),[a,o]=n.useState(null),[s,i]=n.useState(\"\"),[c,d]=n.useState(!1),\r\r\nbdGet=async e=>{",
+   "try{",
+   "const t=await fetch(e,{",
+   "credentials:\"same-origin\"}",
+   ");",
+   "return t.ok?await t.json():null}",
+   "catch{",
+   "return null}",
+   "}",
+   ",\r\r\nload=n.useCallback(async()=>{",
+   "const[e,t]=await Promise.all([bdGet(\"/api/cookie/login_ready\"),bdGet(\"/api/history/pending\")]);",
+   "r(e),o(t)}",
+   ",[]);",
+   "\r\r\nn.useEffect(()=>{",
+   "load()}",
+   ",[load]);",
+   "\r\r\nconst heal=async()=>{",
+   "d(!0),i(\"\");",
+   "try{",
+   "const e=await fetch(\"/api/relation_signer/heal\",{",
+   "method:\"POST\",headers:{",
+   "\"content-type\":\"application/json\"}",
+   ",body:\"{",
+   "}",
+   "\",credentials:\"same-origin\"}",
+   ").then(t=>t.json()).catch(()=>null);",
+   "e&&e.in_sync?i(\"签名已与 Cookie 同批，写操作可以继续。\"):i(\"代理窗没在跑或仍不同批：先打开一次视频/私信让代理窗热起来，再点一次。\"),load()}",
+   "catch{",
+   "}",
+   "finally{",
+   "d(!1)}",
+   "}",
+   ";",
+   "\r\r\nconst row=(e,t)=>e.jsx(\"div\",{",
+   "className:\"flex items-center justify-between py-1.5 px-3 rounded-[8px] bg-white/[0.02] border border-white/[0.04]\",children:[e.jsx(\"span\",{",
+   "className:\"text-[0.78rem] text-text-muted\",children:e}",
+   "),e.jsx(\"span\",{",
+   "className:\"text-[0.78rem] text-text font-mono font-semibold\",children:t}",
+   ")]}",
+   ");",
+   "\r\r\nreturn e.jsx(S,{",
+   "icon:jt,label:\"运行状态\",children:e.jsxs(\"div\",{",
+   "className:\"space-y-2\",children:[\r\r\nrow(\"登录态\",t?t.logged_in?\"Cookie 已配置\":\"未配置\":\"读取中\"),\r\r\nrow(\"私信关系签名\",t?t.relation_signer_ready?\"就绪\":\"未就绪\":\"读取中\"),\r\r\nrow(\"官方历史补报队列\",a?Number(a.count||0)>0?Number(a.count)+\" 条待补\":\"无积压\":\"读取中\"),\r\r\nrow(\"动作代理窗\",a?a.proxy_running?\"在跑\":\"未运行\":\"读取中\"),\r\r\ne.jsx(\"p\",{",
+   "className:\"px-1 text-[0.66rem] leading-4 text-text-muted\",children:\"签名未就绪时抖音会把写操作当异设备拒掉。「自愈签名」让动作代理页把当前页面自己写下的签名交给后端对账；代理窗没在跑时不会为它冷启窗口。官方历史补报队列会在代理窗因为别的操作热起来后自动补发。\"}",
+   "),\r\r\ne.jsxs(\"div\",{",
+   "className:\"flex gap-2\",children:[e.jsx(B,{",
+   "variant:\"outline\",onClick:()=>void load(),className:\"h-8 rounded-[8px] px-3 text-[0.74rem] cursor-pointer\",children:\"刷新\"}",
+   "),e.jsx(B,{",
+   "variant:\"outline\",onClick:()=>void heal(),disabled:c,className:\"h-8 rounded-[8px] px-3 text-[0.74rem] cursor-pointer\",children:c?\"自愈中…\":\"自愈签名\"}",
+   ")]}",
+   "),\r\r\ns&&e.jsx(\"p\",{",
+   "className:\"px-1 text-[0.68rem] leading-4 text-info\",children:s}",
+   ")]}",
+   ")}",
+   ")}",
+   "\r\r\nfunction va({"
+  ]
+ },
+ {
   "at": 975,
   "drop": 1,
   "ins": [
    "const r=(t=s.accounts)==null?void 0:t.find(v=>v.sec_uid===s.current_sec_uid&&v.is_valid!==!1);"
+  ]
+ },
+ {
+  "at": 1434,
+  "drop": 0,
+  "ins": [
+   "),te===\"about\"&&e.jsx(bduStatusCard,{",
+   "}"
+  ]
+ },
+ {
+  "at": 1443,
+  "drop": 1,
+  "ins": [
+   "\r\r\r\n"
   ]
  }
 ]

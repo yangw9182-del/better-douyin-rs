@@ -1,5 +1,27 @@
 [
  {
+  "at": 14,
+  "drop": 0,
+  "ins": [
+   "function bduSyncRead(m,e){",
+   "const t=be(e,[\"server_message_id\",\"message_id\"]),a=be(e,[\"created_at\",\"createdAt\"]);",
+   "\r\nif(!m.conversationId||!t)return;",
+   "\r\ntry{",
+   "fetch(\"/api/mark_friend_read\",{",
+   "method:\"POST\",headers:{",
+   "\"content-type\":\"application/json\"}",
+   ",credentials:\"same-origin\",\r\nbody:JSON.stringify({",
+   "msg_id:t,conv_id:m.conversationId,conv_short_id:be(e,[\"conversation_short_id\"])||m.conversationShortId||0,create_time:a||0,conv_type:m.conversationType||1}",
+   ")}",
+   ").catch(function(){",
+   "}",
+   ")}",
+   "catch{",
+   "}",
+   "}"
+  ]
+ },
+ {
   "at": 80,
   "drop": 1,
   "ins": [
@@ -57,10 +79,45 @@
   ]
  },
  {
+  "at": 921,
+  "drop": 1,
+  "ins": [
+   "),m.secUid===P&&bduSyncRead(m,r)}"
+  ]
+ },
+ {
+  "at": 955,
+  "drop": 1,
+  "ins": [
+   "localStorage.setItem(ot,j.join(`\r\r\r\n`));"
+  ]
+ },
+ {
+  "at": 961,
+  "drop": 1,
+  "ins": [
+   "if(d&&N.length>0&&(le(N),Ce(Number(u.total_count||N.length)||N.length),p(N.join(`\r\r\r\n`)),localStorage.setItem(ot,N.join(`\r\r\r\n`))),!d&&!r){"
+  ]
+ },
+ {
+  "at": 1005,
+  "drop": 1,
+  "ins": [
+   "ue(!!n.im_friend_include_all_users),He(Math.max(0,i)),!Qt.current.trim()&&r.length>0&&p(r.join(`\r\r\r\n`)),Y(r)}"
+  ]
+ },
+ {
   "at": 1166,
   "drop": 1,
   "ins": [
    "friend:L,draft:L&&ee[L.secUid]||\"\",messages:Yt,historyError:(G==null?void 0:G.error)||\"\",historyLoading:!!(G!=null&&G.loading),canLoadOlder:!!(L&&(G!=null&&G.nextCursor)&&G.hasMore!==!1),currentUserAvatar:Ge,onDraftChange:at,onSendMessage:ss,onRetryMessage:sr,onSendImage:rs,onLoadOlder:()=>L&&(G!=null&&G.nextCursor)?nt(L,G.nextCursor):Promise.resolve(),onOpenProfile:_t,onOpenSharedVideo:es,sharedPlayerLoadingId:Re,flat:f}"
+  ]
+ },
+ {
+  "at": 1178,
+  "drop": 1,
+  "ins": [
+   "\r\r\r\n"
   ]
  }
 ]

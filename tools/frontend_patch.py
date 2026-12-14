@@ -5,7 +5,7 @@
 
 `web/assets` 不是前端源码的干净产物。上游 `better-douyin-py/frontend` 用
 `vite build` 编出来的东西我们逐字节比对过（归一化 CRLF 后 17/17 完全一致），
-但 `web/assets` 里有 5 个文件被**手工改过 minified 产物**，共 +31,022 字节，
+但 `web/assets` 里有 5 个文件被**手工改过 minified 产物**，共 +34,031 字节，
 前端源码树里找不到对应代码：
 
 | 文件 | 补丁 |
@@ -13,8 +13,8 @@
 | fullscreen-player-BplDyva9.js | +16,446 B |
 | index-B4PgFG0T.js | +6,665 B |
 | style-1Xp1QAWt.css | +5,099 B |
-| settings-view-CUJcVxKM.js | +2,079 B |
-| friends-status-view-zKCU_Lgs.js | +733 B |
+| settings-view-CUJcVxKM.js | +4,567 B |
+| friends-status-view-zKCU_Lgs.js | +1,254 B |
 
 另有 4 份文件**不在上游构建里**，重建后会整个消失（不会报错，只 404），
 由 `EXTRA_FILES` 在 apply 阶段一并复制：
@@ -26,9 +26,9 @@
 | hls.light.min.js | hls.js 1.7.5 light 版（Apache-2.0），播放 HLS 用 |
 | hls.LICENSE.txt | 上面那份的许可证原文 |
 
-这些补丁撑着 11 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
+这些补丁撑着 13 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
 `history/read` 官方已看对账、私信重试、带货过滤、毛玻璃 CSS、直播视图、发现视图、
-相关推荐真接口、官方表情目录）。
+相关推荐真接口、官方表情目录、设置页「运行状态」卡、私信已读回传）。
 **只要前端重建一次，它们全部静默消失，而且没有任何报错。**
 
 ## 这个脚本干什么
@@ -50,7 +50,7 @@
 
 ## 这还不是终点
 
-真正的修法是把这 11 项功能回植到 `frontend/src/**/*.tsx`，让它由 `vite build` 原生编出来。
+真正的修法是把这 13 项功能回植到 `frontend/src/**/*.tsx`，让它由 `vite build` 原生编出来。
 在那之前，这个脚本保证「重建 + apply」得到的产物与现在线上跑的逐字节相同。
 """
 import argparse
