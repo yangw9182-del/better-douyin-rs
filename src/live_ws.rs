@@ -650,7 +650,7 @@ mod tests {
         assert_ne!(a, c);
     }
 
-    /// 建连 URL 的每个关键参数都要出现一次，且时间戳三处一致。
+    /// 建连 URL 的每个关键参数都要出现一次，且时间戳四处一致。
     #[test]
     fn endpoint_carries_required_params_once() {
         let url = ws_endpoint(DEFAULT_WS_URL, "7380123456789012345", "7319000000000000123", "SIG+X/1=", 1_700_000_000_123);
@@ -665,9 +665,13 @@ mod tests {
         ] {
             assert_eq!(url.matches(key).count(), 1, "{key} 应出现一次：{url}");
         }
-        // cursor / first_req_ms / fetch_time / wss_info 用的是同一个毫秒。
+        // cursor / first_req_ms / fetch_time / wss_info 用的是同一个毫秒 —— 恰好四处。
         assert!(url.contains("cursor=t-1700000000123_r-1_d-1_u-1_fh-7392091211001140287"));
-        assert_eq!(url.matches("1700000000123").count(), 3, "时间戳应恰好三处：{url}");
+        assert_eq!(
+            url.matches("1700000000123").count(),
+            4,
+            "时间戳应恰好四处（cursor + first_req_ms + fetch_time + wss_info）：{url}"
+        );
         assert!(url.contains("internal_ext=internal_src%3Adim"));
     }
 

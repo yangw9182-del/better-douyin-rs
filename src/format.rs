@@ -515,6 +515,88 @@ fn anchor_goods_info(aweme: &Value) -> (bool, String, String, String) {
     (is_goods, title, goods_title, title_tag)
 }
 
+/// 文案里的 `@某人`（参考项目 `aweme.mentions()`）：`text_extra` 里
+/// `type == 0`、带 `sec_uid`、且 `desc` 对应位置真的是 `@昵称` 的那几条。
+///
+/// `start`/`end` 是上游给的 **UTF-16 码元**偏移（和评论的 `text_extra` 同口径），
+/// 原样回给前端 —— JS 的字符串下标就是 UTF-16，拿到就能 `slice`，不用再换算。
+/// 另附 `byte_start`/`byte_end`（UTF-8 字节，Rust 侧切片用，也方便日志定位）。
+///
+/// 三道过滤都是必须的，缺一条就会链错人：
+/// 1. `type != 0` 的是话题/搜索词（`#风景` 也带 `text_extra`，只是没有 `sec_uid`）；
+/// 2. 偏移落在代理对中间（emoji 只占半个）时映射不出字节位置，直接放弃 ——
+///    宁可不给链接，也不要链到另一个人；
+/// 3. 切片首字符必须是 `@`、且后面不是空白：上游偶尔给整段文案的偏移。
+pub fn mentions_of(aweme: &Value) -> Vec<Value> {
+    let desc = aweme.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+    if desc.is_empty() {
+        return Vec::new();
+    }
+    let Some(extra) = aweme.get("text_extra").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    if extra.is_empty() {
+        return Vec::new();
+    }
+    // 码元下标 → 字节位置。代理对的第二个码元填 -1（那里没有字符边界）。
+    let mut offsets: Vec<i64> = Vec::with_capacity(desc.len() + 1);
+    for (byte, ch) in desc.char_indices() {
+        offsets.push(byte as i64);
+        if ch as u32 > 0xFFFF {
+            offsets.push(-1);
+        }
+    }
+    offsets.push(desc.len() as i64);
+
+    let mut out = Vec::new();
+    for item in extra {
+        if item.get("type").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+            continue;
+        }
+        let sec_uid = item
+            .get("sec_uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if sec_uid.is_empty() {
+            continue;
+        }
+        let (Some(u_start), Some(u_end)) = (
+            item.get("start").and_then(|v| v.as_i64()),
+            item.get("end").and_then(|v| v.as_i64()),
+        ) else {
+            continue;
+        };
+        if u_start < 0 || u_end <= u_start || u_end as usize >= offsets.len() {
+            continue;
+        }
+        let (start, end) = (
+            offsets[u_start as usize],
+            offsets[u_end as usize],
+        );
+        if start < 0 || end <= start {
+            continue;
+        }
+        let (start, end) = (start as usize, end as usize);
+        if !desc.is_char_boundary(start) || !desc.is_char_boundary(end) {
+            continue;
+        }
+        let text = &desc[start..end];
+        if !text.starts_with('@') || text[1..].trim().is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "start": u_start,
+            "end": u_end,
+            "byte_start": start,
+            "byte_end": end,
+            "text": text,
+            "sec_uid": sec_uid,
+        }));
+    }
+    out
+}
+
 /// 推荐流单条视频（对齐 `/api/recommended_feed` 的 videos[]）。
 pub fn recommended_video(aweme: &Value) -> Option<Value> {
     let aweme_id = aweme.get("aweme_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -651,6 +733,15 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
     // 放大 110% 干净得多，而且体积小、解码便宜。
     let gaussian_cover = first_url(&video.get("gaussian_cover").cloned().unwrap_or(Value::Null));
 
+    // ★ 2026-12-14：文案里的 `@某人`（参考项目 `aweme.mentions()`）。
+    //
+    // 抖音的 `desc` 只是纯文本，`@甲` 点谁完全取决于 `text_extra` 里那条
+    // `{type:0, start, end, sec_uid}`。没有它，前端只能拿昵称去搜 —— 同名账号
+    // 一大把，点进去经常是另一个人。`start/end` 是 **UTF-16 码元**偏移（和评论
+    // 的 `text_extra` 同一个口径），所以要先建「码元 → 字节」表；偏移落在
+    // 代理对中间（emoji 只占半个）就当作没命中，宁可不链也不链错。
+    let mentions = mentions_of(aweme);
+
     // 图文作品（`images` 非空且没有视频直链）→ `media_type="image"`，
     // `media_urls` 每条都带着自己的 `type`，前端 `as()`/`Ls()` 直接按 type 分派，
     // 下载侧 `pick_media_url(payload, "image")` 也能一次挑到图集里的每一张。
@@ -678,6 +769,7 @@ pub fn recommended_video(aweme: &Value) -> Option<Value> {
         "chapter_list": chapter_list,
         "chapter_bar_color": aweme.get("chapter_bar_color").and_then(|v| v.as_str()).unwrap_or_default(),
         "author_declaration": author_declaration,
+        "mentions": mentions,
         "author": {
             "uid": author.get("uid").and_then(|v| v.as_str()).unwrap_or_default(),
             "nickname": author.get("nickname").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -1273,5 +1365,50 @@ mod tests {
         });
         let video = recommended_video(&aweme).expect("video");
         assert!(video["author_declaration"].is_null());
+    }
+
+    /// 测试向量逐字照抄参考项目 `mention_test.go:TestVideoMentions`。
+    ///
+    /// 那个用例专门构造了四种坑：emoji 在前（码元偏移 ≠ 字节偏移）、偏移落在
+    /// 代理对中间、`#话题` 带 `type:1`、以及话题卡的 `type:5`。只有 @甲 / @乙
+    /// 两条该留下，且切片必须是 `@甲` / `@乙` 本身。
+    #[test]
+    fn mentions_match_reference_vector() {
+        let aweme = json!({
+            "desc": "👋 @甲 和 @乙，去 #风景",
+            "text_extra": [
+                {"start": 3, "end": 5, "type": 0, "sec_uid": "s1"},
+                {"start": 1, "end": 5, "type": 0, "sec_uid": "inside"},
+                {"start": 5, "end": 7, "type": 0, "sec_uid": "no_at"},
+                {"start": 8, "end": 10, "type": 0, "sec_uid": "s2"},
+                {"start": 13, "end": 16, "type": 1, "sec_uid": "s3"},
+                {"start": 2, "end": 10, "type": 5, "search_text": "风景"}
+            ]
+        });
+        let list = mentions_of(&aweme);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0]["text"], "@甲");
+        assert_eq!(list[0]["sec_uid"], "s1");
+        assert_eq!(list[0]["start"], 3);
+        assert_eq!(list[0]["end"], 5);
+        assert_eq!(list[1]["text"], "@乙");
+        assert_eq!(list[1]["sec_uid"], "s2");
+    }
+
+    /// 没有 `text_extra` / `desc` 为空 / 全被过滤 → 空数组而不是 null。
+    #[test]
+    fn mentions_absent_is_empty_array() {
+        let base = json!({"aweme_id": "1", "video": {"play_addr": {"url_list": ["https://v/x.mp4"]}}});
+        let video = recommended_video(&base).expect("video");
+        assert_eq!(video["mentions"], json!([]));
+
+        let aweme = json!({
+            "aweme_id": "2",
+            "desc": "没有艾特",
+            "text_extra": [{"start": 0, "end": 2, "type": 1, "sec_uid": "topic"}],
+            "video": {"play_addr": {"url_list": ["https://v/x.mp4"]}}
+        });
+        let video = recommended_video(&aweme).expect("video");
+        assert_eq!(video["mentions"], json!([]));
     }
 }
