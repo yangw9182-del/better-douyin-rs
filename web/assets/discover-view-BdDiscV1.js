@@ -940,16 +940,145 @@ function BiliRank({ onOpen, onLog }) {
  *
  * ★ 前端不用关心 `result` 与 `data` 的区别 —— 后端已经把 PGC 的 `result`
  * 归一成跟 UGC 一致的形状（`duration` 也从毫秒换成秒）。
+ *
+ * ★ 两个分栏是**两种不同的东西**，别混：
+ *   - 更新表（`pgc_timeline`）：只有**真有排期**的三类。实测 2026-12-14 逐 types 数条目，
+ *     1 番剧 28 集 / 4 国创 16 集 / 3 纪录片 2 集有内容；2 电影 / 5 电视剧 / 7 综艺
+ *     都回 `code:0` 但每集为空 —— 它们本来就没有「每周更新」概念，所以不给它们留入口。
+ *   - 排行榜（`pgc_rank`）：五类都有榜（实测 season_type 1→98 条、2→48、3→50、4→46、5→50），
+ *     `day=3` 三日榜，`day=7` 周榜。电影/电视剧想看内容就看这里。
  */
 const BILI_PGC_TYPES = [
   { types: 1, label: "番剧" },
   { types: 4, label: "国创" },
-  { types: 2, label: "电影" },
-  { types: 7, label: "电视剧" },
-  { types: 5, label: "纪录片" },
+  { types: 3, label: "纪录片" },
+];
+
+/** 番剧榜的 `season_type`（实测 1=番剧 98 条、2=电影 48、3=纪录片 50、4=国创 46、5=电视剧 50）。 */
+const BILI_PGC_RANK_TYPES = [
+  { season_type: 1, label: "番剧" },
+  { season_type: 2, label: "电影" },
+  { season_type: 4, label: "国创" },
+  { season_type: 3, label: "纪录片" },
+  { season_type: 5, label: "电视剧" },
 ];
 
 const BILI_WEEK = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+/**
+ * 番剧榜卡片：比更新表的卡片多「名次」和「评分」「追番」三样。
+ * `rank` 是接口给的 `order`/`rank`，缺省就用数组下标 +1（榜单一律按名次排）。
+ */
+function BiliPgcRankCard({ show, index, onOpen }) {
+  const cover = mediaUrl(show.cover_url || "", "image");
+  const rank = Number(show.rank) || index + 1;
+  const stat = show.stat || {};
+  return h(
+    "div",
+    { style: S.card, onClick: () => onOpen(show), title: show.title || "" },
+    h(
+      "div",
+      { style: S.cover },
+      cover
+        ? h("img", {
+            src: cover,
+            alt: "",
+            loading: "lazy",
+            style: S.coverImg,
+            onError: (event) => {
+              event.currentTarget.style.visibility = "hidden";
+            },
+          })
+        : null,
+      h("span", { style: S.badge }, `No.${rank}`),
+      show.rating ? h("span", { style: { ...S.badge, left: "auto", right: "8px" } }, show.rating) : null,
+    ),
+    h(
+      "div",
+      { style: S.cardBody },
+      h("div", { style: S.cardTitle }, show.title || "（无标题）"),
+      h("div", { style: S.cardMeta }, show.new_ep || show.badge || ""),
+      h(
+        "div",
+        { style: S.cardMeta },
+        h("span", null, `${formatCount(stat.play)} 播放`),
+        stat.follow ? h("span", { style: { marginLeft: "auto" } }, `${formatCount(stat.follow)} 追番`) : null,
+      ),
+    ),
+  );
+}
+
+/**
+ * 番剧排行榜（`/api/bili/pgc_rank`）。更新表里没有的电影/电视剧，内容入口在这儿。
+ * 榜单恒按名次排，所以**不做分页**（接口也不给 page），换分类/换周期就是换一屏。
+ */
+function BiliPgcRank({ onOpenSeason, onLog }) {
+  const [seasonType, setSeasonType] = useState(1);
+  const [day, setDay] = useState(3);
+  const [state, setState] = useState({ shows: [], hint: "", busy: false, loaded: false });
+  const [error, setError] = useState("");
+  const seq = useRef(0);
+
+  useEffect(() => {
+    const mine = ++seq.current;
+    setState((prev) => ({ ...prev, busy: true }));
+    setError("");
+    postJson("/api/bili/pgc_rank", { season_type: seasonType, day })
+      .then((data) => {
+        if (mine !== seq.current) return;
+        const shows = Array.isArray(data.shows) ? data.shows : [];
+        setState({ shows, hint: String(data.empty_hint || ""), busy: false, loaded: true });
+        if (onLog) onLog(`B 站番剧榜 season_type=${seasonType} day=${day}：${shows.length} 条`, "info");
+      })
+      .catch((err) => {
+        if (mine !== seq.current) return;
+        setState((prev) => ({ ...prev, busy: false, loaded: true }));
+        setError(err && err.message ? err.message : String(err));
+      });
+  }, [seasonType, day, onLog]);
+
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { style: S.tabs },
+      BILI_PGC_RANK_TYPES.map((item) =>
+        h(
+          TabButton,
+          { key: String(item.season_type), active: item.season_type === seasonType, onClick: () => setSeasonType(item.season_type) },
+          item.label,
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { style: S.tabs },
+      [{ day: 3, label: "三日榜" }, { day: 7, label: "一周榜" }].map((item) =>
+        h(TabButton, { key: String(item.day), active: item.day === day, onClick: () => setDay(item.day) }, item.label),
+      ),
+    ),
+    error ? h("div", { style: S.error }, error) : null,
+    state.busy && !state.shows.length ? h("div", { style: S.hint }, "正在加载番剧榜…") : null,
+    state.loaded && !state.shows.length && !error
+      ? h("div", { style: S.hint }, state.hint || "这个分类暂时没有榜单")
+      : null,
+    state.shows.length
+      ? h(
+          "div",
+          { style: S.grid },
+          state.shows.map((show, index) =>
+            h(BiliPgcRankCard, {
+              key: String(show.season_id),
+              show,
+              index,
+              onOpen: (picked) => onOpenSeason(Number(picked.season_id) || 0),
+            }),
+          ),
+        )
+      : null,
+  );
+}
 
 function BiliPgcCard({ ep, onOpen }) {
   const cover = mediaUrl(ep.cover || "", "image");
@@ -1372,10 +1501,13 @@ function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
 }
 
 /**
- * 番剧子页：默认进「番剧」更新表（按天分组的卡片），点卡片进季度详情。
- * 更新表用 `types` 切分类（番剧/国创/电影/电视剧/纪录片），一次请求换一屏。
+ * 番剧子页：两个模式，上面一排切。
+ *   「更新表」按天分组（`pgc_timeline`，只有番剧/国创/纪录片有）；
+ *   「排行榜」五类都有（`pgc_rank`），电影/电视剧只有这里能进。
+ * 点卡片进季度详情，季度里再点分集进 `BiliPgcPlayer`。
  */
 function BiliBangumi({ onLog, loggedIn }) {
+  const [mode, setMode] = useState("timeline");
   const [types, setTypes] = useState(1);
   const [state, setState] = useState({ days: [], busy: false, loaded: false });
   const [error, setError] = useState("");
@@ -1383,6 +1515,7 @@ function BiliBangumi({ onLog, loggedIn }) {
   const seq = useRef(0);
 
   useEffect(() => {
+    if (mode !== "timeline") return undefined;
     const mine = ++seq.current;
     setState((prev) => ({ ...prev, busy: true }));
     setError("");
@@ -1398,7 +1531,8 @@ function BiliBangumi({ onLog, loggedIn }) {
         setState((prev) => ({ ...prev, busy: false, loaded: true }));
         setError(err && err.message ? err.message : String(err));
       });
-  }, [types, onLog]);
+    return undefined;
+  }, [mode, types, onLog]);
 
   if (seasonId) {
     return h(BiliSeason, { key: `ss-${seasonId}`, seasonId, onBack: () => setSeasonId(0), onLog, loggedIn });
@@ -1410,35 +1544,48 @@ function BiliBangumi({ onLog, loggedIn }) {
     h(
       "div",
       { style: S.tabs },
-      BILI_PGC_TYPES.map((item) =>
-        h(TabButton, { key: String(item.types), active: item.types === types, onClick: () => setTypes(item.types) }, item.label),
+      [{ key: "timeline", label: "更新表" }, { key: "rank", label: "排行榜" }].map((item) =>
+        h(TabButton, { key: item.key, active: item.key === mode, onClick: () => setMode(item.key) }, item.label),
       ),
     ),
-    error ? h("div", { style: S.error }, error) : null,
-    state.busy && !state.days.length ? h("div", { style: S.hint }, "正在加载更新表…") : null,
-    state.loaded && !state.days.length && !error ? h("div", { style: S.hint }, "这一分类最近没有更新") : null,
-    state.days.map((day) =>
-      h(
-        "div",
-        { key: day.date || String(day.day_of_week), style: { marginBottom: "18px" } },
-        h(
+    mode === "rank"
+      ? h(BiliPgcRank, { onLog, onOpenSeason: (id) => setSeasonId(id) })
+      : h(
           "div",
-          { style: { ...S.panelTitle, marginBottom: "8px" } },
-          `${day.date || ""}${BILI_WEEK[Number(day.day_of_week)] ? ` · ${BILI_WEEK[Number(day.day_of_week)]}` : ""}`,
-        ),
-        h(
-          "div",
-          { style: S.grid },
-          (day.episodes || []).map((item) =>
-            h(BiliPgcCard, {
-              key: `${day.date}-${item.season_id}-${item.episode_id}`,
-              ep: item,
-              onOpen: (picked) => setSeasonId(Number(picked.season_id) || 0),
-            }),
+          null,
+          h(
+            "div",
+            { style: S.tabs },
+            BILI_PGC_TYPES.map((item) =>
+              h(TabButton, { key: String(item.types), active: item.types === types, onClick: () => setTypes(item.types) }, item.label),
+            ),
+          ),
+          error ? h("div", { style: S.error }, error) : null,
+          state.busy && !state.days.length ? h("div", { style: S.hint }, "正在加载更新表…") : null,
+          state.loaded && !state.days.length && !error ? h("div", { style: S.hint }, "这一分类最近没有更新") : null,
+          state.days.map((day) =>
+            h(
+              "div",
+              { key: day.date || String(day.day_of_week), style: { marginBottom: "18px" } },
+              h(
+                "div",
+                { style: { ...S.panelTitle, marginBottom: "8px" } },
+                `${day.date || ""}${BILI_WEEK[Number(day.day_of_week)] ? ` · ${BILI_WEEK[Number(day.day_of_week)]}` : ""}`,
+              ),
+              h(
+                "div",
+                { style: S.grid },
+                (day.episodes || []).map((item) =>
+                  h(BiliPgcCard, {
+                    key: `${day.date}-${item.season_id}-${item.episode_id}`,
+                    ep: item,
+                    onOpen: (picked) => setSeasonId(Number(picked.season_id) || 0),
+                  }),
+                ),
+              ),
+            ),
           ),
         ),
-      ),
-    ),
   );
 }
 

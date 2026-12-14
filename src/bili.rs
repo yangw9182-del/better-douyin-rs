@@ -729,6 +729,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/bili/pgc_timeline", post(pgc_timeline))
         .route("/api/bili/pgc_season", post(pgc_season))
         .route("/api/bili/pgc_playurl", post(pgc_playurl))
+        .route("/api/bili/pgc_rank", post(pgc_rank))
         // 互动写接口：都必须登录 + bili_jct。前端只在播放页/卡片上点点，别自动调。
         .route("/api/bili/like", post(like))
         .route("/api/bili/coin", post(coin))
@@ -2574,11 +2575,15 @@ fn timeline_of(days: &[Value]) -> Vec<Value> {
 
 /// `POST /api/bili/pgc_timeline` body: `{}`（可选 `{"types": 1}`）
 ///
-/// `/pgc/web/timeline`：番剧更新表。`types` 1=番剧、2=电影、4=纪录片、
-/// 5=国创、7=电视剧（实测 console 客户端用这些值，网页端时间表同源）。
+/// `/pgc/web/timeline`：番剧更新表。
+///
+/// ★ 实测（2026-12-14，逐 types 数条目）：只有 **1（番剧）28 集 / 4（国创）16 集 /
+/// 3（纪录片）2 集** 真有排期；`types=2/5/6/7/8` 都回 `code:0` 但每集为空 ——
+/// 电影/电视剧/综艺本来就没有「每周更新」概念，所以前端不该给它们留更新表入口
+/// （它们走 [`pgc_rank`]）。这里只放行有排期的三个，其余一律按 1 处理。
 async fn pgc_timeline(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let kind = match int_of(&payload, "types", 1) {
-        t @ (1 | 2 | 4 | 5 | 7) => t,
+        t @ (1 | 3 | 4) => t,
         _ => 1,
     };
     let http = state.http_client().await;
@@ -2610,6 +2615,99 @@ async fn pgc_timeline(State(state): State<SharedState>, Json(payload): Json<Valu
         .cloned()
         .unwrap_or_default();
     ok(json!({ "success": true, "types": kind, "days": timeline_of(&days) }))
+}
+
+/// `/pgc/web/rank/list` 的 `result.list[]` → 番剧榜条目。
+///
+/// ★ 实测（2026-12-14，`day=3&season_type=1`，98 条）：
+/// `{season_id, title, cover, rating:"8.8分", rank, url, copyright, badge:"大会员",
+///  badge_info:{text, bg_color}, new_ep:{cover, index_show:"更新至第1283话"},
+///  stat:{view, danmaku, follow, series_follow}}`。
+/// 电影/纪录片/国创/电视剧走同一个接口换 `season_type`（2/3/4/5），
+/// 只有综艺（7）回空列表 —— 已实测。
+fn pgc_rank_of(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let season_id = field_i64(item, "season_id");
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if season_id <= 0 || title.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "season_id": season_id,
+                "title": title,
+                "cover_url": http_url(item.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+                "rating": item.get("rating").and_then(|v| v.as_str()).unwrap_or(""),
+                "rank": field_i64(item, "rank"),
+                "badge": item.get("badge").and_then(|v| v.as_str()).unwrap_or(""),
+                "new_ep": item.pointer("/new_ep/index_show").and_then(|v| v.as_str()).unwrap_or(""),
+                "copyright": item.get("copyright").and_then(|v| v.as_str()).unwrap_or(""),
+                "stat": {
+                    "play": field_i64_at(item, "stat", "view"),
+                    "danmaku": field_i64_at(item, "stat", "danmaku"),
+                    "follow": field_i64_at(item, "stat", "follow"),
+                },
+            }))
+        })
+        .collect()
+}
+
+/// `POST /api/bili/pgc_rank` body: `{"season_type": 1, "day": 3}`
+///
+/// 番剧/影视排行榜（PGC 那条 `/pgc/web/rank/list`，不是 UGC 的 `ranking/v2`）。
+/// 实测访客 `code:0`：`season_type` 1=番剧 98 条、2=电影 48、3=纪录片 50、
+/// 4=国创 46、5=电视剧 50；7=综艺回空。`day` 支持 3/7（三日榜/周榜），
+/// 不支持就回落到 3 —— 这三日榜就是网页端默认那个。
+async fn pgc_rank(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let season_type = match int_of(&payload, "season_type", 1) {
+        t @ (1 | 2 | 3 | 4 | 5) => t,
+        _ => 1,
+    };
+    let day = match int_of(&payload, "day", 3) {
+        d @ (3 | 7) => d,
+        _ => 3,
+    };
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/pgc/web/rank/list",
+        &[
+            ("day", day.to_string()),
+            ("season_type", season_type.to_string()),
+        ],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/v/popular/rank/bangumi")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let items = body
+        .pointer("/result/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let shows = pgc_rank_of(&items);
+    ok(json!({
+        "success": true,
+        "season_type": season_type,
+        "day": day,
+        "shows": shows,
+        // 综艺类没有榜（实测 season_type=7 恒空），交给前端显示空态而不是报错。
+        "empty_hint": if shows.is_empty() { "这个分类暂时没有榜单" } else { "" },
+    }))
 }
 
 /// `/pgc/view/web/season` 的 `result` → 季度详情。
@@ -5008,5 +5106,39 @@ mod tests {
         assert!(fav_media_of(&json!({ "id": 2, "type": 12, "title": "歌", "bvid": "BV1" })).is_none());
         assert!(fav_media_of(&json!({ "id": 3, "type": 2, "title": "", "bvid": "BV1" })).is_none());
         assert!(fav_media_of(&json!({ "id": 4, "type": 2, "title": "无 bvid" })).is_none());
+    }
+
+    /// 番剧榜条目：`stat.view` → `play`，`new_ep.index_show` 拍平，封面升 https。
+    #[test]
+    fn pgc_rank_of_flattens_new_ep_and_stat() {
+        let items = vec![
+            json!({
+                "season_id": 33415,
+                "title": " 名侦探柯南（中配） ",
+                "cover": "http://i0.hdslb.com/bfs/bangumi/image/38e2.png",
+                "rating": "8.8分",
+                "rank": 1,
+                "badge": "大会员",
+                "copyright": "bilibili",
+                "new_ep": { "cover": "http://i0.hdslb.com/x.png", "index_show": "更新至第1283话" },
+                "stat": { "view": 2248677822i64, "danmaku": 23390236i64, "follow": 3014516i64, "series_follow": 9433899i64 }
+            }),
+            // 没有 season_id / 标题的条目要丢掉。
+            json!({ "title": "无名", "season_id": 0 }),
+            json!({ "season_id": 5, "title": "  " }),
+        ];
+        let shows = pgc_rank_of(&items);
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0]["season_id"], 33415);
+        assert_eq!(shows[0]["title"], "名侦探柯南（中配）");
+        assert_eq!(shows[0]["cover_url"], "https://i0.hdslb.com/bfs/bangumi/image/38e2.png");
+        assert_eq!(shows[0]["rating"], "8.8分");
+        assert_eq!(shows[0]["rank"], 1);
+        assert_eq!(shows[0]["new_ep"], "更新至第1283话");
+        assert_eq!(shows[0]["stat"]["play"], 2248677822i64);
+        assert_eq!(shows[0]["stat"]["follow"], 3014516i64);
+        assert_eq!(shows[0]["stat"]["danmaku"], 23390236i64);
+        // `series_follow` 不进输出（前端没有对应位置，留着只会让人以为漏了）。
+        assert!(shows[0]["stat"].get("series_follow").is_none());
     }
 }
