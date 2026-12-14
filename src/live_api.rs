@@ -453,6 +453,329 @@ async fn live_hls(
     resp
 }
 
+// ─────────────────────── 直播间写操作：发评论 / 礼物 ───────────────────────
+//
+// 这两个动作和别的写操作不一样：它们**只能在 `live.douyin.com/<web_rid>` 这个页面
+// 自己的上下文里发出**（同源 + 页面脚本签的 `rpc-persist-webcast-trace-id`）。
+// 所以走 `page_proxy::live_page_eval`（它负责把代理窗临时导航进直播间），而不是
+// `page_fetch`（那是 www 那一族）。参考实现：MyDouyin `internal/dy/live_comment.go`
+// 与 `live_gifts.go`。
+
+/// 直播评论字数上限（与网页版一致，按**字符**算不是字节）。
+const LIVE_COMMENT_LIMIT: usize = 50;
+
+/// 把值当成 JS 字面量嵌进模板。用 `serde_json` 序列化，引号/反斜杠/控制字符全都安全。
+fn js_lit(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn js_num(n: i64) -> String {
+    n.to_string()
+}
+
+/// 按 `__NAME__` 占位符替换模板参数。
+///
+/// 为什么不用 `format!`：这段 JS 里到处是 `{}`，`format!` 要求每个花括号都转义，
+/// 一旦漏一个就是编译错误，而且改 JS 时极易踩。占位符替换读起来与 JS 原文一致。
+fn fill_template(mut template: String, pairs: &[(&str, String)]) -> String {
+    for (key, value) in pairs {
+        template = template.replace(&format!("__{key}__"), value);
+    }
+    template
+}
+
+/// 发一条直播评论。
+async fn live_comment(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let web_rid = str_of(&payload, &["web_rid", "webRid", "rid"]);
+    let room_id = str_of(&payload, &["room_id", "roomId"]);
+    let text = str_of(&payload, &["text", "content"]);
+    if web_rid.is_empty() || room_id.is_empty() {
+        return fail("缺少 web_rid / room_id（先用 /api/live_room 拿到）");
+    }
+    if room_id.parse::<u64>().map(|n| n == 0).unwrap_or(true) {
+        return fail("room_id 不合法（必须是数字）");
+    }
+    let text = text.trim().to_string();
+    let chars = text.chars().count();
+    if chars == 0 || chars > LIVE_COMMENT_LIMIT {
+        return fail(format!("请输入 1 到 {LIVE_COMMENT_LIMIT} 个字"));
+    }
+
+    // 参考实现 `SendLiveComment`：参数全在 query，`Content-Type: application/json`
+    // 但 body 为空（页面原样就是这么发的，改成 form body 反而会被拒）。
+    let body_js = fill_template(
+        r#"
+        const webRID = __WEB_RID__, roomID = __ROOM_ID__, text = __TEXT__;
+        if (location.origin !== 'https://live.douyin.com' || location.pathname !== '/' + webRID ||
+            document.readyState !== 'complete' || typeof window.bdms !== 'object') {
+          return JSON.stringify({error: '直播间还没准备好，稍后再试一次'});
+        }
+        const url = new URL('/webcast/room/chat/', location.origin);
+        const source = window.__INVISIBLE_QUERY__ || {};
+        url.search = new URLSearchParams({
+          aid: '6383', app_name: 'douyin_web', live_id: '1', device_platform: 'web',
+          language: navigator.language, enter_from: source.enter_from_merge || '',
+          cookie_enabled: String(navigator.cookieEnabled), screen_width: String(screen.width),
+          screen_height: String(screen.height), browser_language: navigator.language,
+          browser_platform: navigator.platform, room_id: roomID, content: text, type: '0'
+        }).toString();
+        return await new Promise(resolve => {
+          const req = new XMLHttpRequest();
+          req.open('GET', url.href);
+          req.withCredentials = true;
+          req.timeout = 8000;
+          req.setRequestHeader('Content-Type', 'application/json');
+          req.onload = () => resolve(JSON.stringify({http: req.status, body: req.responseText}));
+          req.onerror = req.ontimeout = req.onabort = () => resolve('{}');
+          req.send();
+        });
+        "#
+        .to_string(),
+        &[
+            ("WEB_RID", js_lit(&web_rid)),
+            ("ROOM_ID", js_lit(&room_id)),
+            ("TEXT", js_lit(&text)),
+        ],
+    );
+
+    // ★ 写操作不重试（与参考实现一致：`SendLiveComment` 明确 never retries a write）。
+    // eval 失败就是「没发出去」，重发一条可能变成两条。
+    let reply = match crate::page_proxy::live_page_eval(&web_rid, &body_js).await {
+        Ok(v) => v,
+        Err(err) => return fail(err),
+    };
+    let uncertain = "没收到抖音的发送确认，请先看互动栏再决定要不要重发";
+    let http = reply.get("http").and_then(|v| v.as_i64()).unwrap_or(0);
+    let raw = reply.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    if http != 200 {
+        return fail(uncertain);
+    }
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return fail(uncertain),
+    };
+    let Some(code) = parsed.get("status_code").and_then(|v| v.as_i64()) else {
+        return fail(uncertain);
+    };
+    if code != 0 {
+        // 服务端给了 prompts/toast 就原样转述（那是最准的原因），否则按已知码翻译。
+        let data = parsed.get("data").cloned().unwrap_or(Value::Null);
+        for key in ["prompts", "toast"] {
+            if let Some(reason) = data.get(key).and_then(|v| v.as_str()) {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    let clipped: String = reason.chars().take(100).collect();
+                    return fail(clipped);
+                }
+            }
+        }
+        let msg = match code {
+            50001 => "你在这个直播间被禁言了".to_string(),
+            50008 => "评论超出抖音的字数限制".to_string(),
+            _ => format!("抖音未接受评论（{code}）"),
+        };
+        return fail(msg);
+    }
+    let msg_id = parsed
+        .get("data")
+        .and_then(|d| d.get("msg_id_str"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let content = parsed
+        .get("data")
+        .and_then(|d| d.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&text);
+    let nickname = parsed
+        .get("data")
+        .and_then(|d| d.get("user"))
+        .and_then(|u| u.get("nickname"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    ok(json!({
+        "success": true,
+        "message": "评论已发出",
+        "msg_id": msg_id,
+        "content": content,
+        "nickname": nickname,
+    }))
+}
+
+/// 礼物目录：读直播间礼物栏当前可送的那几个（名称 + 单价）。
+///
+/// 为什么从 DOM 里读而不是打接口：礼物目录接口要 `webcast/gift/list` 一族参数
+/// （含房间内会话态），而页面的礼物栏**已经**把这些过滤好了（`isToAnchor`、锁定、
+/// 粉丝团专属、改名/特效礼物全被排除）。参考实现的做法一致，且它要求「页面上显示
+/// 的名字/价格与道具字段一致」才算数 —— 这一条我们也照抄，避免送出一个用户没看到的
+/// 礼物。
+async fn live_gifts(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let web_rid = str_of(&payload, &["web_rid", "webRid", "rid"]);
+    if web_rid.is_empty() {
+        return fail("缺少 web_rid");
+    }
+    let body_js = r#"
+        const gifts = [];
+        const seen = new Set();
+        for (const el of document.querySelectorAll('[data-e2e="gifts-container"] .gift_item_gift_bar')) {
+          let fiber = el[Object.keys(el).find(k => k.startsWith('__reactFiber$'))];
+          while (fiber && !(fiber.memoizedProps && fiber.memoizedProps.gift)) fiber = fiber.return;
+          const props = fiber && fiber.memoizedProps;
+          const gift = props && props.gift;
+          if (!gift || props.isToAnchor !== true || gift.type !== 1 || gift.lockStatus !== 0 ||
+              gift.fansClubLevel || gift.honorLevel || gift.namingAvatar || gift.afterSendAction ||
+              !Number.isSafeInteger(gift.id) || gift.id <= 0 || !Number.isSafeInteger(gift.price) ||
+              gift.price <= 0 || typeof gift.name !== 'string' || !gift.name.trim() || seen.has(gift.id)) continue;
+          const labels = el.innerText.split('\n').map(s => s.trim());
+          if (!labels.includes(gift.name) || !labels.includes(gift.price + '钻')) continue;
+          seen.add(gift.id);
+          gifts.push({id: gift.id, name: gift.name, price: gift.price});
+        }
+        return JSON.stringify({gifts});
+        "#
+    .to_string();
+    let reply = match crate::page_proxy::live_page_eval(&web_rid, &body_js).await {
+        Ok(v) => v,
+        Err(err) => return fail(err),
+    };
+    let gifts = reply
+        .get("gifts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if gifts.is_empty() {
+        // 空目录是正常情况（主播没开启礼物 / 页面还没渲染出礼物栏），不是错误。
+        return ok(json!({
+            "success": true,
+            "data": [],
+            "message": "抖音暂未提供可送礼物（主播可能没开礼物，或礼物栏还没加载出来）",
+        }));
+    }
+    ok(json!({ "success": true, "data": gifts }))
+}
+
+/// 送一个礼物。`price` 必须与目录里的一致 —— 前端点选时拿到的就是这个值，
+/// 传上来只做**核对**，不用于下单（下单价格以页面目录为准，见参考实现注释）。
+async fn live_gift_send(State(_state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let web_rid = str_of(&payload, &["web_rid", "webRid", "rid"]);
+    let room_id = str_of(&payload, &["room_id", "roomId"]);
+    let owner_id = str_of(&payload, &["owner_id", "ownerId", "anchor_id"]);
+    let gift_id = int_of(&payload, &["gift_id", "giftId", "id"], 0);
+    let price = int_of(&payload, &["price"], 0);
+    let name = str_of(&payload, &["name", "gift_name"]);
+    if web_rid.is_empty() {
+        return fail("缺少 web_rid");
+    }
+    for (label, value) in [("room_id", &room_id), ("owner_id", &owner_id)] {
+        match value.parse::<u64>() {
+            Ok(n) if n > 0 => {}
+            _ => return fail(format!("主播或直播间信息不完整（缺 {label}，先用 /api/live_room 拿到）")),
+        }
+    }
+    if gift_id <= 0 || price <= 0 || name.is_empty() {
+        return fail("请选择礼物（先调 /api/live_gifts 拿目录）");
+    }
+
+    // 参考实现的三道前置校验照抄：
+    //  1. 目录里当前还有这个礼物，且**价格/名字都没变**（页面会随主播改价刷新）；
+    //  2. `window.bdms` 必须在（页面埋点对象，缺了说明页面没起全，送礼必被拒）；
+    //  3. 价格以目录为准 —— 所以这里只把 price 拿来核对，不参与请求体。
+    let body_js = fill_template(
+        r#"
+        const webRID = __WEB_RID__, roomID = __ROOM_ID__, ownerID = __OWNER_ID__;
+        const confirmed = {id: __GIFT_ID__, price: __PRICE__, name: __NAME__};
+        if (location.origin !== 'https://live.douyin.com' || location.pathname !== '/' + webRID ||
+            document.readyState !== 'complete') {
+          return JSON.stringify({error: '直播间还没准备好，稍后再试一次'});
+        }
+        const gifts = [];
+        const seen = new Set();
+        for (const el of document.querySelectorAll('[data-e2e="gifts-container"] .gift_item_gift_bar')) {
+          let fiber = el[Object.keys(el).find(k => k.startsWith('__reactFiber$'))];
+          while (fiber && !(fiber.memoizedProps && fiber.memoizedProps.gift)) fiber = fiber.return;
+          const props = fiber && fiber.memoizedProps;
+          const gift = props && props.gift;
+          if (!gift || props.isToAnchor !== true || gift.type !== 1 || gift.lockStatus !== 0 ||
+              gift.fansClubLevel || gift.honorLevel || gift.namingAvatar || gift.afterSendAction ||
+              !Number.isSafeInteger(gift.id) || gift.id <= 0 || !Number.isSafeInteger(gift.price) ||
+              gift.price <= 0 || typeof gift.name !== 'string' || !gift.name.trim() || seen.has(gift.id)) continue;
+          const labels = el.innerText.split('\n').map(s => s.trim());
+          if (!labels.includes(gift.name) || !labels.includes(gift.price + '钻')) continue;
+          seen.add(gift.id);
+          gifts.push({id: gift.id, name: gift.name, price: gift.price});
+        }
+        const current = gifts.find(g => g.id === confirmed.id);
+        if (!current || current.price !== confirmed.price || current.name !== confirmed.name) {
+          return JSON.stringify({error: '礼物或价格已变化，请刷新礼物列表后重新选择'});
+        }
+        if (typeof window.bdms !== 'object') return JSON.stringify({error: '直播间还没准备好，稍后再试一次'});
+        const source = window.__INVISIBLE_QUERY__ || {};
+        const url = new URL('/webcast/gift/send/', location.origin);
+        url.search = new URLSearchParams({
+          aid: '6383', app_name: 'douyin_web', live_id: '1', device_platform: 'web',
+          language: navigator.language, enter_from: source.enter_from_merge || '',
+          cookie_enabled: String(navigator.cookieEnabled), screen_width: String(screen.width),
+          screen_height: String(screen.height), browser_language: navigator.language,
+          browser_platform: navigator.platform
+        }).toString();
+        const body = new URLSearchParams({
+          room_id: roomID, to_room_id: roomID, to_user_id: ownerID, room_anchor_id: ownerID,
+          to_user_ids: '', send_type: '4', send_scene: '1', gift_source: '0', buff_level: '0',
+          gift_id: String(current.id), price: String(current.price), count: '1',
+          extra: JSON.stringify({total_count: 1}),
+          tags_extra: JSON.stringify({
+            gift_source: 'gift_bar', enter_from_merge: source.enter_from_merge || '',
+            enter_method: source.enter_method || '', is_client: false
+          })
+        }).toString();
+        return await new Promise(resolve => {
+          const req = new XMLHttpRequest();
+          req.open('POST', url.href);
+          req.withCredentials = true;
+          req.timeout = 8000;
+          req.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+          req.setRequestHeader('rpc-persist-webcast-trace-id',
+            (crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random());
+          req.onload = () => resolve(JSON.stringify({http: req.status, body: req.responseText}));
+          req.onerror = req.ontimeout = req.onabort = () => resolve('{}');
+          req.send(body);
+        });
+        "#
+        .to_string(),
+        &[
+            ("WEB_RID", js_lit(&web_rid)),
+            ("ROOM_ID", js_lit(&room_id)),
+            ("OWNER_ID", js_lit(&owner_id)),
+            ("GIFT_ID", js_num(gift_id)),
+            ("PRICE", js_num(price)),
+            ("NAME", js_lit(&name)),
+        ],
+    );
+
+    // 送礼同样是**不可重试**的写操作：没拿到回执只能说「未确认」，再发一次就是送两份。
+    let reply = match crate::page_proxy::live_page_eval(&web_rid, &body_js).await {
+        Ok(v) => v,
+        Err(err) => return fail(err),
+    };
+    let unconfirmed = "未收到送礼确认，请核对礼物记录或钻石余额";
+    let http = reply.get("http").and_then(|v| v.as_i64()).unwrap_or(0);
+    let raw = reply.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    if http != 200 {
+        return fail(unconfirmed);
+    }
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return fail(unconfirmed),
+    };
+    let Some(code) = parsed.get("status_code").and_then(|v| v.as_i64()) else {
+        return fail(unconfirmed);
+    };
+    match code {
+        0 => ok(json!({ "success": true, "message": format!("已送出 {name}") })),
+        40001 => fail("钻石余额不足"),
+        other => fail(format!("抖音未接受送礼（{other}）")),
+    }
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/live_room", post(live_room))
@@ -463,6 +786,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/live_home_rooms", get(live_home_rooms))
         .route("/api/live_share", post(live_share))
         .route("/api/live_hls", get(live_hls))
+        .route("/api/live_comment", post(live_comment))
+        .route("/api/live_gifts", post(live_gifts))
+        .route("/api/live_gift_send", post(live_gift_send))
 }
 
 #[cfg(test)]
@@ -522,6 +848,42 @@ mod tests {
     fn relay_url_keeps_unparseable_target() {
         // base 坏了也不要返回空串：前端拿到空地址会静默黑屏，比报错更难查。
         assert_eq!(relay_url("::not a url::", "seg.ts"), "seg.ts");
+    }
+
+    /// 回归锁：Js 字面量必须经 `serde_json` 序列化，不能让用户输入直接拼进模板。
+    ///
+    /// 直播评论正文是**用户输入**，里面完全可能出现引号、反斜杠、换行、`</script>`。
+    /// 直接拼进 JS 模板会就地变成语法错误（页面 eval 直接抛错），更坏的情况是能
+    /// 改变页面语义。这条测试把三种典型输入钉死。
+    #[test]
+    fn js_literal_escapes_user_text() {
+        assert_eq!(js_lit(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(js_lit("a\\b"), r#""a\\b""#);
+        assert_eq!(js_lit("a\nb"), r#""a\nb""#);
+        // 中文/emoji 原样保留（不做 \u 转义，读日志时还能看懂）。
+        assert_eq!(js_lit("你好😀"), "\"你好😀\"");
+        assert_eq!(js_num(-5), "-5");
+    }
+
+    /// 模板替换必须把**所有**同名占位符都换掉，且不会误伤只前缀相同的键。
+    #[test]
+    fn fill_template_replaces_every_occurrence() {
+        let out = fill_template(
+            "a __X__ b __X__ c __XY__".to_string(),
+            &[("X", "\"1\"".to_string()), ("XY", "\"2\"".to_string())],
+        );
+        assert_eq!(out, "a \"1\" b \"1\" c \"2\"");
+    }
+
+    /// 评论长度按**字符**算。参考实现是 `utf8.RuneCountInString`，一个汉字算 1 个；
+    /// Rust 的 `.len()` 是字节数（汉字 3 字节），拿它判会平白砍掉三分之二的长度。
+    #[test]
+    fn comment_limit_counts_chars_not_bytes() {
+        let text = "一".repeat(LIVE_COMMENT_LIMIT);
+        assert_eq!(text.chars().count(), LIVE_COMMENT_LIMIT);
+        assert!(text.len() > LIVE_COMMENT_LIMIT * 2, "汉字是 3 字节，byte len 不该等于字数");
+        let over = "一".repeat(LIVE_COMMENT_LIMIT + 1);
+        assert!(over.chars().count() > LIVE_COMMENT_LIMIT);
     }
 
     /// 测试里用：把 `%XX` 还原成人眼可读的 URL，方便断言。

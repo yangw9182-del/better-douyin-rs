@@ -298,6 +298,51 @@ const S = {
   },
   chatUser: { color: "var(--color-accent)", fontWeight: 700, marginRight: "6px" },
   chatGift: { color: "var(--color-warning)", fontWeight: 600 },
+  composer: {
+    borderTop: "1px solid var(--color-border)",
+    padding: "8px 10px 9px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "5px",
+  },
+  composerRow: { display: "flex", gap: "6px", alignItems: "center" },
+  composerMeta: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" },
+  giftWrap: { display: "flex", flexDirection: "column" },
+  giftGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(88px, 1fr))",
+    gap: "6px",
+    padding: "10px 10px 8px",
+    maxHeight: "180px",
+    overflowY: "auto",
+  },
+  giftItem: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: "2px",
+    padding: "7px 9px",
+    borderRadius: "9px",
+    border: "1px solid var(--color-border)",
+    background: "var(--color-surface-raised)",
+    color: "var(--color-text)",
+    fontSize: "0.74rem",
+    cursor: "pointer",
+    textAlign: "left",
+  },
+  giftPrice: { color: "var(--color-text-muted)", fontSize: "0.68rem" },
+  giftConfirm: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "8px",
+    margin: "0 10px 10px",
+    padding: "8px 10px",
+    borderRadius: "9px",
+    border: "1px dashed var(--color-accent)",
+    background: "var(--color-accent-soft)",
+    fontSize: "0.76rem",
+  },
   lottery: {
     padding: "12px",
     borderRadius: "var(--radius-md)",
@@ -465,7 +510,7 @@ function LivePlayer({ url, poster, onError }) {
 }
 
 /** 弹幕面板：自动吸底（用户往上翻看历史时不打扰）。 */
-function ChatPanel({ messages, status }) {
+function ChatPanel({ messages, status, footer }) {
   const listRef = useRef(null);
   const stickRef = useRef(true);
 
@@ -512,6 +557,245 @@ function ChatPanel({ messages, status }) {
             ),
           ),
     ),
+    footer || null,
+  );
+}
+
+/* ─────────────────────── 发弹幕 / 送礼（需要代理窗进直播间）─────────────────────── */
+
+// 与后端 `LIVE_COMMENT_LIMIT` 一致；按**字符**算（`Array.from` 而不是 `.length`，
+// 一个 emoji 是 2 个 UTF-16 码元、1 个字符）。
+const LIVE_COMMENT_LIMIT = 50;
+
+/**
+ * 弹幕输入框。
+ *
+ * 这条请求要由 `live.douyin.com` 页面自己发出，后端会临时把动作代理窗导航进直播间，
+ * 所以**第一次发送要等几秒**（页面加载）。这一点必须写进提示文案，否则用户会以为
+ * 没点上而反复按回车。
+ */
+function ChatComposer({ webRid, roomId, onSent }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const chars = Array.from(text).length;
+  const over = chars > LIVE_COMMENT_LIMIT;
+
+  const submit = useCallback(async () => {
+    const value = text.trim();
+    if (!value || busy || over) return;
+    setBusy(true);
+    setNote("");
+    try {
+      const data = await postJson("/api/live_comment", {
+        web_rid: webRid,
+        room_id: roomId,
+        text: value,
+      });
+      setText("");
+      setNote("已发出");
+      if (typeof onSent === "function") onSent(data);
+      window.setTimeout(() => setNote((prev) => (prev === "已发出" ? "" : prev)), 4000);
+    } catch (err) {
+      // 后端把「没收到确认」和「被禁言」区分开了，原样展示比笼统报错有用。
+      setNote(err && err.message ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [text, busy, over, webRid, roomId, onSent]);
+
+  return h(
+    "div",
+    { style: S.composer },
+    h(
+      "div",
+      { style: S.composerRow },
+      h("input", {
+        value: text,
+        placeholder: "发一条弹幕…（回车发送）",
+        style: { ...S.input, flex: "1 1 auto", minWidth: "0", height: "34px" },
+        onChange: (event) => setText(event.target.value),
+        onKeyDown: (event) => {
+          // 输入法选词时的回车是在确认候选，不能当成发送。
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent?.isComposing) {
+            event.preventDefault();
+            void submit();
+          }
+        },
+      }),
+      h(
+        "button",
+        {
+          type: "button",
+          style: { ...S.button, height: "34px", padding: "0 14px", opacity: busy ? 0.6 : 1 },
+          disabled: busy || over,
+          onClick: () => void submit(),
+        },
+        busy ? "发送中…" : "发送",
+      ),
+    ),
+    h(
+      "div",
+      { style: S.composerMeta },
+      h(
+        "span",
+        { style: { ...S.hint, padding: 0, fontSize: "0.68rem" } },
+        note || (busy ? "正在打开直播间页面，稍等几秒…" : ""),
+      ),
+      h(
+        "span",
+        { style: { ...S.hint, padding: 0, fontSize: "0.68rem", color: over ? "var(--color-danger)" : undefined } },
+        `${chars}/${LIVE_COMMENT_LIMIT}`,
+      ),
+    ),
+  );
+}
+
+/**
+ * 礼物面板：默认收起，点开才去读目录（读目录也要代理窗进直播间，不该自动触发）。
+ *
+ * 送礼是**不可逆**的操作，所以做成两步：点礼物 → 出现「确认送出 X（N 钻）」。
+ * 后端还会再核对一次价格（页面可能已改价），对不上就拒绝并提示刷新。
+ */
+function GiftPanel({ webRid, roomId, ownerId }) {
+  const [open, setOpen] = useState(false);
+  const [gifts, setGifts] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [note, setNote] = useState("");
+  const [picked, setPicked] = useState(null);
+  const [sending, setSending] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setNote("");
+    try {
+      const data = await postJson("/api/live_gifts", { web_rid: webRid });
+      const list = Array.isArray(data.data) ? data.data : [];
+      setGifts(list);
+      if (list.length === 0) setNote(data.message || "抖音暂未提供可送礼物");
+    } catch (err) {
+      setNote(err && err.message ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [webRid]);
+
+  const toggle = useCallback(() => {
+    setOpen((prev) => {
+      const next = !prev;
+      if (next && gifts.length === 0 && !loading) void load();
+      return next;
+    });
+  }, [gifts.length, loading, load]);
+
+  const send = useCallback(
+    async (gift) => {
+      if (!gift || sending) return;
+      setSending(true);
+      setNote("");
+      try {
+        const data = await postJson("/api/live_gift_send", {
+          web_rid: webRid,
+          room_id: roomId,
+          owner_id: ownerId,
+          gift_id: gift.id,
+          price: gift.price,
+          name: gift.name,
+        });
+        setPicked(null);
+        setNote(data.message || `已送出 ${gift.name}`);
+      } catch (err) {
+        setNote(err && err.message ? err.message : String(err));
+      } finally {
+        setSending(false);
+      }
+    },
+    [sending, webRid, roomId, ownerId],
+  );
+
+  if (!roomId) return null;
+
+  return h(
+    "div",
+    { style: S.panel },
+    h(
+      "div",
+      { style: S.panelHead },
+      h("span", null, "礼物"),
+      h(
+        "button",
+        { type: "button", style: S.buttonGhost, onClick: toggle },
+        open ? "收起" : loading ? "加载中…" : "打开礼物栏",
+      ),
+    ),
+    open
+      ? h(
+          "div",
+          { style: S.giftWrap },
+          gifts.length === 0
+            ? h("div", { style: S.hint }, loading ? "正在读取礼物列表…" : "没有可送的礼物")
+            : h(
+                "div",
+                { style: S.giftGrid },
+                gifts.map((gift) =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      key: String(gift.id),
+                      style: {
+                        ...S.giftItem,
+                        ...(picked && picked.id === gift.id
+                          ? { borderColor: "var(--color-accent)", background: "var(--color-accent-soft)" }
+                          : {}),
+                      },
+                      onClick: () => setPicked((prev) => (prev && prev.id === gift.id ? null : gift)),
+                    },
+                    h("span", { style: { fontWeight: 600 } }, gift.name),
+                    h("span", { style: S.giftPrice }, `${gift.price} 钻`),
+                  ),
+                ),
+              ),
+          picked
+            ? h(
+                "div",
+                { style: S.giftConfirm },
+                h("span", null, `送出「${picked.name}」？${picked.price} 钻`),
+                h(
+                  "div",
+                  { style: { display: "flex", gap: "6px", flexShrink: 0 } },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      style: { ...S.button, height: "30px", padding: "0 12px", fontSize: "0.76rem" },
+                      disabled: sending,
+                      onClick: () => void send(picked),
+                    },
+                    sending ? "送出中…" : "确认送出",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      style: S.buttonGhost,
+                      disabled: sending,
+                      onClick: () => setPicked(null),
+                    },
+                    "取消",
+                  ),
+                ),
+              )
+            : null,
+          note
+            ? h(
+                "div",
+                { style: { ...S.hint, padding: "0 12px 10px", whiteSpace: "pre-wrap" } },
+                note,
+              )
+            : null,
+        )
+      : null,
   );
 }
 
@@ -737,6 +1021,12 @@ function LiveRoom({ webRid, onBack }) {
         h(ChatPanel, {
           messages,
           status: error ? "连接不稳定" : `${messages.length} 条`,
+          footer: h(ChatComposer, { webRid, roomId, onSent: () => {} }),
+        }),
+        h(GiftPanel, {
+          webRid,
+          roomId,
+          ownerId: room && room.owner_id ? String(room.owner_id) : "",
         }),
       ),
     ),

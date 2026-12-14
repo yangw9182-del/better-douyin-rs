@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把 web/assets 里那 26 KB 手工补丁变成可复现的一步。
+"""把 web/assets 里那 34 KB 手工补丁变成可复现的一步。
 
 ## 为什么需要这个
 
@@ -21,14 +21,16 @@
 
 | 文件 | 来源 |
 |---|---|
-| live-view-BdLiveV1.js | 手写的直播视图 ES 模块 |
+| live-view-BdLiveV1.js | 手写的直播视图 ES 模块（含直播发弹幕 / 礼物面板） |
 | discover-view-BdDiscV1.js | 手写的发现视图 ES 模块（热搜/搜索/精选/社交流/达人） |
 | hls.light.min.js | hls.js 1.7.5 light 版（Apache-2.0），播放 HLS 用 |
 | hls.LICENSE.txt | 上面那份的许可证原文 |
 
 这些补丁撑着 13 项功能（播放器内联弹幕、作品/合集/播放历史三 tab、合集逐集进度、
 `history/read` 官方已看对账、私信重试、带货过滤、毛玻璃 CSS、直播视图、发现视图、
-相关推荐真接口、官方表情目录、设置页「运行状态」卡、私信已读回传）。
+相关推荐真接口、官方表情目录、设置页「运行状态」卡、私信已读回传），外加 live-view
+里新接的「发直播评论」和「送礼」（后端 `/api/live_comment` / `/api/live_gifts` /
+`/api/live_gift_send`）。
 **只要前端重建一次，它们全部静默消失，而且没有任何报错。**
 
 ## 这个脚本干什么

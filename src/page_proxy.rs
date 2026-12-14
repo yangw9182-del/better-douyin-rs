@@ -311,6 +311,62 @@ fn im_lease_active() -> bool {
     }
 }
 
+/// 「代理页正停在直播间页面上」的租约到期时刻。
+///
+/// ★ 2026-12-14：直播评论/送礼**只能在 `live.douyin.com/<web_rid>` 的页面上下文里
+/// 成立**（请求由该页自己的脚本签名，`window.bdms` 也只在那个源上有）。而同一个
+/// 代理窗同时是 www 写操作（点赞/私信/弹幕）的载体，两边争一份「页面当前在哪个源」。
+///
+/// 处理方式与 [[IM_LEASE]] 同构：不常驻、不留窗，只是**在用完之后给一个短租约**
+/// （25s）。租约唯一的作用是让空闲回收线程在这段时间内**不回收**代理窗 ——
+/// 连发几条弹幕时不必每条都重新导航一次几百 KB 的直播间页面。
+///
+/// 它**不阻塞** www 侧的写操作：真有 www 请求进来，`ensure_page_on_douyin` 会把
+/// 页面导航回首页（`release_live_lease` 同时清掉租约）。代价是那一次导航，但比
+/// 「点赞被拒」好得多 —— 租约到期后一切恢复原样。
+static LIVE_LEASE_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// 租约时长。一条直播评论从「点发送」到「看到自己那条弹幕」约 2~4s，25s 足够把
+/// 连着发的几条合并到同一份直播间文档上，又短到不会长期把 www 写操作挡住。
+const LIVE_LEASE: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// 别的写操作要照样能推进，所以租约时长可被 `BD_LIVE_LEASE_SECS` 覆盖（0 = 不用租约，
+/// 每条直播请求结束后立刻把页面还回 www）。
+fn live_lease() -> std::time::Duration {
+    match std::env::var("BD_LIVE_LEASE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        Some(0) => std::time::Duration::ZERO,
+        Some(s) => std::time::Duration::from_secs(s.min(300)),
+        None => LIVE_LEASE,
+    }
+}
+
+fn mark_live_use() {
+    let lease = live_lease();
+    if lease.is_zero() {
+        return;
+    }
+    if let Ok(mut guard) = LIVE_LEASE_UNTIL.lock() {
+        *guard = Some(std::time::Instant::now() + lease);
+    }
+}
+
+fn live_lease_active() -> bool {
+    match LIVE_LEASE_UNTIL.lock() {
+        Ok(guard) => guard.map(|at| std::time::Instant::now() < at).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+fn release_live_lease() {
+    if let Ok(mut guard) = LIVE_LEASE_UNTIL.lock() {
+        *guard = None;
+    }
+}
+
 /// 在途调用守卫：构造 +1，drop 时 -1（panic 也能正确归还）。
 struct InflightGuard;
 
@@ -357,6 +413,12 @@ pub fn start_idle_reaper() {
             // 聊天租约内不回收：连续对话里每一条都冷启 20s 才是用户说的「同步很慢」。
             // 租约只由真的收发/读私信来续（`extend_im_lease`），到期立即恢复 5s 行为。
             if im_lease_active() {
+                continue;
+            }
+            // 直播间租约内不回收：代理页此刻停在 `live.douyin.com/<web_rid>` 上，
+            // 正在为用户发评论/送礼服务。被回收掉等于把刚导航好的直播页面扔掉，
+            // 下一次还要再导航一次（那是几百 KB 的页面，比写请求本身贵得多）。
+            if live_lease_active() {
                 continue;
             }
             // 只回收动作代理子进程；登录窗（用户正在扫码）绝不碰。
@@ -428,12 +490,13 @@ async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
     // `about:blank` —— 提示词把人和后续排查都引向错误方向。
     // 现在 href 与 SDK 探测都在异常下安全返回，`ck` 用 -1 表示「读不到」。
     let probe = "(() => { \
-        let href = '', rs = '', ck = -1, sdk = false; \
+        let href = '', o = '', rs = '', ck = -1, sdk = false; \
         try { href = String(location.href); } catch (e) {} \
+        try { o = String(location.origin); } catch (e) {} \
         try { rs = String(document.readyState); } catch (e) {} \
         try { ck = (document.cookie || '').length; } catch (e) { ck = -1; } \
         try { sdk = !!(window.securitySDK && window.securitySDK.cryptoSDK); } catch (e) {} \
-        return JSON.stringify({ href: href, rs: rs, ck: ck, sdk: sdk }); \
+        return JSON.stringify({ href: href, o: o, rs: rs, ck: ck, sdk: sdk }); \
     })()";
     let mut on_src = false;
     let mut navigated = false;
@@ -454,7 +517,15 @@ async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
                     // 这种情况只能靠 SDK 在不在判断页面是否真的起来了。
                     let ck = p.get("ck").and_then(|x| x.as_i64()).unwrap_or(-1);
                     let sdk = p.get("sdk").and_then(|x| x.as_bool()).unwrap_or(false);
-                    settled = href.contains("douyin.com") && done && (ck > 0 || sdk);
+                    // ★ 2026-12-14：判据从「href 里含 douyin.com」收紧成「origin 就是
+                    // www.douyin.com」。`eval_in_live_room` 会把这一页临时导航到
+                    // `live.douyin.com`（直播评论/送礼只在直播间页面里带得上身份），
+                    // 而 `live.douyin.com` 也「含 douyin.com」，旧判据会把它当成
+                    // 已落地直接放行 —— 随后 www 那一族的写请求就成了**跨子域**
+                    // fetch，走 CORS 预检必挂（`profile/self` 门禁尤其明显）。
+                    // 收紧后，live 域上的页面会被自动导航回 www，自愈路径不变。
+                    let origin = p.get("o").and_then(|x| x.as_str()).unwrap_or("");
+                    settled = origin == "https://www.douyin.com" && done && (ck > 0 || sdk);
                     if settled {
                         on_src = true;
                     }
@@ -466,6 +537,11 @@ async fn ensure_page_on_douyin(ws_url: &str) -> Result<(), String> {
         }
         if !navigated {
             eprintln!("[page_proxy] 代理页不在抖音源上（{href}），先导航到首页再发请求");
+            // ★ 2026-12-14：页面可能正停在直播间上（上一条直播评论/送礼留下的）。
+            // 这里要把它导航回 www，那么「直播页占用」的租约就该作废 —— 否则空闲
+            // 回收会以为直播还在用，白留一个已回到首页的窗。反过来（www → 直播页）
+            // 由 `ensure_page_on_live_room` 自己导航，不需要对账。
+            release_live_lease();
             let _ = cdp_call(
                 ws_url,
                 "Page.navigate",
@@ -3086,6 +3162,121 @@ async fn danmaku_post_url(
     let base = query_url("/aweme/v1/web/danmaku/post_v2/").await;
     format!("{base}&{}", danmaku_query_string(aweme_id, text, offset_time, user_id))
 }
+
+// ─────────────────────── 直播间页面上下文（live.douyin.com）───────────────────────
+//
+// 直播评论与送礼和 www 那一族写操作**不是同一个源**：
+//   · 请求必须由 `https://live.douyin.com/<web_rid>` 这个页面自己发出（同源），
+//     服务端才认；换 www 页面发就是跨子域 + 跨站，必被 Argus 挡；
+//   · `window.bdms`（直播间页面的埋点/签名对象）只在那个源上存在，参考项目的
+//     `live_comment.go` / `live_gifts.go` 都把它当成「页面真的起来了」的判据。
+//
+// 所以这里复用**同一个**代理窗，只是把它临时导航到直播间页面。窗口不额外常驻：
+// 用完给一个短租约（`LIVE_LEASE`），租约内 www 侧请求会把它导航回首页并清租约。
+
+/// 确保代理页当前文档是 `https://live.douyin.com/<web_rid>`。
+///
+/// 与 `ensure_page_on_douyin` 的差别只有目标和判据：这里要求 `origin` 精确等于
+/// `https://live.douyin.com`、`pathname` 精确等于 `/<web_rid>`、`readyState=complete`。
+///
+/// ★ 判据里**不强制** `window.bdms`：参考项目只在「送礼」那一步校验它
+/// （`live_gifts.go` 的 send 分支），读礼物目录时只看 `document.readyState`。
+/// 把它写进入场条件会让「目录能读、送礼不能」这种半就绪状态整个不可用，
+/// 所以 bdms 检查留在调用方的 JS 里，谁需要谁检查。
+async fn ensure_page_on_live_room(ws_url: &str, web_rid: &str) -> Result<(), String> {
+    const NAV_BUDGET_MS: u64 = 30_000;
+    let want_path = format!("/{web_rid}");
+    // 直播间页面是几百 KB 的重页面，比 www 首页慢；预算给到 30s。
+    let probe = "(() => { \
+        let o = '', p = '', rs = '', b = false; \
+        try { o = String(location.origin); } catch (e) {} \
+        try { p = String(location.pathname); } catch (e) {} \
+        try { rs = String(document.readyState); } catch (e) {} \
+        try { b = typeof window.bdms === 'object' && window.bdms !== null; } catch (e) {} \
+        return JSON.stringify({ o: o, p: p, rs: rs, b: b }); \
+    })()";
+    let mut navigated = false;
+    let mut last = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(NAV_BUDGET_MS);
+    loop {
+        let mut ready = false;
+        if let Ok(v) = eval_in_page(ws_url, probe).await {
+            if let Some(txt) = v
+                .get("result")
+                .and_then(|x| x.get("value"))
+                .and_then(|x| x.as_str())
+            {
+                if let Ok(p) = serde_json::from_str::<Value>(txt) {
+                    let origin = p.get("o").and_then(|x| x.as_str()).unwrap_or("");
+                    let path = p.get("p").and_then(|x| x.as_str()).unwrap_or("");
+                    let state = p.get("rs").and_then(|x| x.as_str()).unwrap_or("");
+                    let bdms = p.get("b").and_then(|x| x.as_bool()).unwrap_or(false);
+                    last = format!("{origin}{path} ready={state} bdms={bdms}");
+                    ready = origin == "https://live.douyin.com"
+                        && path == want_path
+                        && state == "complete";
+                }
+            }
+        }
+        if ready {
+            return Ok(());
+        }
+        if !navigated {
+            eprintln!("[page_proxy] 代理页不在直播间上，导航到 live.douyin.com/{web_rid}");
+            let _ = cdp_call(
+                ws_url,
+                "Page.navigate",
+                json!({ "url": format!("https://live.douyin.com/{web_rid}") }),
+            )
+            .await;
+            navigated = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "代理页没能进到直播间页面（当前 {last}）。直播间可能已下播，或者页面脚本没起来；\
+                 稍后重试一次"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    }
+}
+
+/// 在**直播间页面上下文**里执行一段 JS，返回页面 `JSON.stringify` 出来的对象。
+///
+/// `body_js` 是 async 箭头函数的函数体，自己负责 `return`。这样调用方能像参考项目
+/// 那样把「参数解构 + 前置校验 + 请求」写成一段连续代码，不用在这里拼字符串。
+pub async fn live_page_eval(web_rid: &str, body_js: &str) -> Result<Value, String> {
+    let web_rid = web_rid.trim();
+    if web_rid.is_empty() {
+        return Err("缺少 web_rid（先用 /api/live_room 拿到）".to_string());
+    }
+    // 守卫先于 ws_or_spawn：这条路径同样会冷启，冷启期间不能被空闲回收打断。
+    let _inflight = InflightGuard::new();
+    let ws = match ws_or_spawn().await {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    ensure_session(&ws).await;
+    ensure_page_on_live_room(&ws, web_rid).await?;
+    let expression = format!("(async () => {{ {body_js} }})()");
+    let value = eval_in_page(&ws, &expression).await?;
+    let text = value
+        .get("result")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP 未返回值".to_string())?;
+    let parsed: Value =
+        serde_json::from_str(text).map_err(|e| format!("页面返回解析失败: {e}（原文 {text:.120}）"))?;
+    // 页面侧回 `{error}` 就是「请求没送出去 / 页面没准备好」，不是网络层错误，
+    // 原样往上抛让路由层决定文案。
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    // 这条路径确实用了代理窗，续一次直播租约（续租约在**成功 eval 之后**才做，
+    // 失败时不要把一个坏页面锁住）。
+    mark_live_use();
+    Ok(parsed)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3285,5 +3476,40 @@ mod tests {
     fn cdp_eval_timeout_is_bounded() {
         assert!(CDP_EVAL_TIMEOUT.as_secs() >= 15);
         assert!(CDP_EVAL_TIMEOUT.as_secs() <= 60);
+    }
+
+    /// 回归锁：直播页租约必须是**有限、非零**的短租约。
+    ///
+    /// 三个方向的错都会真出事：
+    ///   · 0 → 每发一条直播评论后就立刻回收代理窗，连发 3 条 = 3 次 20~30s 冷启；
+    ///   · 过长（比如 10 分钟）→ 用户发完评论回去刷视频，点赞被导航打断一次还算小事，
+    ///     但「用完即关」这条用户约束就废了，代理窗会长期占着 300~400MB；
+    ///   · 无限 → 一旦进了直播页就再也回不到 www，点赞/私信全部失效。
+    #[test]
+    fn live_lease_is_short_and_finite() {
+        assert!(!LIVE_LEASE.is_zero());
+        assert!(LIVE_LEASE.as_secs() >= 10);
+        assert!(LIVE_LEASE.as_secs() <= 60);
+        // 默认值必须短于聊天租约：直播页比首页贵，但用户停留更短。
+        assert!(LIVE_LEASE < IM_LEASE);
+    }
+
+    /// 回归锁：`live_page_eval` 的空 web_rid 必须在**冷启之前**拒绝。
+    ///
+    /// 空 web_rid 会拼出 `https://live.douyin.com/`（首页），导航过去也过不了
+    /// 「pathname == '/'+web_rid」的判据，白等 30s 才报错；而且会把代理窗留在
+    /// 直播首页。前端 `GiftPanel` 在 `roomId` 为空时直接不渲染，但路由是可以被
+    /// 直接调的，所以后端必须自己挡。
+    #[test]
+    fn live_page_eval_rejects_blank_web_rid() {
+        // 这条路径不发网络请求，也不需要 tokio runtime（空串在开头的 if 就返回）。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(live_page_eval("   ", "return '{}';"))
+            .expect_err("空 web_rid 必须报错");
+        assert!(err.contains("web_rid"), "错误文案要指向入参：{err}");
     }
 }
