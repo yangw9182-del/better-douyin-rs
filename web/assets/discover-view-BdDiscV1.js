@@ -34,6 +34,9 @@
  *     （后四个是**写接口**，只在用户点击时发，不发探测请求）
  *   `/api/bili/pgc_timeline`  `/api/bili/pgc_season`  `/api/bili/pgc_playurl`
  *     （番剧/影视：另一套 PGC API，回包是 `result` 不是 `data`，后端已归一）
+ *   `/api/bili/fav_folders`（带 `up_mid` 看别人的公开夹） `/api/bili/fav_resources`
+ *   `/api/bili/reply_replies`（楼中楼） `/api/bili/user_card`（UP 名片）
+ *     （这四条都是**只读**且访客可打，实测 2026-12-14）
  *
  * 三处刻意的取舍：
  *   · 登录走 passport 扫码（后端直接把二维码渲成 SVG data URI），不是抖音那套
@@ -1229,18 +1232,7 @@ function BiliPgcPlayer({ ep, episodes, onPick, onBack, onLog, loggedIn }) {
           h("div", { style: S.panelTitle }, `评语 ${comments.total ? `（${formatCount(comments.total)}）` : ""}`),
           comments.items.length
             ? comments.items.map((item) =>
-                h(
-                  "div",
-                  { key: String(item.rpid), style: S.commentRow },
-                  h(
-                    "div",
-                    { style: S.commentHead },
-                    item.pinned ? h("span", { style: S.chip }, "置顶") : null,
-                    h("span", { style: { fontWeight: 700, color: "var(--color-text-secondary)" } }, item.author || "匿名"),
-                    h("span", null, `· ${formatCount(item.likes)} 赞`),
-                  ),
-                  h("div", { style: S.commentBody }, item.message),
-                ),
+                h(BiliCommentRow, { key: String(item.rpid), item, aid: epAid, pinned: item.pinned }),
               )
             : h("div", { style: S.hint, padding: "4px 0" }, epAid ? "这一集还没有评语（或未开放评语）" : "分集没给 aid，取不到评语"),
           comments.hasMore
@@ -1891,7 +1883,249 @@ function BiliPreviewStrip({ preview, duration, videoRef, chapters }) {
   );
 }
 
+/* ───────────────────── B 站 UP 名片 + 收藏夹浏览（访客可用的只读两块）───────────────────── */
+
+/**
+ * UP 主名片 + 他的公开收藏夹。
+ *
+ * 数据来自三个**只读**接口（实测访客都能打）：
+ * - `/api/bili/user_card`：脸/签名/等级/认证/粉丝数；
+ * - `/api/bili/fav_folders`（带 `up_mid`）：公开收藏夹列表；
+ * - `/api/bili/fav_resources`：点开某个夹子后的内容，可翻页。
+ *
+ * 收藏夹点开后用 `BiliGrid` 复用卡片渲染，点卡片直接进内置播放页。
+ */
+function BiliSpaceHeader({ mid, onOpen, onLog }) {
+  const [card, setCard] = useState(null);
+  const [cardError, setCardError] = useState("");
+  const [folders, setFolders] = useState([]);
+  const [folder, setFolder] = useState(0);
+  const [res, setRes] = useState({ title: "", videos: [], page: 1, hasMore: false, total: 0, busy: false, error: "" });
+  const seq = useRef(0);
+  const resSeq = useRef(0);
+
+  useEffect(() => {
+    const mine = ++seq.current;
+    setCard(null);
+    setCardError("");
+    setFolders([]);
+    setFolder(0);
+    setRes({ title: "", videos: [], page: 1, hasMore: false, total: 0, busy: false, error: "" });
+    if (!mid) return undefined;
+    postJson("/api/bili/user_card", { mid: Number(mid) || 0 })
+      .then((data) => {
+        if (mine === seq.current) setCard(data);
+      })
+      .catch((err) => {
+        if (mine === seq.current) setCardError(err && err.message ? err.message : String(err));
+      });
+    // 收藏夹列表失败不算错（很多 UP 关掉了公开收藏夹）。
+    postJson("/api/bili/fav_folders", { up_mid: String(mid) })
+      .then((data) => {
+        if (mine !== seq.current) return;
+        const list = Array.isArray(data.folders) ? data.folders : [];
+        setFolders(list);
+        if (onLog) onLog(`B 站 UP ${mid}：${list.length} 个收藏夹`, "info");
+      })
+      .catch(() => {
+        if (mine === seq.current) setFolders([]);
+      });
+    return () => {
+      seq.current += 1;
+    };
+  }, [mid, onLog]);
+
+  const loadFolder = useCallback(
+    async (mediaId, page, append) => {
+      if (!mediaId) return;
+      const mine = ++resSeq.current;
+      setRes((prev) => ({ ...prev, busy: true, error: "" }));
+      try {
+        const data = await postJson("/api/bili/fav_resources", { media_id: mediaId, page });
+        if (mine !== resSeq.current) return;
+        const list = Array.isArray(data.videos) ? data.videos : [];
+        setRes((prev) => ({
+          title: String(data.title || ""),
+          videos: append ? prev.videos.concat(list) : list,
+          page,
+          hasMore: Boolean(data.has_more) && list.length > 0,
+          total: Number(data.total) || 0,
+          busy: false,
+          error: "",
+        }));
+        if (onLog) onLog(`B 站收藏夹「${data.title || mediaId}」：${list.length} 条`, "info");
+      } catch (err) {
+        if (mine !== resSeq.current) return;
+        setRes((prev) => ({ ...prev, busy: false, error: err && err.message ? err.message : String(err) }));
+      }
+    },
+    [onLog],
+  );
+
+  const pick = (mediaId) => {
+    if (mediaId === folder) {
+      setFolder(0);
+      setRes({ title: "", videos: [], page: 1, hasMore: false, total: 0, busy: false, error: "" });
+      return;
+    }
+    setFolder(mediaId);
+    loadFolder(mediaId, 1, false);
+  };
+
+  const stats = card
+    ? [
+        `${formatCount(card.followers)} 粉丝`,
+        `${formatCount(card.archive_count)} 投稿`,
+        `${formatCount(card.likes)} 获赞`,
+        card.level ? `Lv${card.level}` : "",
+      ].filter(Boolean)
+    : [];
+
+  return h(
+    "div",
+    { style: { marginBottom: "18px" } },
+    cardError ? h("div", { style: S.error }, cardError) : null,
+    card
+      ? h(
+          "div",
+          { style: S.panel },
+          h(
+            "div",
+            { style: { display: "flex", gap: "10px", alignItems: "center" } },
+            card.avatar
+              ? h("img", { src: mediaUrl(card.avatar, "image"), alt: "", style: { ...S.avatar, width: "42px", height: "42px" } })
+              : null,
+            h(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: "3px", minWidth: 0 } },
+              h(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+                h("span", { style: { fontWeight: 700, fontSize: "0.9rem", color: "var(--color-text)" } }, card.name || `mid ${mid}`),
+                card.vip ? h("span", { style: S.chip }, "大会员") : null,
+                card.official ? h("span", { style: S.chip }, card.official) : null,
+              ),
+              h("div", { style: { ...S.hint, padding: 0 } }, stats.join(" · ")),
+              card.sign ? h("div", { style: { ...S.hint, padding: 0 } }, card.sign) : null,
+            ),
+          ),
+          h(
+            "div",
+            { style: { display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "10px" } },
+            folders.length
+              ? folders.map((f) =>
+                  h(
+                    TabButton,
+                    { key: String(f.id), active: f.id === folder, onClick: () => pick(Number(f.id) || 0) },
+                    `${f.title}（${formatCount(f.media_count)}）`,
+                  ),
+                )
+              : h("span", { style: S.hint }, "这个 UP 没有公开收藏夹"),
+            h(
+              "button",
+              { type: "button", style: S.buttonSmall, onClick: () => openExternal(`${BILI_BASE}/space/${mid}`) },
+              "在浏览器打开空间",
+            ),
+          ),
+        )
+      : !cardError && mid
+        ? h("div", { style: S.hint }, "正在加载 UP 名片…")
+        : null,
+    folder && (res.videos.length || res.busy || res.error)
+      ? h(
+          "div",
+          { style: { marginTop: "12px" } },
+          res.error ? h("div", { style: S.error }, res.error) : null,
+          res.title
+            ? h("div", { style: { ...S.panelTitle, margin: "4px 0 8px" } }, `${res.title}（${formatCount(res.total)}）`)
+            : null,
+          res.busy && !res.videos.length ? h("div", { style: S.hint }, "正在加载收藏夹…") : null,
+          h(BiliGrid, {
+            videos: res.videos,
+            busy: res.busy,
+            hasMore: res.hasMore,
+            onOpen,
+            onMore: () => loadFolder(folder, res.page + 1, true),
+          }),
+        )
+      : null,
+  );
+}
+
 /* ───────────────────── B 站播放页（内置播放 + 弹幕 + 评论）───────────────────── */
+
+/**
+ * 一条评语 + 楼中楼（UGC 播放页与番剧播放页共用）。
+ *
+ * 主评论接口自带 `preview_replies`（前几条），点「展开」再打
+ * `/api/bili/reply_replies` 拿整层 —— 实测访客 `code:0`（主楼 326999607392 回 5 条、共 40）。
+ * 只在用户点开时才请求，播放页默认不多打一次网络。
+ */
+function BiliCommentRow({ item, aid, pinned }) {
+  const [subs, setSubs] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const previews = Array.isArray(item.preview_replies) ? item.preview_replies : [];
+  const shown = subs === null ? previews : subs;
+  const total = Number(item.reply_count) || 0;
+
+  const loadSubs = useCallback(async () => {
+    if (!aid || busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const data = await postJson("/api/bili/reply_replies", {
+        aid,
+        root: Number(item.rpid) || 0,
+        page: 1,
+      });
+      setSubs(Array.isArray(data.items) ? data.items : []);
+    } catch (e) {
+      setErr(e && e.message ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [aid, busy, item.rpid]);
+
+  return h(
+    "div",
+    { style: S.commentRow },
+    h(
+      "div",
+      { style: S.commentHead },
+      pinned ? h("span", { style: S.chip }, "置顶") : null,
+      h("span", { style: { fontWeight: 700, color: "var(--color-text-secondary)" } }, item.author || "匿名"),
+      item.location ? h("span", null, `· ${item.location}`) : null,
+      h("span", null, `· ${formatCount(item.likes)} 赞`),
+    ),
+    h("div", { style: S.commentBody }, item.message),
+    shown.length
+      ? h(
+          "div",
+          {
+            style: {
+              ...S.commentBody,
+              color: "var(--color-text-muted)",
+              paddingLeft: "10px",
+              borderLeft: "2px solid var(--color-border)",
+            },
+          },
+          shown.map((sub) => h("div", { key: String(sub.rpid) }, `${sub.author || "匿名"}：${sub.message}`)),
+        )
+      : null,
+    err ? h("div", { style: { ...S.error, padding: 0, margin: "2px 0 0" } }, err) : null,
+    subs === null && total > 0
+      ? h(
+          "button",
+          { type: "button", style: S.buttonSmall, onClick: loadSubs, disabled: busy },
+          busy ? "加载中…" : `展开 ${formatCount(total)} 条回复`,
+        )
+      : null,
+    subs !== null
+      ? h("button", { type: "button", style: S.buttonSmall, onClick: () => setSubs(null) }, "收起回复")
+      : null,
+  );
+}
 
 /** 一条弹幕从右边缘滑到左边缘用的秒数（B 站网页版约 8 秒）。 */
 const DM_DURATION = 8;
@@ -2452,26 +2686,7 @@ function BiliPlayer({ bvid, onBack, onLog, loggedIn: pageLoggedIn }) {
           h("div", { style: S.panelTitle }, `评论 ${comments.total ? `（${formatCount(comments.total)}）` : ""}`),
           comments.items.length
             ? comments.items.map((item) =>
-                h(
-                  "div",
-                  { key: item.rpid, style: S.commentRow },
-                  h(
-                    "div",
-                    { style: S.commentHead },
-                    item.pinned ? h("span", { style: S.chip }, "置顶") : null,
-                    h("span", { style: { fontWeight: 700, color: "var(--color-text-secondary)" } }, item.author || "匿名"),
-                    item.location ? h("span", null, `· ${item.location}`) : null,
-                    h("span", null, `· ${formatCount(item.likes)} 赞`),
-                  ),
-                  h("div", { style: S.commentBody }, item.message),
-                  Array.isArray(item.preview_replies) && item.preview_replies.length
-                    ? h(
-                        "div",
-                        { style: { ...S.commentBody, color: "var(--color-text-muted)", paddingLeft: "10px", borderLeft: "2px solid var(--color-border)" } },
-                        item.preview_replies.map((sub) => h("div", { key: sub.rpid }, `${sub.author}：${sub.message}`)),
-                      )
-                    : null,
-                ),
+                h(BiliCommentRow, { key: String(item.rpid), item, aid, pinned: item.pinned }),
               )
             : h("div", { style: S.hint }, aid ? "还没有评论" : "评论要等视频信息加载完"),
           comments.hasMore
@@ -2733,6 +2948,16 @@ function BiliPanel({ onLog }) {
             : null,
           notice ? h("div", { style: { ...S.hint, color: "var(--color-text-secondary)" } }, notice) : null,
           error ? h("div", { style: S.error }, error) : null,
+          // UP 空间：名片 + 公开收藏夹（跟下面的投稿列表并列，互不干扰）。
+          sub === "space" && mid
+            ? h(BiliSpaceHeader, {
+              mid,
+              onLog,
+              onOpen: (video) => {
+                if (video && video.bvid) setPlaying(video.bvid);
+              },
+            })
+            : null,
           // 点卡片开内置播放页；内置播不了时播放页里有「在浏览器打开」。
           sub === "search"
             ? h(BiliSearch, { onOpen: (video) => video && video.bvid && setPlaying(video.bvid), onLog })

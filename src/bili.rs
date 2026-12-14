@@ -630,6 +630,24 @@ fn field_i64_at(value: &Value, path: &str, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// 把 B 站给的图片地址补成绝对 URL：`//i0.hdslb.com/...` → `https://i0.hdslb.com/...`。
+///
+/// B 站各接口混用协议相对地址与 `http://` 两种写法（实测收藏夹条目用 `http://`），
+/// 而 WebView2 在 https 页面里加载 http 图会被按混合内容拦掉，所以统一升到 https。
+fn http_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = raw.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("http://") {
+        return format!("https://{rest}");
+    }
+    raw.to_string()
+}
+
 /// 从数组字段里取条目（自动跳过 `goto != av` 的非视频卡）。
 fn videos_of(items: &[Value]) -> Vec<Value> {
     items
@@ -642,6 +660,51 @@ fn videos_of(items: &[Value]) -> Vec<Value> {
         })
         .filter_map(video_of)
         .collect()
+}
+
+/// 收藏夹条目归一（`/x/v3/fav/resource/list` 的 `data.medias[]`）。
+///
+/// ★ 实测（2026-12-14，media_id 72204488）：`type:2` 才是视频，音频是 `type:12`；
+/// `id` 是 aid 而不是 bvid，`duration` 是**秒**，`upper.face` 给的是 `http://`。
+/// 只留「有 bvid + 有标题」的卡，其余（失效稿 `title` 为「已失效视频」）也留着 ——
+/// 用户需要看见自己收藏里有东西失效了。
+fn fav_media_of(item: &Value) -> Option<Value> {
+    if field_i64(item, "type") != 2 {
+        return None;
+    }
+    let bvid = item
+        .get("bvid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if bvid.is_empty() || title.is_empty() {
+        return None;
+    }
+    // `attr` 带 0x2 位是「已失效/私密」，前端据此把卡片画灰。
+    let attr = field_i64(item, "attr");
+    Some(json!({
+        "aid": field_i64(item, "id"),
+        "bvid": bvid,
+        "title": title,
+        "cover_url": http_url(item.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+        "duration": field_i64(item, "duration"),
+        "author": {
+            "mid": field_i64_at(item, "upper", "mid"),
+            "name": item.pointer("/upper/name").and_then(|v| v.as_str()).unwrap_or(""),
+            "avatar": http_url(item.pointer("/upper/face").and_then(|v| v.as_str()).unwrap_or("")),
+        },
+        "fav_time": field_i64(item, "fav_time"),
+        "pubtime": field_i64(item, "pubtime"),
+        "intro": item.get("intro").and_then(|v| v.as_str()).unwrap_or(""),
+        "attr": attr,
+        "invalid": attr & 0x2 != 0,
+    }))
 }
 
 /* ────────────────────────────── 路由 ────────────────────────────── */
@@ -675,6 +738,10 @@ pub fn routes() -> Router<SharedState> {
         // 只读：拿「已赞/已投币/已收藏/已关注」四个状态（未登录一律 null）。
         .route("/api/bili/interact_state", post(interact_state))
         .route("/api/bili/fav_folders", post(fav_folders))
+        // 只读的列表/详情扩展（访客都能打）：收藏夹内容、楼中楼、UP 名片。
+        .route("/api/bili/fav_resources", post(fav_resources))
+        .route("/api/bili/reply_replies", post(reply_replies))
+        .route("/api/bili/user_card", post(user_card))
         .route("/api/bili/search", post(search))
         .route("/api/bili/suggest", post(suggest))
         .route("/api/bili/hot_search", post(hot_search))
@@ -3160,22 +3227,30 @@ async fn dm_send(State(state): State<SharedState>, Json(payload): Json<Value>) -
     }))
 }
 
-/// `POST /api/bili/fav_folders` body: `{}`
+/// `POST /api/bili/fav_folders` body: `{}` 或 `{"up_mid": 11164088}`
 ///
-/// 自己建的收藏夹列表（**只读**）：`/x/v3/fav/folder/created/list-all?up_mid={自己的 mid}`。
-/// 收藏必须指定收藏夹 id，所以前端要先拿这份列表再让用户点一个。
-async fn fav_folders(State(state): State<SharedState>, Json(_payload): Json<Value>) -> Response {
+/// 收藏夹列表（**只读**）：`/x/v3/fav/folder/created/list-all?up_mid={mid}`。
+/// 不带 `up_mid` 就是自己的（要登录）；带了就是**别人的公开收藏夹**——
+/// ★ 实测访客也能打（2026-12-14，mid 11164088 回 6 个夹子），`attr` 原样给前端
+/// （`2` 公开、`20`「全部视频」、`22` 私密，这里不过滤，免得把用户自己的夹子藏掉）。
+async fn fav_folders(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
     let session = store()
         .lock()
         .map(|s| s.session.clone())
         .unwrap_or_default();
-    if !session.logged_in() {
-        return fail("查看收藏夹需要登录 B 站");
-    }
-    let mid = session.dede_user_id.trim().to_string();
-    if mid.is_empty() {
-        return fail("登录态里没有 DedeUserID，请重新扫码登录");
-    }
+    let requested = str_of(&payload, "up_mid");
+    let mid = if requested.is_empty() {
+        if !session.logged_in() {
+            return fail("查看收藏夹需要登录 B 站");
+        }
+        let mid = session.dede_user_id.trim().to_string();
+        if mid.is_empty() {
+            return fail("登录态里没有 DedeUserID，请重新扫码登录");
+        }
+        mid
+    } else {
+        requested
+    };
     let http = state.http_client().await;
     let device = ensure_device(&http).await;
     let cookie = full_cookie(&device, &session);
@@ -3212,10 +3287,203 @@ async fn fav_folders(State(state): State<SharedState>, Json(_payload): Json<Valu
             "id": id,
             "title": title,
             "media_count": field_i64(item, "media_count"),
+            "attr": field_i64(item, "attr"),
             "fav_state": field_i64(item, "fav_state"),
         }));
     }
     ok(json!({ "success": true, "mid": mid, "folders": folders }))
+}
+
+/// `POST /api/bili/fav_resources` body: `{"media_id": 72204488, "page": 1}`
+///
+/// 收藏夹**内容**（只读）：`/x/v3/fav/resource/list?media_id=&ps=&pn=&platform=web`。
+/// ★ 实测访客 `code:0`（mid 11164088 的「全部视频」945 条可翻页，`has_more` 正常），
+/// 条目字段：`id`(=aid) / `bvid` / `title` / `cover` / `duration`（**秒**） /
+/// `upper.{mid,name,face}` / `fav_time` / `pubtime` / `intro` / `attr`。
+/// 收藏夹里混着音频（`type:12`）与失效稿，这里只留 `type:2`（视频）。
+async fn fav_resources(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let media_id = int_of(&payload, "media_id", 0);
+    if media_id <= 0 {
+        return fail("缺少 media_id（先用 /api/bili/fav_folders 取）");
+    }
+    let page = int_of(&payload, "page", 1).max(1);
+    let ps = int_of(&payload, "ps", 20).clamp(1, 20);
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/v3/fav/resource/list",
+        &[
+            ("media_id", media_id.to_string()),
+            ("ps", ps.to_string()),
+            ("pn", page.to_string()),
+            ("platform", "web".into()),
+            ("order", "mtime".into()),
+            ("type", "0".into()),
+            ("tid", "0".into()),
+            ("web_location", "333.1387".into()),
+        ],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let data = body.get("data").cloned().unwrap_or(Value::Null);
+    let videos = data
+        .get("medias")
+        .and_then(|v| v.as_array())
+        .map(|list| list.iter().filter_map(fav_media_of).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let info = data.get("info").cloned().unwrap_or_else(|| json!({}));
+    ok(json!({
+        "success": true,
+        "media_id": media_id,
+        "title": info.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+        "total": field_i64(&info, "media_count"),
+        "owner": {
+            "mid": field_i64_at(&info, "upper", "mid"),
+            "name": info.pointer("/upper/name").and_then(|v| v.as_str()).unwrap_or(""),
+        },
+        "videos": videos,
+        "page": page,
+        "has_more": data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false),
+    }))
+}
+
+/// `POST /api/bili/reply_replies` body: `{"aid": 1, "root": 326999607392, "page": 1}`
+///
+/// 楼中楼（**只读**）：`/x/v2/reply/reply?oid=&type=1&root=&ps=&pn=`。
+/// ★ 实测访客 `code:0`（rpid 326999607392 回 5 条，`page.count=40`），
+/// 条目字段与主评论一致，所以直接复用 [`comment_of`] —— 前端能拿同一套渲染。
+async fn reply_replies(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let aid = int_of(&payload, "aid", 0);
+    let root = int_of(&payload, "root", 0);
+    if aid <= 0 || root <= 0 {
+        return fail("缺少 aid / root（root 是主评论的 rpid）");
+    }
+    let page = int_of(&payload, "page", 1).max(1);
+    let ps = int_of(&payload, "ps", 20).clamp(1, 20);
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let url = query_url(
+        "/x/v2/reply/reply",
+        &[
+            ("oid", aid.to_string()),
+            ("type", "1".into()),
+            ("root", root.to_string()),
+            ("ps", ps.to_string()),
+            ("pn", page.to_string()),
+            ("web_location", "333.788".into()),
+        ],
+    );
+    let body = match get_json_ref(&http, &url, &cookie, &format!("{BASE_WEB}/")).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let mut items = Vec::new();
+    for reply in body
+        .pointer("/data/replies")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+    {
+        if let Some(item) = comment_of(reply) {
+            items.push(item);
+        }
+    }
+    let total = body
+        .pointer("/data/page/count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let size = body
+        .pointer("/data/page/size")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    ok(json!({
+        "success": true,
+        "aid": aid,
+        "root": root,
+        "items": items,
+        "page": page,
+        "total": total,
+        "has_more": size > 0 && page * size < total,
+    }))
+}
+
+/// `POST /api/bili/user_card` body: `{"mid": 473837611}`
+///
+/// UP 主名片（**只读**，访客可打）：`/x/web-interface/card?mid=` + `/x/relation/stat?vmid=`。
+/// ★ 实测（2026-12-14）：`data.card` 有 `face/sign/level_info/official_verify/vip`，
+/// 外层 `data.following`（是否已关注）/`archive_count`/`like_num`；
+/// `relation/stat` 的 `data.follower`/`following` 是粉丝数/关注数。
+async fn user_card(State(state): State<SharedState>, Json(payload): Json<Value>) -> Response {
+    let mid = int_of(&payload, "mid", 0);
+    if mid <= 0 {
+        return fail("缺少 mid");
+    }
+    let http = state.http_client().await;
+    let device = ensure_device(&http).await;
+    let session = store()
+        .lock()
+        .map(|s| s.session.clone())
+        .unwrap_or_default();
+    let cookie = full_cookie(&device, &session);
+    let referer = format!("{BASE_WEB}/space/{mid}");
+    let card_url = query_url("/x/web-interface/card", &[("mid", mid.to_string())]);
+    let body = match get_json_ref(&http, &card_url, &cookie, &referer).await {
+        Ok(body) => body,
+        Err(e) => return fail(e.message),
+    };
+    let code = envelope_code(&body);
+    if code != 0 {
+        return fail(code_text(code, &envelope_message(&body)));
+    }
+    let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
+    let card = data.get("card").cloned().unwrap_or_else(|| json!({}));
+    // 粉丝数走 relation/stat；它挂了不该让整张卡失败，补 0 就行。
+    let stat_url = query_url("/x/relation/stat", &[("vmid", mid.to_string())]);
+    let stat = match get_json_ref(&http, &stat_url, &cookie, &referer).await {
+        Ok(b) if envelope_code(&b) == 0 => b.get("data").cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    ok(json!({
+        "success": true,
+        "mid": mid,
+        "name": card.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        "avatar": http_url(card.get("face").and_then(|v| v.as_str()).unwrap_or("")),
+        "sign": card.get("sign").and_then(|v| v.as_str()).unwrap_or(""),
+        "level": field_i64_at(&card, "level_info", "current_level"),
+        "official": card
+            .pointer("/official_verify/desc")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        "official_type": field_i64_at(&card, "official_verify", "type"),
+        "vip": field_i64_at(&card, "vip", "status") == 1,
+        "followed": data.get("following").and_then(|v| v.as_bool()).unwrap_or(false),
+        "archive_count": field_i64(&data, "archive_count"),
+        "article_count": field_i64(&data, "article_count"),
+        "likes": field_i64(&data, "like_num"),
+        "followers": field_i64(&stat, "follower"),
+        "following_count": field_i64(&stat, "following"),
+    }))
 }
 
 /// `POST /api/bili/interact_state` body: `{"aid": 1, "mid": 546195}`
@@ -4691,5 +4959,54 @@ mod tests {
         assert!(!sane_media_ids("12 34"));
         assert!(!sane_media_ids("12&csrf=evil"));
         assert!(!sane_media_ids("１２３"));
+    }
+
+    /// 图片地址统一升到 https（WebView2 里 http 图会被混合内容拦掉）。
+    #[test]
+    fn http_url_upgrades_relative_and_plain_http() {
+        assert_eq!(http_url("//i0.hdslb.com/a.jpg"), "https://i0.hdslb.com/a.jpg");
+        assert_eq!(
+            http_url("http://i0.hdslb.com/bfs/archive/1.jpg"),
+            "https://i0.hdslb.com/bfs/archive/1.jpg"
+        );
+        assert_eq!(http_url("https://i1.hdslb.com/b.png"), "https://i1.hdslb.com/b.png");
+        assert_eq!(http_url("  //x.com/c.png  "), "https://x.com/c.png");
+        assert_eq!(http_url(""), "");
+    }
+
+    /// 收藏夹条目：只留 `type:2`，`id` 当 aid，`attr&2` 标失效。
+    #[test]
+    fn fav_media_of_keeps_only_videos_and_flags_invalid() {
+        let ok_item = json!({
+            "id": 117766611015909i64,
+            "type": 2,
+            "title": "《猫咪代码解析》",
+            "bvid": "BV1AECxzTEbv",
+            "cover": "http://i0.hdslb.com/bfs/archive/78a.jpg",
+            "duration": 111,
+            "upper": { "mid": 11164088, "name": "龙馍馍", "face": "http://i2.hdslb.com/bfs/face/1a.jpg" },
+            "fav_time": 1797034026i64,
+            "pubtime": 1797033600i64,
+            "intro": "喜欢请来个三连啊 谢谢啦！",
+            "attr": 0,
+            "page": 1
+        });
+        let v = fav_media_of(&ok_item).expect("视频卡要留下");
+        assert_eq!(v["aid"], 117766611015909i64);
+        assert_eq!(v["bvid"], "BV1AECxzTEbv");
+        assert_eq!(v["duration"], 111);
+        assert_eq!(v["author"]["mid"], 11164088);
+        assert_eq!(v["author"]["avatar"], "https://i2.hdslb.com/bfs/face/1a.jpg");
+        assert_eq!(v["cover_url"], "https://i0.hdslb.com/bfs/archive/78a.jpg");
+        assert_eq!(v["invalid"], false);
+
+        // 失效稿：attr 带 0x2 位。
+        let invalid = json!({ "id": 1, "type": 2, "title": "已失效视频", "bvid": "BV1xx", "attr": 2 });
+        assert_eq!(fav_media_of(&invalid).expect("失效稿也保留")["invalid"], true);
+
+        // 音频（type:12）与非视频卡一律丢掉。
+        assert!(fav_media_of(&json!({ "id": 2, "type": 12, "title": "歌", "bvid": "BV1" })).is_none());
+        assert!(fav_media_of(&json!({ "id": 3, "type": 2, "title": "", "bvid": "BV1" })).is_none());
+        assert!(fav_media_of(&json!({ "id": 4, "type": 2, "title": "无 bvid" })).is_none());
     }
 }
