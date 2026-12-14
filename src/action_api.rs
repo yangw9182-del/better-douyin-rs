@@ -297,6 +297,13 @@ fn is_known_page_action(action: &str) -> bool {
             | "comment_digg"
             | "comment_publish"
             | "danmaku_publish"
+            // ★ 2026-12-14 补齐参考实现剩余的写动作：
+            //   · `watch_later`   = SetWatchLater（加入/移出稍后再看）
+            //   · `recommend`     = SetRecommended（推荐给朋友 / 取消）
+            //   · `danmaku_delete`= DeleteDanmaku（撤回自己的弹幕）
+            | "watch_later"
+            | "recommend"
+            | "danmaku_delete"
     )
 }
 
@@ -308,7 +315,21 @@ fn call_page_proxy<'a>(
     Box::pin(async move {
         match action {
             "digg" => crate::page_proxy::digg(&aweme_id, bool_field(payload, &["liked"]).unwrap_or(true)).await,
-            "collect" => crate::page_proxy::collect(&aweme_id, bool_field(payload, &["collected"]).unwrap_or(true)).await,
+            "collect" => {
+                // `aweme_type`：参考实现 `SetSaved` 带这个参数（图文 = 68）。
+                // 老调用方不发就按 0（视频）处理，行为不变。
+                let aweme_type = payload
+                    .get("aweme_type")
+                    .or_else(|| payload.get("awemeType"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                crate::page_proxy::collect(
+                    &aweme_id,
+                    bool_field(payload, &["collected"]).unwrap_or(true),
+                    aweme_type,
+                )
+                .await
+            }
             "dislike" => crate::page_proxy::dislike(&aweme_id).await,
             "follow" => {
                 let uid = str_field(payload, &["user_id", "userId", "sec_uid", "secUid"]);
@@ -356,6 +377,26 @@ fn call_page_proxy<'a>(
             "danmaku_publish" => {
                 let offset = payload.get("offset_time").and_then(|v| v.as_i64()).unwrap_or(0);
                 crate::page_proxy::danmaku_publish(&aweme_id, &str_field(payload, &["text"]), offset).await
+            }
+            // ★ 2026-12-14：参考实现 `SetWatchLater`。默认 `on=true`（加入），
+            // 前端移出时传 `on:false`。两条路径都幂等，重试安全。
+            "watch_later" => {
+                let on = bool_field(payload, &["on", "add", "in_watch_later"]).unwrap_or(true);
+                crate::page_proxy::watch_later_set(&aweme_id, on).await
+            }
+            // 参考实现 `SetRecommended`（`familiar/recommend/submit|cancel`）。
+            "recommend" => {
+                let on = bool_field(payload, &["on", "recommended"]).unwrap_or(true);
+                crate::page_proxy::set_recommended(&aweme_id, on).await
+            }
+            // 撤回自己的弹幕。⚠️ 破坏性：只由用户在前端显式点「撤回」时调用，
+            // 自动化巡检**不得**拿它探测（danmaku_id 缺失时直接 400 挡掉）。
+            "danmaku_delete" => {
+                let danmaku_id = str_field(payload, &["danmaku_id", "danmakuId"]);
+                if danmaku_id.is_empty() {
+                    return Err("danmaku_id 不能为空".to_string());
+                }
+                crate::page_proxy::danmaku_delete(&danmaku_id).await
             }
             _ => Err(format!("未知动作: {action}")),
         }

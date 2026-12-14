@@ -2579,6 +2579,29 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
         (Some(s), Some(e)) if e > s => Some((s, e)),
         _ => None,
     };
+    // 只取「我自己发的」那批（参考实现 `MyDanmaku`）：发错的弹幕要能找回来
+    // 才能撤回，否则用户只能看着它一直挂着。
+    //
+    // ★ 不另开一次扫描：`get_v2` 回包本来就带 `user_id`，在同一次全片扫描里
+    // 过滤即可（参考实现因为按「一片 32 秒」由调用方逐片驱动，才需要独立函数）。
+    // 过滤必须发生在**抽样之前** —— 抽样按时间等距取，先抽会把大多数自己的
+    // 弹幕抽掉，用户看到「我发的弹幕只剩两条」。
+    let want_mine = payload
+        .get("mine")
+        .or_else(|| payload.get("only_mine"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let my_uid = if want_mine {
+        crate::im::current_uid_of(&crate::config::Config::load())
+    } else {
+        String::new()
+    };
+    if want_mine && my_uid.is_empty() {
+        return fail_with_code(
+            StatusCode::BAD_REQUEST,
+            "还没有当前账号的数字 uid，无法筛选自己的弹幕",
+        );
+    }
     let Some(client) = state.client().await else {
         return fail_with_code(StatusCode::BAD_REQUEST, "请先设置Cookie");
     };
@@ -2670,6 +2693,16 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
         }
         if let Some(list) = resp.body.get("danmaku_list").and_then(|v| v.as_array()) {
             for item in list {
+                // 只要我自己的：在去重/排序/抽样之前就筛掉别人发的。
+                if want_mine {
+                    let uid = item
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if uid != my_uid {
+                        continue;
+                    }
+                }
                 let key = item
                     .get("danmaku_id")
                     .and_then(|v| v.as_str())
@@ -2717,6 +2750,10 @@ async fn get_danmaku(State(state): State<SharedState>, Json(payload): Json<Value
         "server_total": server_total,
         "window_ms": DANMAKU_WINDOW_MS,
         "truncated": truncated,
+        // 只要自己的那批时，回传实际用于筛选的 uid，前端可以据此给「撤回」
+        // 按钮加判据（`item.user_id == my_uid` 才允许删）。
+        "mine": want_mine,
+        "my_uid": my_uid,
         // 已经一次扫完整片，没有下一页。
         "cursor": 0,
         "has_more": false,

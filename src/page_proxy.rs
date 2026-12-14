@@ -2971,14 +2971,198 @@ pub async fn digg(aweme_id: &str, liked: bool) -> Result<Value, String> {
 }
 
 /// 收藏 / 取消收藏。
-pub async fn collect(aweme_id: &str, collected: bool) -> Result<Value, String> {
+///
+/// ★ 2026-12-14：补上 `aweme_type`。参考实现 `SetSaved` 三个参数是
+/// `action` / `aweme_id` / `aweme_type`（图文是 68），我们原来只发前两个。
+/// 视频（type 0）不带也能成功，但图文收藏是 `type=68` 走的另一条分支，
+/// 缺了它图文收藏会落到视频分支里。默认 0 保持老行为，不会把视频请求改坏。
+pub async fn collect(aweme_id: &str, collected: bool, aweme_type: i64) -> Result<Value, String> {
     let action = if collected { "1" } else { "0" };
     let url = query_url("/aweme/v1/web/aweme/collect/").await;
-    let body = form_body(&[("aweme_id", aweme_id), ("action", action)]);
+    let aweme_type = aweme_type.to_string();
+    let body = form_body(&[
+        ("aweme_id", aweme_id),
+        ("action", action),
+        ("aweme_type", aweme_type.as_str()),
+    ]);
     page_fetch_parsed(&url, &body)
         .await
         .map(|parsed| json!({ "success": true, "collected": collected, "aweme_id": aweme_id, "detail": parsed }))
 }
+
+/// 稍后再看：加入 / 移出。
+///
+/// 参考实现 `SetWatchLater`（`internal/dy/write.go:601`）走的是**辅助写域**
+/// `www-hj.douyin.com` + **JSON body**，和点赞/收藏那族表单写不同：
+///
+/// | 方向 | 路径 | body |
+/// |------|------|------|
+/// | 加入 | `/aweme/v1/web/watchlater/upsert/`  | `{"item_to_playinfo":{"<id>":{"play_duration":0,"loop_status":0}},"action_type":1}` |
+/// | 移出 | `/aweme/v1/web/watchlater/remove/`  | `{"remove_item_ids":["<id>"],"remove_type":0}` |
+///
+/// 所以这里不能用 `page_fetch_parsed`（它固定表单 content-type），
+/// 改走 `page_fetch_typed` + `parse_result`。语义上「加入/移出」都是幂等
+/// 写（同一条重复发结果一样），可以沿用 `page_fetch_parsed` 那套重试预算。
+pub async fn watch_later_set(aweme_id: &str, on: bool) -> Result<Value, String> {
+    let (path, body) = watch_later_request(aweme_id, on);
+    let url = query_url(path).await;
+    let parsed = page_fetch_typed_parsed(&url, &body, JSON_CONTENT_TYPE).await?;
+    Ok(json!({
+        "success": true,
+        "in_watch_later": on,
+        "aweme_id": aweme_id,
+        "detail": parsed,
+    }))
+}
+
+/// 稍后再看的「路径 + JSON body」构造，单独拆出来是为了能在单测里锁住形态
+/// （不需要真的跑代理窗）。
+fn watch_later_request(aweme_id: &str, on: bool) -> (&'static str, String) {
+    if on {
+        let body = json!({
+            "item_to_playinfo": { aweme_id: { "play_duration": 0, "loop_status": 0 } },
+            "action_type": 1,
+        });
+        ("/aweme/v1/web/watchlater/upsert/", body.to_string())
+    } else {
+        let body = json!({
+            "remove_item_ids": [aweme_id],
+            "remove_type": 0,
+        });
+        ("/aweme/v1/web/watchlater/remove/", body.to_string())
+    }
+}
+
+/// 主动「推荐给朋友」/ 取消推荐（`familiar/recommend/submit|cancel`）。
+///
+/// 参考实现 `SetRecommended`（`internal/dy/write.go:513`）：表单 body
+/// `item_id` / `type=2` / `source=0`，推荐时再加 `is_friend_recommend=0`；
+/// 另外 query 上带 `app_name=douyin_web`（`base_query` 已有 `device_platform`，
+/// 这里按参考实现补 `app_name`，避免两个不同 app 口径混用）。
+pub async fn set_recommended(aweme_id: &str, on: bool) -> Result<Value, String> {
+    let path = if on {
+        "/aweme/v1/web/familiar/recommend/submit"
+    } else {
+        "/aweme/v1/web/familiar/recommend/cancel"
+    };
+    let url = format!("{}&app_name=douyin_web", query_url(path).await);
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("item_id", aweme_id.to_string()),
+        ("type", "2".to_string()),
+        ("source", "0".to_string()),
+    ];
+    if on {
+        pairs.push(("is_friend_recommend", "0".to_string()));
+    }
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let body = form_body(&refs);
+    let parsed = page_fetch_parsed(&url, &body).await?;
+    Ok(json!({
+        "success": true,
+        "recommended": on,
+        "aweme_id": aweme_id,
+        "detail": parsed,
+    }))
+}
+
+/// 撤回自己发的一条弹幕（`danmaku/delete_v2/`，`user_type=1` 表示「发弹幕的人」）。
+///
+/// ★ 参数全在 **query**、body 空：参考实现 `DeleteDanmaku`
+/// （`internal/dy/write.go:905`）就是
+/// `app_name=aweme&format=json&user_type=1&danmaku_id=...` 拼进 query 后
+/// `post(path, q.Encode(), "", form)`。`format=json` 不可省 —— 不带的路径
+/// 回的是 protobuf。
+///
+/// ⚠️ 这是**破坏性**接口（弹幕删了拿不回来）。本仓库的巡检纪律禁止拿它做
+/// 探测：只允许用户在自己界面里点「撤回」时由前端显式调用，代码里所有验证
+/// 都停在「请求形态」这一层（见 `danmaku_delete_query_string` 的单测）。
+pub async fn danmaku_delete(danmaku_id: &str) -> Result<Value, String> {
+    let url = format!(
+        "{}&{}",
+        query_url("/aweme/v1/web/danmaku/delete_v2/").await,
+        danmaku_delete_query_string(danmaku_id)
+    );
+    // 参考实现是 `post(path, query, "", form)`：content-type 维持表单、body 空。
+    // 重试预算与参考实现一致（`post` = tries 3），见 `page_fetch_typed_parsed`。
+    let parsed = page_fetch_typed_parsed(&url, "", FORM_CONTENT_TYPE).await?;
+    Ok(json!({ "success": true, "deleted_danmaku_id": danmaku_id, "detail": parsed }))
+}
+
+fn danmaku_delete_query_string(danmaku_id: &str) -> String {
+    [
+        ("app_name", "aweme"),
+        ("format", "json"),
+        ("user_type", "1"),
+        ("danmaku_id", danmaku_id),
+    ]
+    .iter()
+    .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+    .collect::<Vec<_>>()
+    .join("&")
+}
+
+/// 页面上下文写请求 + `parse_result` 语义（HTTP 非 200 / status_code≠0 报错），
+/// 可指定 content-type。
+///
+/// 与 `page_fetch_parsed` 的区别只有 content-type / body 形态：
+/// `watchlater/upsert` 这类接口只认 JSON body（表单版回 `status_code:5`），
+/// `danmaku/delete_v2` 反过来只认表单（且 body 为空、参数全在 query）。
+///
+/// ★ 重试语义与 `page_fetch_parsed` 一致（冷启首帧空 body 才重试）：
+/// 稍后再看的加/移幂等；撤弹幕虽然第二次会回「弹幕不存在」，但参考实现
+/// `DeleteDanmaku` 走的也是 `post`（tries=3），这里对齐它的重试预算。
+async fn page_fetch_typed_parsed(
+    url: &str,
+    body: &str,
+    content_type: &str,
+) -> Result<Value, String> {
+    let _loop_guard = InflightGuard::new();
+    let mut last = String::new();
+    let mut seeded = false;
+    for attempt in 0..4u32 {
+        let raw = match page_fetch_typed(url, body, content_type).await {
+            Ok(v) => v,
+            Err(err) => {
+                if looks_logged_out(&err) && !seeded {
+                    seeded = true;
+                    if let Some(ws) = page_target_ws().await {
+                        if let Ok(n) = seed_proxy_cookies(&ws).await {
+                            eprintln!("[page_proxy] 代理页未登录（{err}），已补种 {n} 条 Cookie 后重试");
+                        }
+                    }
+                    last = err;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    continue;
+                }
+                if !is_transient_page_error(&err) {
+                    return Err(err);
+                }
+                last = err;
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                continue;
+            }
+        };
+        match parse_result(&raw) {
+            Ok(parsed) => {
+                if attempt > 0 {
+                    eprintln!("[page_proxy] 写请求冷启首帧失败，第 {attempt} 次重试后成功");
+                }
+                return Ok(parsed);
+            }
+            Err(err) => {
+                if !is_transient_page_error(&err) {
+                    return Err(err);
+                }
+                last = err;
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            }
+        }
+    }
+    Err(last)
+}
+
+const JSON_CONTENT_TYPE: &str = "application/json";
+const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=UTF-8";
 
 /// 新建收藏夹（`collects/maintain/` action=1）。
 ///
@@ -3481,6 +3665,49 @@ mod tests {
         for bad in ["item_type=", "type="] {
             assert!(!body.contains(bad), "不应再发 {bad}：{body}");
         }
+    }
+
+    /// 回归锁：「稍后再看」必须按参考实现 `SetWatchLater` 的形态发 ——
+    /// 加入是 `upsert` + JSON body `item_to_playinfo`，移出是 `remove` + `remove_item_ids`。
+    ///
+    /// 这两条都不能退化成表单（表单版会被服务端回 `status_code:5 参数不合法`），
+    /// 也不能把加入/移出的 body 写反（写反的后果是「点了加入，稍后再看里没有」）。
+    #[test]
+    fn watch_later_request_matches_reference_shape() {
+        let (path, body) = watch_later_request("7710874095159708962", true);
+        assert_eq!(path, "/aweme/v1/web/watchlater/upsert/");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["action_type"], 1);
+        assert_eq!(
+            v["item_to_playinfo"]["7710874095159708962"]["play_duration"],
+            0
+        );
+        assert_eq!(v["item_to_playinfo"]["7710874095159708962"]["loop_status"], 0);
+
+        let (path, body) = watch_later_request("7710874095159708962", false);
+        assert_eq!(path, "/aweme/v1/web/watchlater/remove/");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["remove_item_ids"][0], "7710874095159708962");
+        assert_eq!(v["remove_type"], 0);
+        // 加入的分支不能带 remove_*，移出的不能带 item_to_playinfo。
+        assert!(v.get("item_to_playinfo").is_none());
+    }
+
+    /// 回归锁：撤回弹幕的参数全在 **query**，且必须带 `format=json` 与 `user_type=1`。
+    ///
+    /// 参考实现 `DeleteDanmaku`：`app_name=aweme&format=json&user_type=1&danmaku_id=...`
+    /// 拼进 query、body 为空。漏掉 `format=json` 时同路径回 protobuf，
+    /// `parse_result` 会把它当成解析失败。
+    #[test]
+    fn danmaku_delete_query_has_required_fields() {
+        let qs = danmaku_delete_query_string("7718481139979387685");
+        assert!(qs.contains("app_name=aweme"), "{qs}");
+        assert!(qs.contains("format=json"), "{qs}");
+        assert!(qs.contains("user_type=1"), "{qs}");
+        assert!(qs.contains("danmaku_id=7718481139979387685"), "{qs}");
+        // 特殊字符不能把参数截断。
+        let odd = danmaku_delete_query_string("a&b=c");
+        assert!(odd.contains("danmaku_id=a%26b%3Dc"), "{odd}");
     }
 
     /// 回归锁：代理页必须同时具备 `securitySDK.cryptoSDK` 与 Argus 才算可写。

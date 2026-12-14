@@ -1281,6 +1281,60 @@
   ]
  },
  {
+  "at": 2285,
+  "drop": 1,
+  "ins": [
+   ",[Mr,ke,ja,N]),dc=n.useCallback(async()=>{"
+  ]
+ },
+ {
+  "at": 2290,
+  "drop": 0,
+  "ins": [
+   "const bdWasIn=Du.some(c=>c.aweme_id===e.aweme_id);",
+   "const bdOn=!bdWasIn;",
+   "const bdPut=(on)=>{"
+  ]
+ },
+ {
+  "at": 2291,
+  "drop": 1,
+  "ins": [
+   "const a=on?[e,...t.filter(c=>c.aweme_id!==e.aweme_id)]:t.filter(c=>c.aweme_id!==e.aweme_id);"
+  ]
+ },
+ {
+  "at": 2293,
+  "drop": 2,
+  "ins": [
+   ")}",
+   ";",
+   "bdPut(bdOn);",
+   "try{",
+   "const r=await fetch(\"/api/action_via_page\",{",
+   "method:\"POST\",credentials:\"same-origin\",headers:{",
+   "\"Content-Type\":\"application/json\"}",
+   ",body:JSON.stringify({",
+   "action:\"watch_later\",aweme_id:e.aweme_id,on:bdOn}",
+   ")}",
+   ");",
+   "const j=await r.json().catch(()=>null);",
+   "if(!j||!j.success){",
+   "bdPut(!bdOn);",
+   "N((j&&j.message)||(bdOn?\"加入稍后再看失败\":\"移出稍后再看失败\"));",
+   "return;",
+   "}",
+   "N(bdOn?\"已加入稍后再看\":\"已移出稍后再看\");",
+   "}",
+   "catch(err){",
+   "bdPut(!bdOn);",
+   "N(\"稍后再看操作失败：\"+String(err).slice(0,60));",
+   "}",
+   "}",
+   ",[s,N,Du]),fc=n.useCallback(()=>{"
+  ]
+ },
+ {
   "at": 2347,
   "drop": 4,
   "ins": [

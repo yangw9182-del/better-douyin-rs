@@ -8,10 +8,10 @@
  },
  "fullscreen-player-BplDyva9.js": {
   "upstream_sha256": "9315513ea16f31c9d56cb48289f6923e1d4ecb39939f64b594ca9534988cd120",
-  "patched_sha256": "7472c42c827ffe62853362bd492eccfd0ef314eb701091a20a44a7d8fcd94376",
+  "patched_sha256": "1f955c170e77728f78126c23cd90b087000c7a6b7aa023492231ec99c836263d",
   "segments": 3425,
-  "hunks": 67,
-  "added_bytes": 42805
+  "hunks": 71,
+  "added_bytes": 43433
  },
  "index-B4PgFG0T.js": {
   "upstream_sha256": "74bf3199417ae1524ba32b461ed39895a7ac59985513cbc21907e91a1b57802a",
