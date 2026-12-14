@@ -1,44 +1,9 @@
 {
- "friends-status-view-zKCU_Lgs.js": {
-  "upstream_sha256": "ea60921209ea419d761bbb6d2ed73c47dbe0533ca9c2e0a58a494ba54862d45a",
-  "patched_sha256": "41d552883544cd65ee58152e9c9b81f22257e980df54aa2f282b705cd65e04fc",
-  "segments": 1179,
-  "hunks": 12,
-  "added_bytes": 1254
- },
  "fullscreen-player-BplDyva9.js": {
-  "upstream_sha256": "9315513ea16f31c9d56cb48289f6923e1d4ecb39939f64b594ca9534988cd120",
-  "patched_sha256": "b241cd0532db6b268358cca6962301909df1a2849bb5923184647c12f824f74f",
-  "segments": 3425,
-  "hunks": 62,
-  "added_bytes": 19515
- },
- "index-B4PgFG0T.js": {
-  "upstream_sha256": "74bf3199417ae1524ba32b461ed39895a7ac59985513cbc21907e91a1b57802a",
-  "patched_sha256": "7cc793cef4d57db661377069bfdad64f774b77a59c732711d569794ee1b7c45c",
-  "segments": 11741,
-  "hunks": 57,
-  "added_bytes": 6867
- },
- "notices-view-B0fIW2r9.js": {
-  "upstream_sha256": "5b65d36d72af65c5dd0a023218ab81a342093585c890816b4e164f5e1e7394c8",
-  "patched_sha256": "38de2485afeba386a31775d10e9df7e0134ec5c05f6e64ace9b24dd8ef073653",
-  "segments": 341,
+  "upstream_sha256": "d068bcf47e95f888023e1070921b510e5b1bb48139803a1c9e7c994338ae361f",
+  "patched_sha256": "057e0d14b30761b066ecee61a4c82e0150bc77afd6ce42da973568b90cee5636",
+  "segments": 4091,
   "hunks": 2,
-  "added_bytes": 1212
- },
- "settings-view-CUJcVxKM.js": {
-  "upstream_sha256": "777b3c2b9ced60d672e12ae0ca925d04a0034c7f28069874c24afb8ae37e9ee4",
-  "patched_sha256": "3aa6ddbff202c3b166ffb32df9075be2ef1890f21713fc3a833e1f770adf4064",
-  "segments": 1444,
-  "hunks": 6,
-  "added_bytes": 4582
- },
- "style-1Xp1QAWt.css": {
-  "upstream_sha256": "8db343716122970a8cdbdcf911f8e8db81f8fa20b550ef7f818983f0cee4affb",
-  "patched_sha256": "39105d6aca9cffe9db65a8a12f9b027626f9027b6b7ca0c3fe3dcde070c70b2a",
-  "segments": 5277,
-  "hunks": 2,
-  "added_bytes": 5099
+  "added_bytes": 32
  }
 }

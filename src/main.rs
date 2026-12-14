@@ -12,10 +12,12 @@
 
 mod action_api;
 mod api;
+mod comment_links;
 mod config;
 mod download_api;
 mod downloads;
 mod format;
+mod group_api;
 mod gpu_reclaim;
 mod http;
 mod im;

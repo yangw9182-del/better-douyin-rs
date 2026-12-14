@@ -1211,6 +1211,17 @@ pub fn comment_item(item: &Value) -> Value {
         .unwrap_or_default();
     let sticker = item.get("sticker").cloned().unwrap_or(Value::Null);
 
+    // 评论正文里的可点片段（@某人 / 网页 / 群邀请 / 搜索），参考
+    // `comment_links.go`。上游 `text_extra` 缺省时退化为只扫裸 URL，
+    // 所以这里总能给出数组（前端不必判空）。
+    let text = item.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+    let extras: Vec<Value> = item
+        .get("text_extra")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let links = crate::comment_links::links_json(text, &extras);
+
     json!({
         "cid": item.get("cid").and_then(|v| v.as_str()).unwrap_or_default(),
         "text": item.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -1232,6 +1243,7 @@ pub fn comment_item(item: &Value) -> Value {
         "status": count_value(item.get("status")),
         "ip_label": item.get("ip_label").and_then(|v| v.as_str()).unwrap_or_default(),
         "sticker_url": if sticker.is_null() { String::new() } else { first_url(&sticker) },
+        "links": links,
     })
 }
 

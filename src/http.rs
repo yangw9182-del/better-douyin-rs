@@ -1169,6 +1169,62 @@ impl DouyinClient {
     ) -> anyhow::Result<ApiResponse> {
         self.request(Method::POST, uri, host, params, headers, sign_mode).await
     }
+
+    /// 表单 POST，且 a_bogus **同时覆盖 query 与 body**。
+    ///
+    /// 参考项目 `client.go::callJSON` 的通用路径就是 `signer.Sign(q, body)`：
+    /// query 里只有公共参数，动作参数走 body。`sign_mode=1/2/3` 都是「body 不
+    /// 参与签名」（POST 时 body 直接留空），所以群邀请预览这类「表单体本身要被
+    /// 签进去」的接口在这里单独开一条，而不是把 `request` 再塞一种 mode。
+    ///
+    /// body 串只编码一次：签名用的就是发出去的同一个串（`build_query` 编 query、
+    /// `form_urlencoded` 编 body，两者互不影响，但都只编一遍）。
+    pub async fn post_form_signed(
+        &self,
+        uri: &str,
+        params: BTreeMap<String, String>,
+        form: &[(String, String)],
+        extra_headers: &[(&str, &str)],
+    ) -> anyhow::Result<ApiResponse> {
+        let cookie_map = self.cookie_map();
+        let mut full = common_params();
+        full.extend(params);
+        self.enrich_params(&mut full, &cookie_map);
+        let query = sign::build_query(&full);
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .finish();
+        let a_bogus = sign::sign_request(&query, &body, UA);
+        let url = format!("{HOST}{uri}?{query}&a_bogus={}", sign::query_encode(&a_bogus));
+
+        let mut headers = common_headers();
+        for (k, v) in extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+        headers.insert(
+            HeaderName::from_static("cookie"),
+            HeaderValue::from_str(&self.cookie).map_err(|e| anyhow::anyhow!("cookie invalid: {e}"))?,
+        );
+        if let Some(uifid) = cookie_map.get("UIFID") {
+            if let Ok(value) = HeaderValue::from_str(uifid) {
+                headers.insert(HeaderName::from_static("uifid"), value);
+            }
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .body(body)
+            .headers(headers)
+            .send()
+            .await?;
+        self.finish(resp).await
+    }
 }
 
 /// Cookie 的真实状态。
