@@ -15,6 +15,7 @@
 
     <application
         android:label="抖音下载器"
+        android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="true"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"

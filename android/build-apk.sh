@@ -136,11 +136,19 @@ javac -nowarn -encoding UTF-8 --release 11 \
 echo "== aapt2 link 生成资源骨架 =="
 # 让 aapt2 使用构建变量里的版本号。
 cp "$AND/AndroidManifest.xml" "$BUILD/AndroidManifest.xml"
+# 图标等资源：先 compile 成 flat 再把 zip 交给 link；没有 res/ 时跳过。
+RES_ARGS=()
+if [[ -d "$AND/res" ]]; then
+  "$AAPT2" compile --dir "$AND/res" -o "$BUILD/res.zip"
+  RES_ARGS=(-R "$BUILD/res.zip")
+  echo "  资源: $(du -h "$BUILD/res.zip" | cut -f1)"
+fi
 "$AAPT2" link \
   -o "$BUILD/unsigned/base.apk" \
   -I "$PLATFORM_JAR" \
   --manifest "$BUILD/AndroidManifest.xml" \
   -A "$BUILD/assets" \
+  "${RES_ARGS[@]}" \
   --min-sdk-version "$MIN_SDK" \
   --target-sdk-version "$TARGET_SDK" \
   --version-code "$VERSION_CODE" \
