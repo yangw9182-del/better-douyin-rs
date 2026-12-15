@@ -53,17 +53,29 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages
         run: |
+          # 不依赖 android-actions/setup-android：ubuntu-26.04 镜像上它仍会去装
+          # 已被移除的 "tools" 包而失败（实测 Failed to find package 'tools'）。
+          # GitHub 托管的 ubuntu runner 自带 SDK，直接用现成的 sdkmanager。
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$SDK_ROOT/cmdline-tools/16.0/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_ROOT"/ndk/* | sort -V | tail -n1)"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK = $NDK_DIR"; ls "$NDK_DIR" | head
 
       - name: Build APK
         run: |

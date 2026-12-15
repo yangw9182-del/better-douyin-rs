@@ -108,6 +108,14 @@ for abi in "${ABIS[@]}"; do
     echo "缺少 $so" >&2
     exit 1
   fi
+  # ★ 兜底校验：release profile 里有 `strip = true`，如果哪天链接器把动态符号
+  # 一起剥掉，App 会在 System.loadLibrary 处 UnsatisfiedLinkError 崩溃，
+  # 而那种崩溃在 CI 里看不见。这里强制确认两个 JNI 入口还在 .dynsym 里。
+  if ! "$NDK_BIN/llvm-nm" -D --defined-only "$so" | grep -q "Java_com_yangw9182_betterdouyin_MainActivity_nativeInit"; then
+    echo "$so 缺少 JNI 导出符号（被 strip 掉了？）" >&2
+    "$NDK_BIN/llvm-nm" -D --defined-only "$so" | head -20 >&2
+    exit 1
+  fi
   mkdir -p "$BUILD/jniLibs/$abi"
   cp "$so" "$BUILD/jniLibs/$abi/libbetter_douyin.so"
   echo "  $abi -> $(du -h "$BUILD/jniLibs/$abi/libbetter_douyin.so" | cut -f1)"
@@ -151,24 +159,24 @@ out = os.path.join(build, "unsigned", "app.apk")
 dex = os.path.join(build, "dex", "classes.dex")
 
 # aapt2 产出的 apk 里已有 resources.arsc / AndroidManifest.xml / assets。
-# 这里把 classes.dex 与 lib/<abi>/*.so 追加进去，然后整体重写一次 zip
-# （zipalign 在后面统一处理对齐）。
-with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+# 这里把 classes.dex 与 lib/<abi>/*.so 追加进去。
+# ★ writestr 传 ZipInfo 会沿用原条目的 compress_type：resources.arsc 必须是
+# STORED（targetSdk>=30 时压缩过的 arsc 会导致 INSTALL_PARSE_FAILED），
+# 所以这里绝不能统一改成 DEFLATED。
+with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, "w") as zout:
     for item in zin.infolist():
         zout.writestr(item, zin.read(item.filename))
     with open(dex, "rb") as f:
-        zout.writestr("classes.dex", f.read())
+        zout.writestr(zipfile.ZipInfo("classes.dex"), f.read(), zipfile.ZIP_DEFLATED)
     for abi in abis:
         so = os.path.join(build, "jniLibs", abi, "libbetter_douyin.so")
         with open(so, "rb") as f:
-            zout.writestr(f"lib/{abi}/libbetter_douyin.so", f.read())
+            zout.writestr(zipfile.ZipInfo(f"lib/{abi}/libbetter_douyin.so"),
+                          f.read(), zipfile.ZIP_DEFLATED)
 print("wrote", out, os.path.getsize(out), "bytes")
 PY
 
-# ---------------------------------------------------------------- 6. 对齐 + 签名
-echo "== zipalign =="
-"$ZIPALIGN" -f 4 "$BUILD/unsigned/app.apk" "$BUILD/unsigned/aligned.apk"
-
+# ---------------------------------------------------------------- 6. 按 ABI 拆包 + 对齐 + 签名
 echo "== 生成 debug keystore（缓存后可复用） =="
 KS="$AND/debug.keystore"
 if [[ ! -f "$KS" ]]; then
@@ -178,32 +186,34 @@ if [[ ! -f "$KS" ]]; then
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 fi
 
-for abi in "${ABIS[@]}"; do
-  out="$BUILD/better-douyin-android-${abi}.apk"
-  # 每个 APK 只保留自己 ABI 的 so，做成按 ABI 拆分的安装包。
-  python3 - "$BUILD/unsigned/aligned.apk" "$out" "$abi" <<'PY'
+# 注意顺序：先拆包/挑 so，再 zipalign，最后签名。
+# 拆包会重写 zip、打乱偏移，所以对齐必须放在拆包之后（反之会被破坏）。
+build_one() {
+  local src="$1" out="$2" abi="$3"
+  python3 - "$src" "$out" "$abi" <<'PY'
 import sys, zipfile
 src, dst, abi = sys.argv[1], sys.argv[2], sys.argv[3]
 keep = f"lib/{abi}/"
-with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
     for item in zin.infolist():
         if item.filename.startswith("lib/") and not item.filename.startswith(keep):
             continue
         zout.writestr(item, zin.read(item.filename))
 PY
+  "$ZIPALIGN" -f 4 "$out" "$out.aligned"
+  mv "$out.aligned" "$out"
   "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
     --ks-key-alias androiddebugkey "$out"
   "$APKSIGNER" verify "$out" >/dev/null
   echo "  -> $out ($(du -h "$out" | cut -f1))"
+}
+
+for abi in "${ABIS[@]}"; do
+  build_one "$BUILD/unsigned/app.apk" "$BUILD/better-douyin-android-${abi}.apk" "$abi"
 done
 
 # 另外产出一个通用包（三种 ABI 都在里面），方便一次安装。
-UNIVERSAL="$BUILD/better-douyin-android-universal.apk"
-cp "$BUILD/unsigned/aligned.apk" "$UNIVERSAL"
-"$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
-  --ks-key-alias androiddebugkey "$UNIVERSAL"
-"$APKSIGNER" verify "$UNIVERSAL" >/dev/null
-echo "  -> $UNIVERSAL ($(du -h "$UNIVERSAL" | cut -f1))"
+build_one "$BUILD/unsigned/app.apk" "$BUILD/better-douyin-android-universal.apk" ""
 
 echo
 echo "构建完成："
