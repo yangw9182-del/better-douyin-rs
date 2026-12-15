@@ -966,6 +966,17 @@ const BILI_PGC_RANK_TYPES = [
 const BILI_WEEK = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 /**
+ * 季度页一屏先渲染多少集。
+ *
+ * ★ 2026-12-15 实测：`名侦探柯南（中配）` 1283 集、`蜡笔小新` 873 集、`银魂` 200 集，
+ * 榜单点进去一次性铺 1283 张卡 → **9224 个 DOM 节点 + 1284 个 `<img>`**，
+ * 页面能出不报错，但 CDP 截图直接超时（renderer 忙到不响应协议调用），
+ * 用户侧表现为进详情页卡两三秒、滚动手感发涩。所以长番只先铺一页，
+ * 底部给「再加载 N 集」，短番一页就够、行为跟以前完全一样。
+ */
+const BILI_EP_PAGE = 120;
+
+/**
  * 番剧榜卡片：比更新表的卡片多「名次」和「评分」「追番」三样。
  * `rank` 是接口给的 `order`/`rank`，缺省就用数组下标 +1（榜单一律按名次排）。
  */
@@ -1387,11 +1398,14 @@ function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [ep, setEp] = useState(null);
+  // 长番分页铺卡（见 `BILI_EP_PAGE`）；换季度时由下面的 effect 重置。
+  const [epLimit, setEpLimit] = useState(BILI_EP_PAGE);
 
   useEffect(() => {
     let alive = true;
     setBusy(true);
     setError("");
+    setEpLimit(BILI_EP_PAGE);
     postJson("/api/bili/pgc_season", { season_id: seasonId })
       .then((data) => {
         if (!alive) return;
@@ -1434,7 +1448,7 @@ function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
     h(
       "div",
       { style: S.head },
-      h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回更新表"),
+      h("button", { type: "button", style: S.buttonGhost, onClick: onBack }, "← 返回列表"),
       h("div", { style: { ...S.title, marginRight: 0 } }, (season && season.title) || `季度 ${seasonId}`),
       season ? h("span", { style: S.chip }, `${season.total || episodes.length} 集`) : null,
       h(
@@ -1485,7 +1499,7 @@ function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
           h(
             "div",
             { style: S.grid },
-            episodes.map((item) =>
+            episodes.slice(0, epLimit).map((item) =>
               h(BiliPgcCard, {
                 key: String(item.ep_id),
                 ep: item,
@@ -1493,6 +1507,21 @@ function BiliSeason({ seasonId, onBack, onLog, loggedIn }) {
               }),
             ),
           ),
+          episodes.length > epLimit
+            ? h(
+                "div",
+                { style: { marginTop: "12px" } },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    style: S.buttonGhost,
+                    onClick: () => setEpLimit((prev) => prev + BILI_EP_PAGE),
+                  },
+                  `再加载 ${Math.min(BILI_EP_PAGE, episodes.length - epLimit)} 集（已显示 ${epLimit}/${episodes.length}）`,
+                ),
+              )
+            : null,
         )
       : busy
         ? null
