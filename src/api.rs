@@ -3875,7 +3875,8 @@ mod detail_auth_tests {
     fn login_failure_surfaces_need_login() {
         let err = DetailError::auth(
             DetailAuth::from_resp(&resp(true, false, false)).unwrap(),
-            "获取视频详情失败：…".into(),
+            // 真实链路给的 detail 是这种流水账（带 sign_mode），主提示由其改写。
+            "获取视频详情失败：详情接口要求验证（sign_mode=3）".into(),
         );
         let payload = err.payload();
         assert_eq!(payload["success"], serde_json::json!(false));

@@ -89,10 +89,23 @@ pub fn resolve_mentions(text: &str, mentions: &[PublishMention]) -> Vec<Resolved
             let start = from + rel;
             let end = start + token.len();
             let boundary_ok = text.is_char_boundary(end);
+            // ★ 结尾后面如果紧跟的还是「昵称字符」（汉字/字母/数字），说明文本里
+            // 其实是更长的昵称（`@小明` 里的 `@小`）。点名列表里没有那个长昵称时
+            // 不能把它的前缀认成一次提及 —— 否则发出去的 text_extra 会把「小明」
+            // 高亮成「小」。
+            let tail_ok = !text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
             let overlap = out
                 .iter()
                 .any(|r| start < r.byte_end && r.byte_start < end);
-            if boundary_ok && !overlap && utf16[start] != usize::MAX && utf16[end] != usize::MAX {
+            if boundary_ok
+                && tail_ok
+                && !overlap
+                && utf16[start] != usize::MAX
+                && utf16[end] != usize::MAX
+            {
                 out.push(ResolvedMention {
                     byte_start: start,
                     byte_end: end,
@@ -101,8 +114,12 @@ pub fn resolve_mentions(text: &str, mentions: &[PublishMention]) -> Vec<Resolved
                     user_id: m.user_id.clone(),
                     sec_uid: m.sec_uid.clone(),
                 });
+                // ★ 一个提及只认领一段：同名昵称在文本里出现两次时，由下一个
+                // 同昵称的提及去认领第二段（`@小明 … @小明` 各归各的 user_id），
+                // 而不是让第一个把两段都占掉、后面的全部落空。
+                break;
             }
-            // 从下一个字符继续找，让同名昵称可以各认领一段。
+            // 从下一个字符继续找。
             from = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
         }
     }
@@ -208,7 +225,7 @@ mod tests {
         let r = &got[0];
         assert_eq!(r.byte_start, "🧈 ".len());
         assert_eq!(r.utf16_start, 3, "🧈=2 码元 + 空格=1");
-        assert_eq!(r.utf16_end, 3 + 3, "@阿🧈 = 1 + 1 + 2 码元");
+        assert_eq!(r.utf16_end, 3 + 4, "@阿🧈 = 1 + 1 + 2 码元");
     }
 
     /// 边界：`@小` 不能从 `@小明` 中间截一段出来。

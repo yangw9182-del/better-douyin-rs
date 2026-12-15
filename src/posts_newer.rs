@@ -192,9 +192,10 @@ pub async fn page_upwards<F: PostFetcher + Send>(
             if lo_sec >= ceil_sec - 1 {
                 continue;
             }
-            if acc.len() as i64 >= MIN_BATCH || (!acc.is_empty() && probes >= 4) {
-                break;
-            }
+            // 这里以前有「攒够 MIN_BATCH 条就提前返回」的早退，但返回后调用方只能
+            // 用同一个锚点再调一次 —— 算法每次调用都从 `after_ms` 重新开始，拿不到
+            // 上一批的进度，于是同一个窗口被反复重取、永远补不完（实测 20 次都停在
+            // 同一批）。所以必须一次把整个区间走完，成本由 MAX_PROBES 兜住。
             continue;
         }
 
@@ -230,9 +231,6 @@ pub async fn page_upwards<F: PostFetcher + Send>(
             prepend_unique(&mut seen, &mut acc, same_sec);
             lo_sec = hi_sec - 1;
             upper = 0;
-            if lo_sec < ceil_sec - 1 && acc.len() as i64 >= MIN_BATCH {
-                break;
-            }
             continue;
         }
 

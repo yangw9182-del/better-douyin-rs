@@ -1221,6 +1221,11 @@ async fn delete_history(State(state): State<SharedState>, Json(payload): Json<Va
 /// 全成功时返回空串（前端对空串不弹提示，行为与以前一致）；
 /// 有失败时必须说清「几个没删掉」，不能静默。
 fn delete_outcome_message(removed: usize, skipped: &[String], failed: &[String]) -> String {
+    // 全部删成功时不打扰用户（前端对空串不弹提示）。只有出现「没删掉」的情况
+    // 才需要提示，此时顺带说清删掉了几个，避免用户以为一个都没删。
+    if skipped.is_empty() && failed.is_empty() {
+        return String::new();
+    }
     let mut parts: Vec<String> = Vec::new();
     if removed > 0 {
         parts.push(format!("已删除 {removed} 个文件"));

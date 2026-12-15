@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(
             headers.get("authorization").and_then(|v| v.to_str().ok()),
             Some(
-                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261214/cn-north-1/vod/aws4_request,                  SignedHeaders=x-amz-content-sha256;x-amz-date;x-amz-security-token,                  Signature=244216db13a9b5715a17818142c6932659bb24dbb0941eb5b10a074065e2c70c"
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261214/cn-north-1/vod/aws4_request, SignedHeaders=x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=244216db13a9b5715a17818142c6932659bb24dbb0941eb5b10a074065e2c70c"
             )
         );
         assert_eq!(
@@ -941,7 +941,7 @@ mod tests {
         assert_eq!(
             headers.get("authorization").and_then(|v| v.to_str().ok()),
             Some(
-                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261214/cn-north-1/vod/aws4_request,                  SignedHeaders=x-amz-date;x-amz-security-token,                  Signature=071cead5bea36477ac6134001a851bd76071638bd1897a1f1f918fa042012ef0"
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261214/cn-north-1/vod/aws4_request, SignedHeaders=x-amz-date;x-amz-security-token, Signature=071cead5bea36477ac6134001a851bd76071638bd1897a1f1f918fa042012ef0"
             )
         );
         assert!(headers.get("x-amz-content-sha256").is_none());

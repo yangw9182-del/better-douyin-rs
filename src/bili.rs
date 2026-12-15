@@ -622,7 +622,19 @@ fn field_i64(value: &Value, key: &str) -> i64 {
 }
 
 /// `value.pointer(path).get(key)` 取整数（路径或字段缺失都算 0）。
+///
+/// ★ `path` 允许不带前导 `/`：`Value::pointer` 对不带 `/` 的字符串会把它整个
+/// 当成空路径（`split('/').skip(1)` 之后什么都不剩），于是返回 `Some(self)`，
+/// 变成从顶层取值 —— 曾经让 `field_i64_at(item, "upper", "mid")` 恒返回 0。
+/// 这里统一补上 `/`，避免调用方踩坑。
 fn field_i64_at(value: &Value, path: &str, key: &str) -> i64 {
+    let normalized;
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        normalized = format!("/{path}");
+        normalized.as_str()
+    };
     value
         .pointer(path)
         .and_then(|v| v.get(key))

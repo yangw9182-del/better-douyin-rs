@@ -339,9 +339,24 @@ async fn live_share(State(state): State<SharedState>, Json(payload): Json<Value>
 ///
 /// 用 `url::Url::join` 解析：`line` 可能是相对路径（`seg-1.ts`、`/stage/xxx.ts`），
 /// 也可能已经是绝对地址（CDN 常直接下发绝对 URL）；join 对两者都正确。
-fn relay_url(base: &str, target: &str) -> String {
+///
+/// `inherit_query` 控制是否把 base 的查询串补到结果上：`Url::join("seg-1.ts")`
+/// 会把 base 的 `?expire=…&sign=…` 一起丢掉，而抖音 CDN 的分片/子播放列表
+/// 必须带这份签名（少了就 403），所以分片行要补（`true`）；`#EXT-X-KEY` 的
+/// 密钥 URI 是独立资源，上游按路径取，补上反而会对不上（`false`）。
+fn relay_url(base: &str, target: &str, inherit_query: bool) -> String {
+    let relative = !target.contains("://") && !target.starts_with("//");
     let absolute = match url::Url::parse(base).and_then(|b| b.join(target)) {
-        Ok(url) => url.to_string(),
+        Ok(mut url) => {
+            if inherit_query && relative && url.query().is_none() {
+                if let Ok(base_url) = url::Url::parse(base) {
+                    if let Some(query) = base_url.query() {
+                        url.set_query(Some(query));
+                    }
+                }
+            }
+            url.to_string()
+        }
         // 解析不了就原样保留：宁可让播放器自己去试，也不要把一条本来可用的
         // 相对路径抹成空串。
         Err(_) => return target.to_string(),
@@ -359,7 +374,7 @@ fn rewrite_attributes(line: &str, base: &str) -> String {
         out.push_str(head);
         match tail.find('"') {
             Some(end) => {
-                out.push_str(&relay_url(base, &tail[..end]));
+                out.push_str(&relay_url(base, &tail[..end], false));
                 out.push('"');
                 rest = &tail[end + 1..];
             }
@@ -390,7 +405,7 @@ pub fn rewrite_playlist(text: &str, base: &str) -> String {
         if trimmed.starts_with('#') {
             out.push_str(&rewrite_attributes(trimmed, base));
         } else {
-            out.push_str(&relay_url(base, trimmed));
+            out.push_str(&relay_url(base, trimmed, true));
         }
         out.push('\n');
     }
@@ -866,12 +881,14 @@ mod tests {
         // URI 属性里的地址被换掉，但 METHOD / IV 这些属性必须原样保留。
         assert!(decoded.contains("METHOD=AES-128"), "{decoded}");
         assert!(decoded.contains("IV=0x1"), "{decoded}");
+        // 注意断言对象是 `decoded`（整份输出先做过 %XX 还原），所以里面看到的是
+        // 明文 URL，不能再写 `https%3A%2F%2F` 那种编码形式。
         assert!(
-            decoded.contains("/api/live_hls?url=https%3A%2F%2Fpull-hls.douyincdn.com%2Fstage%2F123_abc%2Fkey.bin"),
+            decoded.contains("/api/live_hls?url=https://pull-hls.douyincdn.com/stage/123_abc/key.bin"),
             "{decoded}"
         );
         assert!(
-            decoded.contains("/api/live_hls?url=https%3A%2F%2Fpull-hls.douyincdn.com%2Finit.mp4"),
+            decoded.contains("/api/live_hls?url=https://pull-hls.douyincdn.com/init.mp4"),
             "{decoded}"
         );
     }
@@ -888,7 +905,7 @@ mod tests {
     #[test]
     fn relay_url_keeps_unparseable_target() {
         // base 坏了也不要返回空串：前端拿到空地址会静默黑屏，比报错更难查。
-        assert_eq!(relay_url("::not a url::", "seg.ts"), "seg.ts");
+        assert_eq!(relay_url("::not a url::", "seg.ts", true), "seg.ts");
     }
 
     /// 回归锁：Js 字面量必须经 `serde_json` 序列化，不能让用户输入直接拼进模板。

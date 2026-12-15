@@ -193,10 +193,11 @@ build_one() {
   python3 - "$src" "$out" "$abi" <<'PY'
 import sys, zipfile
 src, dst, abi = sys.argv[1], sys.argv[2], sys.argv[3]
-keep = f"lib/{abi}/"
+# abi 为空 = universal 包，三种 ABI 全留（keep 为空串时任何 lib 都算命中）。
+keep = f"lib/{abi}/" if abi else ""
 with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
     for item in zin.infolist():
-        if item.filename.startswith("lib/") and not item.filename.startswith(keep):
+        if item.filename.startswith("lib/") and keep and not item.filename.startswith(keep):
             continue
         zout.writestr(item, zin.read(item.filename))
 PY
