@@ -422,8 +422,8 @@ async fn part_post(
         }
     }
     let insert = |headers: &mut HeaderMap, k: &'static str, v: &str| {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_static(k), HeaderValue::from_str(v)) {
-            headers.insert(name, value);
+        if let Ok(value) = HeaderValue::from_str(v) {
+            headers.insert(HeaderName::from_static(k), value);
         }
     };
     insert(&mut headers, "authorization", &addr.auth);
@@ -721,8 +721,8 @@ pub(crate) fn amz_signed_request(
 
     let mut headers = HeaderMap::new();
     let insert = |headers: &mut HeaderMap, k: &'static str, v: &str| {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_static(k), HeaderValue::from_str(v)) {
-            headers.insert(name, value);
+        if let Ok(value) = HeaderValue::from_str(v) {
+            headers.insert(HeaderName::from_static(k), value);
         }
     };
     insert(&mut headers, "x-amz-date", amz_date);

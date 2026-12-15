@@ -266,8 +266,8 @@ async fn post_image_bytes(
         }
     }
     let insert = |headers: &mut HeaderMap, k: &'static str, v: &str| {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_static(k), HeaderValue::from_str(v)) {
-            headers.insert(name, value);
+        if let Ok(value) = HeaderValue::from_str(v) {
+            headers.insert(HeaderName::from_static(k), value);
         }
     };
     insert(&mut headers, "authorization", &addr.auth);

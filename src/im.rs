@@ -1298,6 +1298,17 @@ pub async fn send_video_share(
     } else {
         int_at(video, &["height"])
     };
+    // `json!` 里写裸块 `"uid": { let ..; .. }` 会被宏当成嵌套对象解析，
+    // 报 `unexpected end of macro invocation`（CI main 分支就是这么挂的），
+    // 所以先算好再传进去。
+    let uid = {
+        let from_author = str_at(&author, &["uid"]);
+        if from_author.is_empty() {
+            str_at(video, &["uid"])
+        } else {
+            from_author
+        }
+    };
     let content = json!({
         "aweType": 800,
         "content_title": title,
@@ -1312,14 +1323,7 @@ pub async fn send_video_share(
             "url_list": if avatar.is_empty() { json!([]) } else { json!([avatar]) },
             "uri": media_uri_from_url(&avatar),
         },
-        "uid": {
-            let from_author = str_at(&author, &["uid"]);
-            if from_author.is_empty() {
-                str_at(video, &["uid"])
-            } else {
-                from_author
-            }
-        },
+        "uid": uid,
     });
     let conversation = ensure_conversation(client, signer, to_uid).await?;
     let msg_content = serde_json::to_string(&content)?;

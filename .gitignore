@@ -14,3 +14,9 @@
 !/tauri.conf.json
 !/icons/
 !/.gitignore
+
+# Android 免 Gradle 构建工程（源码提交，产物与签名文件不提交）
+!/android/
+/android/build/
+/android/debug.keystore
+/android/assets/

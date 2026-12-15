@@ -2980,13 +2980,13 @@ fn csrf_of(session: &Session) -> Result<String, &'static str> {
 ///
 /// ★ 时间戳 `e`/`ts` 之类的字段是 B 站网页端防重放用的，实测并不校验，
 /// 所以这里只带接口真正要的那几个，保持可读。
-fn interact_params(
-    csrf: &str,
+fn interact_params<'a>(
+    csrf: &'a str,
     aid: i64,
     bvid: &str,
-    extra: &[(&str, String)],
-) -> Vec<(&str, String)> {
-    let mut params: Vec<(&str, String)> = Vec::new();
+    extra: &'a [(&'a str, String)],
+) -> Vec<(&'a str, String)> {
+    let mut params: Vec<(&'a str, String)> = Vec::new();
     if aid > 0 {
         params.push(("aid", aid.to_string()));
     }
@@ -3027,7 +3027,8 @@ async fn like(State(state): State<SharedState>, Json(payload): Json<Value>) -> R
     let device = ensure_device(&http).await;
     let cookie = full_cookie(&device, &session);
     let url = format!("{BASE_API}/x/v2/view/like");
-    let form = interact_params(&csrf, aid, &bvid, &[("like", if want { "1" } else { "0" }.to_string())]);
+    let extra = [("like", if want { "1" } else { "0" }.to_string())];
+    let form = interact_params(&csrf, aid, &bvid, &extra);
     let referer = if bvid.is_empty() {
         format!("{BASE_WEB}/")
     } else {
@@ -3071,15 +3072,11 @@ async fn coin(State(state): State<SharedState>, Json(payload): Json<Value>) -> R
     let device = ensure_device(&http).await;
     let cookie = full_cookie(&device, &session);
     let url = format!("{BASE_API}/x/web-interface/coin/add");
-    let form = interact_params(
-        &csrf,
-        aid,
-        &bvid,
-        &[
-            ("multiply", count.to_string()),
-            ("select_like", if also_like { "1" } else { "0" }.to_string()),
-        ],
-    );
+    let extra = [
+        ("multiply", count.to_string()),
+        ("select_like", if also_like { "1" } else { "0" }.to_string()),
+    ];
+    let form = interact_params(&csrf, aid, &bvid, &extra);
     let referer = if bvid.is_empty() {
         format!("{BASE_WEB}/")
     } else {
@@ -3139,17 +3136,14 @@ async fn fav(State(state): State<SharedState>, Json(payload): Json<Value>) -> Re
     let device = ensure_device(&http).await;
     let cookie = full_cookie(&device, &session);
     let url = format!("{BASE_API}/x/v3/fav/resource/deal");
-    let form = interact_params(
-        &csrf,
-        aid,
-        &str_of(&payload, "bvid"),
-        &[
-            ("rid", aid.to_string()),
-            ("type", "2".to_string()),
-            ("add_media_ids", add.clone()),
-            ("del_media_ids", del.clone()),
-        ],
-    );
+    let bvid = str_of(&payload, "bvid");
+    let extra = [
+        ("rid", aid.to_string()),
+        ("type", "2".to_string()),
+        ("add_media_ids", add.clone()),
+        ("del_media_ids", del.clone()),
+    ];
+    let form = interact_params(&csrf, aid, &bvid, &extra);
     let body = match post_form(&http, &url, &cookie, &format!("{BASE_WEB}/"), &form).await {
         Ok(body) => body,
         Err(e) => return fail(e.message),
@@ -4900,8 +4894,10 @@ mod tests {
             "stat": { "views": 273830, "favorites": 335627, "likes": 1704, "coins": 107 },
             "episodes": [
                 // id / ep_id 都在：取 ep_id；duration 是毫秒 → 1385 秒
-                { "id": 8557749, "ep_id": 8557749, "aid": 117710256081488, "bvid": "BV1ka1vzTEou",
-                  "cid": 44073684364, "title": "1", "long_title": "米奇的新帮手",
+                // 注意：json! 里的无后缀整数字面量默认走 i32，超过 2^31 的
+                // aid/cid 必须显式写 i64 后缀，否则编译期就报 literal out of range。
+                { "id": 8557749, "ep_id": 8557749, "aid": 117710256081488i64, "bvid": "BV1ka1vzTEou",
+                  "cid": 44073684364i64, "title": "1", "long_title": "米奇的新帮手",
                   "cover": "http://i0.hdslb.com/b.png", "duration": 1385000, "pub_time": 1796868000,
                   "badge": "" },
                 // 只有 id（老回包）：照样能用
@@ -4926,9 +4922,9 @@ mod tests {
         assert_eq!(eps[0]["cover"], "http://i0.hdslb.com/b.png");
         // ★ 这三个字段前端要拿去**复用 UGC 接口**：aid → reply/main 取评语、
         // bvid+cid → videoshot 取预览帧、bvid+cid → seg.so 取弹幕。少一个功能就断。
-        assert_eq!(eps[0]["aid"], 117710256081488);
+        assert_eq!(eps[0]["aid"], 117710256081488i64);
         assert_eq!(eps[0]["bvid"], "BV1ka1vzTEou");
-        assert_eq!(eps[0]["cid"], 44073684364);
+        assert_eq!(eps[0]["cid"], 44073684364i64);
         assert_eq!(eps[1]["ep_id"], 700);
         assert_eq!(eps[1]["title"], "2"); // 没有 long_title 就用 title
         assert_eq!(eps[1]["duration"], 0);
@@ -5027,7 +5023,8 @@ mod tests {
     /// 互动表单：aid/bvid 只带有的那个，CSRF 永远在最后；`extra` 顺序保持。
     #[test]
     fn interact_params_puts_csrf_last() {
-        let params = interact_params("tok", 0, "BV1xx", &[("like", "1".into())]);
+        let extra = [("like", "1".to_string())];
+        let params = interact_params("tok", 0, "BV1xx", &extra);
         let pairs: Vec<(&str, String)> = params;
         assert_eq!(
             pairs,

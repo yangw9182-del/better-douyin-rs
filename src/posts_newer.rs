@@ -292,7 +292,7 @@ async fn finish_top<F: PostFetcher + Send>(
 ///
 /// `create_time` 在网上接口里是**秒**，但个别回包给毫秒（`>1e12` 就当毫秒），
 /// 两种都收。置顶看 `is_top`，参考项目里是 `is_top != 0`。
-pub fn items_from_aweme_list(body: &Value) -> Vec<PostItem> {
+pub fn items_from_aweme_list(body: &serde_json::Value) -> Vec<PostItem> {
     let Some(list) = body.get("aweme_list").and_then(|v| v.as_array()) else {
         return Vec::new();
     };

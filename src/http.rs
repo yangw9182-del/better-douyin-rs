@@ -490,24 +490,23 @@ impl DouyinClient {
             None
         };
 
-        let (url, builder) = match signed_query {
+        // 先拼 URL 再建 builder：原来把 `(url, request(&url))` 塞进一个 tuple，
+        // `url` 在 tuple 里被移走的同时又被借用，等于「move 之后再借用」，编不过。
+        let url = match signed_query.as_deref() {
             Some(query) => {
                 let a_bogus = if sign_mode == 2 {
-                    sign::sign_reply(&query, UA)
+                    sign::sign_reply(query, UA)
                 } else {
-                    sign::sign_detail(&query, UA)
+                    sign::sign_detail(query, UA)
                 };
-                let url = format!(
+                format!(
                     "{base}{uri}?{query}&a_bogus={}",
                     sign::query_encode(&a_bogus)
-                );
-                (url, self.http.request(method.clone(), &url))
+                )
             }
-            None => {
-                let url = format!("{base}{uri}");
-                (url, self.http.request(method.clone(), &url))
-            }
+            None => format!("{base}{uri}"),
         };
+        let builder = self.http.request(method.clone(), &url);
         let builder = if method == Method::POST {
             if signed_query.is_some() {
                 // 签名模式下 body 留空：参数已经全在 URL query 上（与参考项目一致）。

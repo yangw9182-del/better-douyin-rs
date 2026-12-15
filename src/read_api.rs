@@ -765,7 +765,7 @@ async fn related(State(state): State<SharedState>, Json(payload): Json<Value>) -
     let mut params = BTreeMap::new();
     params.insert("aweme_id".into(), aweme_id);
     params.insert("count".into(), "20".into());
-    params.insert("filterGids".into(), filter_gids);
+    params.insert("filterGids".into(), filter_gids.clone());
     // 参考项目写死 `%7B%7D`（即 `{}`）：交给 build_query 编码，含义一致。
     params.insert("awemePcRecRawData".into(), "{}".into());
     params.insert("sub_channel_id".into(), "0".into());

@@ -1084,7 +1084,7 @@ async fn open_history_file(State(state): State<SharedState>, Json(payload): Json
     let Some(raw) = str_field(&payload, &["path", "file_path"]) else {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
     };
-    let root = download_root(&state.config.read().await);
+    let root = download_root(&state.config.read().await.clone());
     let Some(path) = history_path_in_root(&root, Path::new(&raw)) else {
         return fail_code(
             StatusCode::FORBIDDEN,
@@ -1108,7 +1108,7 @@ async fn open_history_location(
     let Some(raw) = str_field(&payload, &["path", "file_path"]) else {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 path");
     };
-    let root = download_root(&state.config.read().await);
+    let root = download_root(&state.config.read().await.clone());
     let path = PathBuf::from(&raw);
     let target = if path.is_dir() {
         history_path_in_root(&root, &path)
@@ -1166,7 +1166,7 @@ async fn delete_history(State(state): State<SharedState>, Json(payload): Json<Va
     if paths.is_empty() {
         return fail_code(StatusCode::BAD_REQUEST, "缺少 paths");
     }
-    let root = download_root(&state.config.read().await);
+    let root = download_root(&state.config.read().await.clone());
     let mut removed = 0;
     let mut skipped: Vec<String> = Vec::new();
     // ★ 2026-12-13 巡检：原来这里是
@@ -1253,7 +1253,7 @@ async fn check_files_exist(State(state): State<SharedState>, Json(payload): Json
     // ★ 2026-12-13：这条以前是「任意路径存在性探测器」（`C:/Windows/win.ini`
     // 回 `true`）。它唯一的用途是前端判断下载历史里的文件还在不在，
     // 所以只认下载目录内 —— 越界一律 `false`。
-    let root = download_root(&state.config.read().await);
+    let root = download_root(&state.config.read().await.clone());
     let exists: Vec<bool> = paths
         .iter()
         .map(|p| {
@@ -1295,6 +1295,10 @@ async fn select_directory() -> Response {
 }
 
 /// 用系统默认程序打开文件/目录（`cmd /c start`，不弹控制台窗口）。
+///
+/// Android 上没有 `cmd`，这个功能本质是「桌面文件管理器」才有的动作，
+/// 调用方会拿到 Err 并回给前端。
+#[cfg(not(target_os = "android"))]
 fn shell_open(target: &Path, _args: Option<&str>) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1304,6 +1308,12 @@ fn shell_open(target: &Path, _args: Option<&str>) -> anyhow::Result<()> {
         .creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()?;
     Ok(())
+}
+
+/// Android 上没有「文件管理器 + 系统默认程序」这一套，直接报错。
+#[cfg(target_os = "android")]
+fn shell_open(_target: &Path, _args: Option<&str>) -> anyhow::Result<()> {
+    anyhow::bail!("Android 上不支持打开本地文件")
 }
 
 fn str_field(payload: &Value, keys: &[&str]) -> Option<String> {

@@ -57,6 +57,23 @@ better-douyin-rs.exe --headless
 首次运行在 exe 同级生成 `config.json`，包含 Cookie、账号列表、下载目录等。
 WebView2 缓存目录为同级 `webview2_data/`（持久化，重复启动复用缓存）。
 
+## Android 版
+
+同一套 Rust 后端编成 `cdylib`（`libbetter_douyin.so`），在 App 进程内起 axum 服务监听 `127.0.0.1:39143`，
+Java 侧只做一层系统 WebView 壳，加载同一个前端 `web/` 产物。
+
+- 工程在 `android/`，**不依赖 Gradle/AGP**：`aapt2 link` 出 APK、`javac` + `d8` 出 dex、`zipalign` + `apksigner` 签名。
+- 打包脚本 `android/build-apk.sh`：交叉编译 Rust（`arm64-v8a` / `armeabi-v7a` / `x86_64`）+ 复制 `web/` 到 assets + 逐 ABI 产包。
+- 构建全部由 GitHub Actions 完成（`.github/workflows/android.yml`），本地只做 `cargo check`。
+- 首次启动会把 APK 内的 `assets/web` 解压到 `filesDir/web`（按文件大小判断是否重解压），`config.json` 落在 `filesDir/`，下载目录取 `Android/data/<包名>/files/douyin_download`。
+- 权限只需要 `INTERNET`；本地服务走明文 http，故 manifest 开了 `usesCleartextTraffic`。
+
+与桌面版的差异（`page_proxy` 依赖本机 Edge 的 CDP 9233 端口，Android 上不存在）：
+
+- 可用：浏览/搜索/视频详情解析、下载、弹幕与评论读取、B 站相关接口（`sign.rs` 里的 a_bogus 是纯 Rust 实现，不依赖浏览器）。
+- 不可用：点赞/收藏/关注/评论发布/私信/直播代打这类需要真实页面上下文的写操作，调用会直接返回错误。
+- 登录：桌面版弹 wry 登录窗（浏览器 Cookie 落地），Android 改为在「设置」里粘贴 Cookie。
+
 ## 与 Python 版的关系
 
 - 前端仍用同一套 React 构建产物（`web/`），接口契约保持 `/api/*` 一致。

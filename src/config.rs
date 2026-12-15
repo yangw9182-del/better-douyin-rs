@@ -26,6 +26,11 @@ impl Default for Account {
 }
 
 pub fn default_download_dir() -> PathBuf {
+    // Android 上 `dirs::download_dir()` 恒为 None（没有 XDG/HOME 概念），
+    // Java 侧会把 `getExternalFilesDir(null)` 传进来，落到那里用户才找得到文件。
+    if let Some(dir) = crate::paths::download_dir() {
+        return dir.join("douyin_download");
+    }
     dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("douyin_download")
@@ -104,22 +109,8 @@ impl Config {
     }
 
     pub fn path() -> PathBuf {
-        // 优先级：可执行文件同级 config.json → 当前工作目录 config.json（开发期）。
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let exe_config = exe_dir.join("config.json");
-        if exe_config.exists() {
-            return exe_config;
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd_config = cwd.join("config.json");
-            if cwd_config.exists() {
-                return cwd_config;
-            }
-        }
-        exe_config
+        // 桌面（exe 同级 > cwd）与 Android（私有目录）的差异全在 `paths::config_path`。
+        crate::paths::config_path()
     }
 
     pub fn load() -> Self {

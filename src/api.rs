@@ -1065,7 +1065,7 @@ async fn fetch_user_profile(
             format!("user/profile/other 返回认证类失败：{}", resp.message()),
         ));
     }
-    parse_profile_body(&resp.body, &resp.message()).map_err(DetailError::plain)
+    parse_profile_body(&resp.body, &resp.message()).map_err(|err| DetailError::plain(err.to_string()))
 }
 
 /// 判定 `user/profile/other` 的回包到底是不是一份可用的资料卡。

@@ -3,12 +3,21 @@ name = "better-douyin-rs"
 version = "0.1.0"
 edition = "2024"
 
+# 同一个 crate 同时产出：
+#   · bin `better-douyin-rs` —— Windows/Linux 桌面壳（src/main.rs + wry/tao）
+#   · lib `better_douyin`    —— 被 Android 编成 `libbetter_douyin.so`（cdylib），
+#                              Java 侧 `System.loadLibrary("better_douyin")` 后走 JNI
+# rlib 留着是给 bin 用的：bin 现在只是一个薄入口，真正的代码全在 lib 里，
+# 桌面和 Android 共用同一份 `serve()`。
+[lib]
+name = "better_douyin"
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 axum = { version = "0.8", features = ["macros", "ws"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json", "stream", "gzip", "brotli", "native-tls", "blocking"], default-features = false }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
@@ -30,12 +39,9 @@ futures-util = "0.3"
 bytes = "1"
 mime_guess = "2"
 dirs = "5"
-rpassword = "7"
 # 直播推送是 gzip 包着的 protobuf（参考项目 live_messages.go 用 compress/gzip）。
 # flate2 本来就在依赖树里（reqwest/tower-http 带进来的），这里只是直接引用它。
 flate2 = "1"
-wry = "0.53"
-tao = "0.34"
 image = "0.25"
 # B 站扫码登录用的二维码：前端是手写的 ES 模块，没有 npm 工具链可用，塞一个
 # QR 编码器进去不如让服务端直接渲好。`qr_generate` 回一个 `data:image/svg+xml`
@@ -46,13 +52,29 @@ image = "0.25"
 # 而本机不许编译、只能靠 CI 验，所以这里选「默认值」这条确定性更高的路。
 qrcode = "0.14"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+
+# 桌面端（Windows/Linux）：WebView2/WebKit 外壳 + 系统 TLS。
+# reqwest / tokio-tungstenite 的 TLS 实现必须按平台分开：
+#   · 桌面用 native-tls（Windows 走 schannel，不额外背一份 OpenSSL）；
+#   · Android 上没有 schannel/openssl，只能走 rustls + 内置根证书。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", features = ["json", "stream", "gzip", "brotli", "native-tls", "blocking"], default-features = false }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+wry = "0.53"
+tao = "0.34"
 
 # WebView2 权限放行：wry 只在 clipboard 分支装 PermissionRequested 处理器，
 # 通知权限因此被默认拒绝 → 系统通知永远拿不到授权。这里直接用底层 COM 接口补上。
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Globalization"] }
+
+# Android：进程内只有 Rust 后端（axum + 业务），窗口由 Java 侧的 WebView 负责。
+# `jni` 用来把「数据目录」和「端口」从 Java 传进来，并导出 `nativeStartServer`。
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.12", features = ["json", "stream", "gzip", "brotli", "rustls-tls-webpki-roots", "blocking"], default-features = false }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+jni = "0.21"
 
 [profile.release]
 opt-level = 3

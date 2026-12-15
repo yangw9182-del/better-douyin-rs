@@ -1,4 +1,4 @@
-//! better-douyin Rust 实现：本地 axum 服务 + WebView2 外壳。
+//! better-douyin Rust 实现：本地 axum 服务 + 桌面 WebView 外壳（薄入口）。
 //!
 //! 用法：
 //! - 双击 exe 或 `cargo run`：启动本地服务并打开桌面窗口；
@@ -8,54 +8,22 @@
 //! 实际——有控制台就会多一个 `conhost.exe`（实测 7.1MB 私有内存），而它
 //! 会被算进本应用的进程树内存里。`--headless` 场景本来就是被别的终端拉起
 //! 来的，不需要自己再开一个窗口。
+//!
+//! ★ 只保留「桌面专属」的启动顺序（DPI、登录子进程、单实例、窗口）。所有业务
+//! 模块和 `serve()` 都已搬到 lib（`better_douyin`），这样 Android 能编出 `.so`
+//! 复用同一份后端代码，见 `src/lib.rs` 与 `src/android.rs`。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod action_api;
-mod api;
-mod bili;
-mod collect_folders;
-mod comment_image;
-mod comment_links;
-mod comment_mentions;
-mod config;
-mod download_api;
-mod downloads;
-mod format;
-mod group_api;
-mod gpu_reclaim;
-mod http;
-mod im;
-mod job_object;
-mod im_api;
-mod im_proto;
-mod im_sticker;
-mod im_upload;
-mod im_ws;
-mod live;
-mod live_api;
-mod live_ws;
-mod notice_seen;
-mod notices;
-mod page_proxy;
-mod perf;
-mod posts_newer;
-mod read_api;
-mod report_api;
-mod login;
-mod login_api;
-mod shell;
-mod share;
-mod sign;
-mod single_instance;
-mod socket_io;
-mod watch_store;
+// Android 上没有 bin：进程由 Java 侧的 `System.loadLibrary` + JNI 拉起，真正的入口
+// 是 `src/android.rs`。这里只留一个空 `main`，让 `cargo check --all-targets` 在
+// android target 上也能编过（CI 只 `--lib`，但本地会连 bin 一起检查）。
+#[cfg(target_os = "android")]
+fn main() {
+    eprintln!("better-douyin: Android 版入口在 src/android.rs（JNI），本 bin 不适用");
+}
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-
-use tower_http::services::{ServeDir, ServeFile};
-
-const DEFAULT_PORT: u16 = 39143;
+#[cfg(not(target_os = "android"))]
+use better_douyin::{login, server, shell, single_instance, DEFAULT_PORT};
 
 /// 声明进程为 Per-Monitor V2 DPI 感知。
 ///
@@ -73,6 +41,7 @@ const DEFAULT_PORT: u16 = 39143;
 /// `SetProcessDpiAwarenessContext`），退化为 `SetProcessDpiAwareness` /
 /// `SetProcessDPIAware` 以兼容老系统。返回 false 只代表 API 不可用，不影响启动。
 #[cfg(target_os = "windows")]
+#[cfg(not(target_os = "android"))]
 fn enable_dpi_awareness() {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -94,10 +63,12 @@ fn enable_dpi_awareness() {
 fn enable_dpi_awareness() {}
 
 /// 解析运行参数：`--headless` 不创建窗口。
+#[cfg(not(target_os = "android"))]
 fn headless_mode() -> bool {
     std::env::args().any(|a| a == "--headless" || a == "--server")
 }
 
+#[cfg(not(target_os = "android"))]
 fn main() -> anyhow::Result<()> {
     // 必须在创建任何窗口/WebView2 之前声明 DPI 感知，否则窗口尺寸与页面光栅
     // 会按两套单位各算一遍（见 `enable_dpi_awareness` 的长注释）。
@@ -145,15 +116,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let web_dir = if exe_dir.join("web").join("index.html").exists() {
-        exe_dir.join("web")
-    } else {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web")
-    };
+    let web_dir = better_douyin::paths::web_dir();
 
     let port = std::env::var("PORT")
         .ok()
@@ -174,20 +137,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     // 后端跑在独立线程的 tokio 运行时里，主线程留给 tao 事件循环（Windows 要求 GUI 在主线程）。
-    let web_dir_for_server = web_dir.clone();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("create tokio runtime");
-        if let Err(err) = runtime.block_on(serve(web_dir_for_server, port)) {
-            eprintln!("服务启动失败: {err:#}");
-            std::process::exit(1);
-        }
-    });
+    server::spawn_server(web_dir, port);
 
     let url = format!("http://127.0.0.1:{port}");
-    if !wait_for_server(&url, 60) {
+    if !server::wait_for_server(&url, 60) {
         anyhow::bail!("后端在 60 秒内未就绪");
     }
     println!("better-douyin-rs: {url}");
@@ -205,101 +158,4 @@ fn main() -> anyhow::Result<()> {
     let shell_result = shell::run(url);
     shell_result?;
     Ok(())
-}
-
-async fn serve(web_dir: std::path::PathBuf, port: u16) -> anyhow::Result<()> {
-    let state = Arc::new(api::AppState::new().await?);
-    // 性能采样线程：仅本进程用 powershell 采进程树，结果缓存供 /api/perf 读取。
-    crate::perf::start();
-    // 本地观看进度库：后台去抖落盘线程（内存立即生效，磁盘最多晚约 6 秒）。
-    crate::watch_store::start();
-    // 私信长连接：后台持续接收抖音推送，通过 Socket.IO 广播给前端。
-    crate::im_ws::start(state.clone());
-    // 动作代理窗空闲回收：常驻代理窗占 380~880MB，写操作低频，空闲 5 分钟就关掉省内存
-    // （下次写操作由 `ensure_action_proxy` 自动冷启，实测 7~8s）。
-    crate::page_proxy::start_idle_reaper();
-    // 官方播放历史补报：代理窗因别的原因热起来时，把「窗口没跑时跳过」的条目补发。
-    crate::report_api::start_pending_flush(tokio::runtime::Handle::current());
-    let static_files = ServeDir::new(&web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
-
-    // 跨站来源判据要知道本进程真正监听的端口（`PORT` 可覆盖默认 39143）。
-    api::set_origin_port(port);
-
-    let app = api::router(state)
-        .fallback_service(static_files)
-        // ★ 2026-12-13：原来这里是 `CorsLayer::permissive()`（`Allow-Origin: *`）。
-        // 本服务的 WebView 里同时跑着**抖音自己的页面**（登录窗 / 验证窗 /
-        // 动作代理窗都是 `https://www.douyin.com`），`*` 让那些页面里的任何脚本
-        // 都能跨源读走本机 API 的响应（配置、下载目录、观看历史、好友列表……），
-        // 而且 CORS 本来也拦不住跨站**写**请求（`text/plain` 表单 POST 是简单
-        // 请求，不触发预检）。改成只回显本应用自己的 Origin；拒绝的请求不带
-        // CORS 头，浏览器自己就会挡掉响应。入口侧的硬拦截在
-        // `api::local_origin_guard`（连副作用一起挡）。
-        //
-        // 静态资源同源加载不受影响；`--headless` 下浏览器访问
-        // `http://127.0.0.1:39143` 也就是这个 origin。
-        .layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_origin(tower_http::cors::AllowOrigin::predicate(
-                    // 参数类型交给 trait 约束推导，避免手写 `http` crate 的类型
-                    // 在 axum / tower-http 之间对不上。
-                    move |origin, _parts| {
-                        origin
-                            .to_str()
-                            .map(|o| api::origin_allowed(o, port))
-                            .unwrap_or(false)
-                    },
-                ))
-                .allow_methods(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any)
-                // `Expose-Headers: *` 本身不构成访问权限 —— 没有
-                // `Access-Control-Allow-Origin` 时浏览器一律拦掉整个响应，
-                // 所以这里保持宽松，前端要读 `x-bd-upstream-status`。
-                .expose_headers(tower_http::cors::Any),
-        )
-        .layer(tower_http::trace::TraceLayer::new_for_http());
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    // 端口可能被「正在退出的上一个实例」短时间占着（自动重启场景），重试到 30 秒。
-    let mut listener = None;
-    for attempt in 0..60u32 {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => {
-                listener = Some(l);
-                break;
-            }
-            Err(err) if attempt < 59 => {
-                if attempt == 0 {
-                    eprintln!("[main] 端口 {port} 暂时不可用（{err}），等待重试");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let listener = listener.expect("bind 循环保证有 listener");
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-/// 轮询 `/api/health` 直到后端可用（窗口不能比后端先加载）。
-fn wait_for_server(base: &str, timeout_secs: u64) -> bool {
-    let url = format!("{base}/api/health");
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    while std::time::Instant::now() < deadline {
-        if let Ok(resp) = client.get(&url).send() {
-            if resp.status().is_success() {
-                return true;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    false
 }

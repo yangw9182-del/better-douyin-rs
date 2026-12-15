@@ -1594,6 +1594,7 @@ async fn comment_publish(
 /// 延迟 400ms 是留给这次 HTTP 响应先冲刷出去 —— 否则事件循环在响应写出前就把
 /// 进程拆了，前端只会看到一个网络错误，而不是「重启中」。
 async fn restart_app() -> Response {
+    #[cfg(not(target_os = "android"))]
     match crate::shell::request_restart_soon(std::time::Duration::from_millis(400)) {
         Ok(()) => ok(json!({
             "success": true,
@@ -1605,6 +1606,16 @@ async fn restart_app() -> Response {
         // 都不能假装成功，前端要能把这个话说给用户听。
         Err(message) => fail(message),
     }
+
+    // Android 没有能「重启自己」的窗口壳（Activity 由系统管），只能让用户手动
+    // 关掉再打开。这里如实回报，前端会显示这条消息而不是「已重启」。
+    #[cfg(target_os = "android")]
+    ok(json!({
+        "success": false,
+        "restarting": false,
+        "message": "Android 版暂不支持应用内重启，请手动关闭后重新打开",
+        "version": APP_VERSION,
+    }))
 }
 
 /// 供内部复用的详情拉取（与 api.rs 中的同名逻辑保持一致）。
